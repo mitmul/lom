@@ -1,0 +1,16 @@
+# Build outputs
+build/
+*.o
+*.dylib
+engine/bench_bw
+engine/tune_kernels
+app/Resources/AppIcon.icns
+
+# Local caches, weights, and Python environments
+*.bin
+*.npz
+*.binarchive
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

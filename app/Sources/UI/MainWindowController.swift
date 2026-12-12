@@ -1,0 +1,815 @@
+import AppKit
+
+private extension NSToolbarItem.Identifier {
+    static let modelPicker    = NSToolbarItem.Identifier("Qwen4.ModelPicker")
+    static let effortControl  = NSToolbarItem.Identifier("Qwen4.EffortControl")
+    static let telemetryPill  = NSToolbarItem.Identifier("Qwen4.TelemetryPill")
+    static let settingsButton = NSToolbarItem.Identifier("Qwen4.SettingsButton")
+}
+
+final class MainWindowController: NSWindowController, NSToolbarDelegate {
+    private var runner: OpaquePointer?
+    private let store = SessionStore()
+    private var settings: AppSettings
+    private var discoveredModels: [DiscoveredModel] = []
+    private var sessions: [ChatSession] = []
+    private var currentSessionId: UUID
+
+    private let splitVC = NSSplitViewController()
+    private let sidebarVC = SidebarViewController()
+    private let chatVC = ChatViewController()
+
+    // Toolbar controls
+    private let modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let effortSeg = NSSegmentedControl(labels: ["Off", "Low", "High", "XHigh"], trackingMode: .selectOne, target: nil, action: nil)
+    private let telemetryBtn = NSButton()
+    private let settingsBtn = NSButton()
+
+    // Popovers
+    private var telemetryPopover: NSPopover?
+    private let telemetryVC = TelemetryPopoverViewController()
+    private var settingsPopover: NSPopover?
+
+    // Zero-overhead timers (stopped when idle -> 0.0% idle CPU!)
+    private var statusTimer: DispatchSourceTimer?
+    private var streamTimer: DispatchSourceTimer?
+
+    // Active generation state
+    private var activeGenId: Int32 = 0
+    private var activeAssistantMsgId: UUID?
+    private var activeThinkBuffer: String = ""
+    private var activeContentBuffer: String = ""
+    private var activeRawTokens: [Int32] = []
+    private var activeGenThinkOff: Bool = true
+    private var uiTicksCount: Int = 0
+    private var lastTelemetryUpdateTick: Int = 0
+
+    // Optional automated UI self-test mode
+    private var selfTestMode = false
+    private var selfTestScreenshotPath: String?
+    private var selfTestStage = 0
+
+    init(selfTest: Bool = false, screenshotPath: String? = nil, overrideEffort: ReasoningEffort? = nil) {
+        self.selfTestMode = selfTest
+        self.selfTestScreenshotPath = screenshotPath
+        self.runner = qwen4_runner_create()
+        var loadedSettings = AppSettings.load()
+        if let eff = overrideEffort {
+            loadedSettings.reasoningEffort = eff
+        }
+        self.settings = loadedSettings
+        self.discoveredModels = ModelDiscovery.discoverModels()
+        if selfTest {
+            let fresh = ChatSession()
+            self.sessions = [fresh]
+            self.currentSessionId = fresh.id
+        } else {
+            self.sessions = store.load()
+            if let first = sessions.first {
+                self.currentSessionId = first.id
+            } else {
+                let fresh = ChatSession()
+                self.sessions = [fresh]
+                self.currentSessionId = fresh.id
+            }
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.minSize = NSSize(width: 860, height: 540)
+        win.title = "Qwen4 Metal"
+        win.titleVisibility = .hidden
+        win.toolbarStyle = .unified
+        win.isMovableByWindowBackground = false
+        win.center()
+
+        super.init(window: win)
+        setupSplitView()
+        setupToolbar()
+        wireCallbacks()
+        refreshSidebar()
+        if let s = currentSession {
+            chatVC.loadSession(s)
+        }
+        startModelLoad()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        shutdown()
+    }
+
+    func shutdown() {
+        stopTimers()
+        if !selfTestMode {
+            store.save(sessions)
+            settings.save()
+        }
+        if let r = runner {
+            runner = nil
+            qwen4_runner_destroy(r)
+        }
+    }
+
+    private var currentSessionIndex: Int? {
+        sessions.firstIndex(where: { $0.id == currentSessionId })
+    }
+
+    private var currentSession: ChatSession? {
+        currentSessionIndex.map { sessions[$0] }
+    }
+
+    private func setupSplitView() {
+        let sideItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
+        sideItem.minimumThickness = 210
+        sideItem.maximumThickness = 320
+        sideItem.canCollapse = true
+        sideItem.holdingPriority = .defaultHigh
+
+        let mainItem = NSSplitViewItem(viewController: chatVC)
+        mainItem.minimumThickness = 520
+        mainItem.holdingPriority = .defaultLow
+
+        splitVC.addSplitViewItem(sideItem)
+        splitVC.addSplitViewItem(mainItem)
+        window?.contentViewController = splitVC
+        window?.setContentSize(NSSize(width: 1180, height: 760))
+        window?.center()
+    }
+
+    private func setupToolbar() {
+        let tb = NSToolbar(identifier: "Qwen4MainToolbar")
+        tb.delegate = self
+        tb.displayMode = .iconOnly
+        tb.allowsUserCustomization = false
+
+        // Configure controls
+        modelPopup.controlSize = .regular
+        modelPopup.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        modelPopup.target = self
+        modelPopup.action = #selector(modelSelected(_:))
+        rebuildModelMenu()
+
+        effortSeg.controlSize = .regular
+        effortSeg.segmentStyle = .automatic
+        effortSeg.selectedSegmentBezelColor = .controlAccentColor
+        effortSeg.setWidth(42, forSegment: 0)
+        effortSeg.setWidth(44, forSegment: 1)
+        effortSeg.setWidth(48, forSegment: 2)
+        effortSeg.setWidth(54, forSegment: 3)
+        effortSeg.selectedSegment = settings.reasoningEffort.segmentIndex
+        effortSeg.target = self
+        effortSeg.action = #selector(effortChanged(_:))
+        effortSeg.toolTip = "Qwen4 Reasoning Effort (Off / Low / High / XHigh)"
+
+        telemetryBtn.bezelStyle = .rounded
+        telemetryBtn.controlSize = .regular
+        telemetryBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        telemetryBtn.title = " Loading..."
+        telemetryBtn.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "Hardware Telemetry")
+        telemetryBtn.imagePosition = .imageLeading
+        telemetryBtn.target = self
+        telemetryBtn.action = #selector(toggleTelemetryPopover(_:))
+        telemetryBtn.toolTip = "Live Metal Hardware Telemetry & Benchmark"
+
+        settingsBtn.bezelStyle = .rounded
+        settingsBtn.controlSize = .regular
+        settingsBtn.title = ""
+        settingsBtn.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: "Settings")
+        settingsBtn.imagePosition = .imageOnly
+        settingsBtn.target = self
+        settingsBtn.action = #selector(toggleSettingsPopover(_:))
+        settingsBtn.toolTip = "Inference & Hardware Settings (⌘,)"
+
+        window?.toolbar = tb
+    }
+
+    private func rebuildModelMenu() {
+        modelPopup.removeAllItems()
+        for m in discoveredModels {
+            modelPopup.addItem(withTitle: m.name)
+            modelPopup.lastItem?.toolTip = "\(m.path) (\(m.sizeDescription))"
+        }
+        if !discoveredModels.contains(where: { $0.path == settings.selectedModelPath }) {
+            let folderName = (settings.selectedModelPath as NSString).lastPathComponent
+            modelPopup.addItem(withTitle: folderName.isEmpty ? "Custom Model" : folderName)
+        }
+        modelPopup.menu?.addItem(.separator())
+        modelPopup.addItem(withTitle: "Choose Model Folder...")
+
+        if let idx = discoveredModels.firstIndex(where: { $0.path == settings.selectedModelPath }) {
+            modelPopup.selectItem(at: idx)
+        } else {
+            modelPopup.selectItem(at: 0)
+        }
+        modelPopup.sizeToFit()
+    }
+
+    private func wireCallbacks() {
+        sidebarVC.onNewChat = { [weak self] in self?.createNewChat() }
+        sidebarVC.onSelectSession = { [weak self] id in self?.selectSession(id) }
+        sidebarVC.onDeleteSession = { [weak self] id in self?.deleteSession(id) }
+        sidebarVC.onRenameSession = { [weak self] id, name in self?.renameSession(id, name: name) }
+
+        chatVC.onSendMessage = { [weak self] text in self?.sendUserMessage(text) }
+        chatVC.onStopGeneration = { [weak self] in self?.stopGeneration() }
+        chatVC.onRegenerateLast = { [weak self] in self?.regenerateLastResponse() }
+
+        telemetryVC.onRunBenchmark = { [weak self] in self?.runHardwareBenchmark() }
+    }
+
+    // MARK: - Engine Lifecycle
+
+    func startModelLoad() {
+        stopGeneration()
+        let shader = ModelDiscovery.shaderPath()
+        let cache = ModelDiscovery.shaderCacheDir()
+        let tokDir = ModelDiscovery.discoverTokenizerDir(preferredModelDir: settings.selectedModelPath) ?? settings.tokenizerPath
+        settings.tokenizerPath = tokDir
+
+        chatVC.setEngineReady(false, hardwareLine: "Loading \( (settings.selectedModelPath as NSString).lastPathComponent )...")
+        chatVC.updateLoadingState(visible: true, progress: 0.02, stage: "Initializing Metal engine...")
+        telemetryBtn.title = " Loading..."
+
+        settings.selectedModelPath.withCString { mPtr in
+            tokDir.withCString { tPtr in
+                shader.withCString { sPtr in
+                    cache.withCString { cPtr in
+                        qwen4_runner_load_async(
+                            runner, mPtr, tPtr, sPtr, cPtr,
+                            settings.contextLength,
+                            settings.warmWeightsOnLaunch ? 1 : 0
+                        )
+                    }
+                }
+            }
+        }
+        startStatusPolling()
+    }
+
+    func runHardwareBenchmark() {
+        guard activeGenId == 0 else { return }
+        qwen4_runner_benchmark_async(runner, 10, 100)
+        telemetryBtn.title = " Benchmarking..."
+        startStatusPolling()
+    }
+
+    // MARK: - Sessions
+
+    @objc func createNewChat() {
+        stopGeneration()
+        if let cur = currentSession, cur.messages.isEmpty {
+            chatVC.focusComposer()
+            return
+        }
+        let fresh = ChatSession()
+        sessions.insert(fresh, at: 0)
+        currentSessionId = fresh.id
+        store.save(sessions)
+        refreshSidebar()
+        chatVC.loadSession(fresh)
+        qwen4_runner_reset_async(runner)
+        chatVC.focusComposer()
+    }
+
+    func clearCurrentConversation() {
+        stopGeneration()
+        guard let idx = currentSessionIndex else { return }
+        sessions[idx].messages.removeAll()
+        sessions[idx].title = "New Chat"
+        sessions[idx].updatedAt = Date()
+        store.save(sessions)
+        refreshSidebar()
+        chatVC.loadSession(sessions[idx])
+        qwen4_runner_reset_async(runner)
+        chatVC.focusComposer()
+    }
+
+    private func selectSession(_ id: UUID) {
+        guard id != currentSessionId else { return }
+        stopGeneration()
+        currentSessionId = id
+        if let s = currentSession {
+            chatVC.loadSession(s)
+        }
+        refreshSidebar()
+        chatVC.focusComposer()
+    }
+
+    private func deleteSession(_ id: UUID) {
+        if id == currentSessionId { stopGeneration() }
+        sessions.removeAll { $0.id == id }
+        if sessions.isEmpty {
+            let fresh = ChatSession()
+            sessions = [fresh]
+            currentSessionId = fresh.id
+            chatVC.loadSession(fresh)
+            qwen4_runner_reset_async(runner)
+        } else if id == currentSessionId {
+            currentSessionId = sessions[0].id
+            chatVC.loadSession(sessions[0])
+        }
+        store.save(sessions)
+        refreshSidebar()
+    }
+
+    private func renameSession(_ id: UUID, name: String) {
+        if let idx = sessions.firstIndex(where: { $0.id == id }) {
+            sessions[idx].title = name
+            store.save(sessions)
+            refreshSidebar()
+        }
+    }
+
+    private func refreshSidebar() {
+        sidebarVC.update(sessions: sessions, selectedId: currentSessionId)
+    }
+
+    // MARK: - Chat Generation (Zero-Overhead Pipelined Streaming!)
+
+    func sendUserMessage(_ text: String) {
+        guard activeGenId == 0, let sIdx = currentSessionIndex else { return }
+
+        let userMsg = ChatMessage(role: .user, content: text)
+        sessions[sIdx].messages.append(userMsg)
+        if sessions[sIdx].title == "New Chat" {
+            let clean = text.replacingOccurrences(of: "\n", with: " ")
+            sessions[sIdx].title = String(clean.prefix(38))
+        }
+        sessions[sIdx].updatedAt = Date()
+        chatVC.appendUserMessage(userMsg)
+        refreshSidebar()
+
+        launchGeneration(forSessionIndex: sIdx)
+    }
+
+    private func regenerateLastResponse() {
+        guard activeGenId == 0, let sIdx = currentSessionIndex else { return }
+        if sessions[sIdx].messages.last?.role == .assistant {
+            sessions[sIdx].messages.removeLast()
+        }
+        guard !sessions[sIdx].messages.isEmpty else { return }
+        chatVC.loadSession(sessions[sIdx])
+        launchGeneration(forSessionIndex: sIdx)
+    }
+
+    private func launchGeneration(forSessionIndex sIdx: Int) {
+        // Build prompt message array (optional user system prompt + conversation history)
+        var promptMessages: [ChatMessage] = []
+        let sys = settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sys.isEmpty {
+            promptMessages.append(ChatMessage(role: .system, content: sys))
+        }
+        promptMessages.append(contentsOf: sessions[sIdx].messages)
+
+        // Append placeholder assistant message
+        let thinkOff = (settings.reasoningEffort == .off)
+        let asstMsg = ChatMessage(role: .assistant, content: "", reasoning: "", generatedThinkOff: thinkOff)
+        sessions[sIdx].messages.append(asstMsg)
+        activeAssistantMsgId = asstMsg.id
+        activeThinkBuffer = ""
+        activeContentBuffer = ""
+        activeRawTokens.removeAll(keepingCapacity: true)
+        activeGenThinkOff = thinkOff
+        chatVC.beginAssistantStreaming(asstMsg)
+
+        // Prepare C structs safely
+        var genParams = Qwen4GenParams()
+        genParams.max_new_tokens    = settings.maxNewTokens
+        genParams.temperature       = settings.temperature
+        genParams.top_p             = settings.topP
+        genParams.top_k             = settings.topK
+        genParams.seed              = UInt64.random(in: 1...UInt64.max)
+        genParams.mtp_k             = settings.mtpK
+        genParams.preserve_thinking = settings.preserveThinking ? 1 : 0
+        let effortBytes = Array(settings.reasoningEffort.rawValue.utf8)
+        withUnsafeMutableBytes(of: &genParams.reasoning_effort) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in effortBytes.prefix(15).enumerated() { buf[i] = b }
+        }
+
+        // Convert Swift messages to temporary C strings + raw_tokens pointers
+        var rolePtrs: [UnsafeMutablePointer<CChar>] = []
+        var contentPtrs: [UnsafeMutablePointer<CChar>] = []
+        var reasonPtrs: [UnsafeMutablePointer<CChar>?] = []
+        var tokPtrs: [UnsafeMutablePointer<Int32>?] = []
+        var cMsgs: [Qwen4ChatMessageC] = []
+        cMsgs.reserveCapacity(promptMessages.count)
+
+        for m in promptMessages {
+            let rPtr = strdup(m.role.rawValue)!
+            let cPtr = strdup(m.content)!
+            let rsPtr = m.reasoning.isEmpty ? nil : strdup(m.reasoning)
+            var tPtr: UnsafeMutablePointer<Int32>? = nil
+            var tCnt: Int32 = 0
+            if let rtoks = m.rawTokenIds, !rtoks.isEmpty {
+                let p = UnsafeMutablePointer<Int32>.allocate(capacity: rtoks.count)
+                rtoks.withUnsafeBufferPointer { src in
+                    p.initialize(from: src.baseAddress!, count: rtoks.count)
+                }
+                tPtr = p
+                tCnt = Int32(rtoks.count)
+            }
+            rolePtrs.append(rPtr)
+            contentPtrs.append(cPtr)
+            reasonPtrs.append(rsPtr)
+            tokPtrs.append(tPtr)
+            cMsgs.append(Qwen4ChatMessageC(
+                role: rPtr,
+                content: cPtr,
+                reasoning_content: rsPtr,
+                raw_tokens: tPtr,
+                n_raw_tokens: tCnt,
+                generated_think_off: m.generatedThinkOff ? 1 : 0
+            ))
+        }
+
+        let gid = cMsgs.withUnsafeBufferPointer { buf in
+            withUnsafePointer(to: &genParams) { pPtr in
+                qwen4_runner_generate_async(runner, buf.baseAddress, Int32(buf.count), pPtr)
+            }
+        }
+
+        for p in rolePtrs { free(p) }
+        for p in contentPtrs { free(p) }
+        for p in reasonPtrs { if let p = p { free(p) } }
+        for p in tokPtrs { p?.deallocate() }
+
+        if gid <= 0 {
+            sessions[sIdx].messages.removeLast()
+            activeAssistantMsgId = nil
+            chatVC.loadSession(sessions[sIdx])
+            return
+        }
+
+        activeGenId = gid
+        uiTicksCount = 0
+        lastTelemetryUpdateTick = 0
+        chatVC.setGenerating(true, kvHint: "Generating on Metal GPU... (Esc or ⌘. to stop)")
+        startStreamTimer()
+    }
+
+    @objc func stopGeneration() {
+        guard activeGenId != 0 else { return }
+        qwen4_runner_cancel(runner)
+    }
+
+    // MARK: - Zero-Overhead Timers
+
+    private func stopTimers() {
+        statusTimer?.cancel(); statusTimer = nil
+        streamTimer?.cancel(); streamTimer = nil
+    }
+
+    private func startStatusPolling() {
+        if statusTimer != nil { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: 0.2, leeway: .milliseconds(30))
+        t.setEventHandler { [weak self] in self?.pollStatus() }
+        t.resume()
+        statusTimer = t
+    }
+
+    private func pollStatus() {
+        var tel = Qwen4LiveTelemetry()
+        qwen4_runner_get_telemetry(runner, &tel)
+
+        var bench = Qwen4BenchResult()
+        let hasBench = qwen4_runner_get_last_bench(runner, &bench) != 0
+
+        let stage = withUnsafePointer(to: tel.load_stage) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: 128) { String(cString: $0) }
+        }
+        let devName = withUnsafePointer(to: tel.device_name) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: 128) { String(cString: $0) }
+        }
+
+        switch tel.state {
+        case Int32(QWEN4_RUNNER_LOADING.rawValue):
+            let pct = Int((tel.load_progress * 100.0).rounded())
+            chatVC.updateLoadingState(visible: true, progress: tel.load_progress, stage: "\(stage) (\(pct)%)")
+            telemetryBtn.title = " Loading \(pct)%..."
+        case Int32(QWEN4_RUNNER_ERROR.rawValue):
+            let errStr = withUnsafePointer(to: tel.error_msg) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+            }
+            chatVC.updateLoadingState(visible: true, progress: 0, stage: "Error: \(errStr)", isError: true)
+            telemetryBtn.title = " Engine Error"
+            statusTimer?.cancel(); statusTimer = nil
+            if selfTestMode {
+                fputs("[SELF_TEST_ERROR] \(errStr)\n", stderr)
+                fflush(stderr)
+                exit(1)
+            }
+        case Int32(QWEN4_RUNNER_BENCH.rawValue):
+            telemetryBtn.title = " Benchmarking..."
+        case Int32(QWEN4_RUNNER_READY.rawValue):
+            chatVC.updateLoadingState(visible: false, progress: 1.0, stage: "Ready")
+            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · Q4_g64 Metal · %dK Ctx",
+                                devName.isEmpty ? "Apple Silicon" : devName,
+                                tel.gpu_alloc_gb, tel.gpu_max_gb, Int(tel.max_seq / 1024))
+            chatVC.setEngineReady(true, hardwareLine: hwLine)
+            sidebarVC.updateHardwareCaption("\(devName.isEmpty ? "Apple Silicon" : devName) · \(String(format: "%.1f GB", tel.gpu_alloc_gb))")
+            updateTelemetryPill(tel)
+            chatVC.updateFooterHint("KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens · Ready")
+            if telemetryPopover?.isShown != true {
+                statusTimer?.cancel(); statusTimer = nil
+            }
+            if selfTestMode && selfTestStage == 0 {
+                selfTestStage = 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.runNextSelfTestStep()
+                }
+            }
+        default:
+            break
+        }
+
+        if telemetryPopover?.isShown == true {
+            telemetryVC.update(telemetry: tel, benchResult: hasBench ? bench : nil)
+        }
+    }
+
+    private func startStreamTimer() {
+        streamTimer?.cancel()
+        let interval = settings.uiRefreshMode.intervalSeconds
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(2))
+        t.setEventHandler { [weak self] in self?.drainStreamTick() }
+        t.resume()
+        streamTimer = t
+    }
+
+    private func drainStreamTick() {
+        var batch = Qwen4DrainBatch()
+        qwen4_runner_drain(runner, &batch)
+        defer { qwen4_runner_free_drain(&batch) }
+
+        guard batch.generation_id == activeGenId else { return }
+
+        let thinkDelta: String
+        if let p = batch.thinking_utf8, batch.thinking_len > 0 {
+            thinkDelta = String(decoding: UnsafeBufferPointer(start: UnsafeRawPointer(p).assumingMemoryBound(to: UInt8.self), count: batch.thinking_len), as: UTF8.self)
+        } else {
+            thinkDelta = ""
+        }
+
+        let contentDelta: String
+        if let p = batch.content_utf8, batch.content_len > 0 {
+            contentDelta = String(decoding: UnsafeBufferPointer(start: UnsafeRawPointer(p).assumingMemoryBound(to: UInt8.self), count: batch.content_len), as: UTF8.self)
+        } else {
+            contentDelta = ""
+        }
+
+        if let rp = batch.raw_tokens, batch.n_raw_tokens > 0 {
+            activeRawTokens.append(contentsOf: UnsafeBufferPointer(start: rp, count: Int(batch.n_raw_tokens)))
+        }
+
+        uiTicksCount += 1
+        var tel = Qwen4LiveTelemetry()
+        let wantTelUpdate = (batch.finished != 0) || (uiTicksCount - lastTelemetryUpdateTick >= 6)
+        if wantTelUpdate || !thinkDelta.isEmpty {
+            qwen4_runner_get_telemetry(runner, &tel)
+        }
+
+        if !thinkDelta.isEmpty || !contentDelta.isEmpty {
+            activeThinkBuffer += thinkDelta
+            activeContentBuffer += contentDelta
+            chatVC.appendStreamingDelta(
+                thinking: thinkDelta,
+                content: contentDelta,
+                isThinkingNow: tel.is_thinking != 0,
+                thinkingTokens: Int(tel.thinking_tokens),
+                thinkingSec: tel.thinking_sec
+            )
+        }
+
+        if wantTelUpdate {
+            lastTelemetryUpdateTick = uiTicksCount
+            updateTelemetryPill(tel)
+            if telemetryPopover?.isShown == true {
+                var bench = Qwen4BenchResult()
+                let hasB = qwen4_runner_get_last_bench(runner, &bench) != 0
+                telemetryVC.update(telemetry: tel, benchResult: hasB ? bench : nil)
+            }
+        }
+
+        if batch.finished != 0 {
+            streamTimer?.cancel(); streamTimer = nil
+            finishActiveGeneration(tel: tel, cancelled: batch.cancelled != 0)
+        }
+    }
+
+    private func finishActiveGeneration(tel: Qwen4LiveTelemetry, cancelled: Bool) {
+        let metrics = MessageMetrics(
+            wallTps: tel.decode_wall_tps,
+            gpuTps: tel.decode_gpu_tps,
+            hostOverheadPct: tel.host_overhead_pct,
+            ttftMs: tel.ttft_ms,
+            prefillTps: tel.prefill_tps,
+            effBwGbs: tel.eff_bw_gbs,
+            pctCeiling: tel.pct_hw_ceiling,
+            generatedTokens: Int(tel.generated_tokens),
+            thinkingTokens: Int(tel.thinking_tokens),
+            thinkingSec: tel.thinking_sec,
+            cacheHitTokens: Int(tel.cache_hit_tokens),
+            prefilledTokens: Int(tel.prefilled_tokens)
+        )
+
+        if let sIdx = currentSessionIndex,
+           let mId = activeAssistantMsgId,
+           let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
+            sessions[sIdx].messages[mIdx].content = activeContentBuffer
+            sessions[sIdx].messages[mIdx].reasoning = activeThinkBuffer
+            sessions[sIdx].messages[mIdx].rawTokenIds = activeRawTokens
+            sessions[sIdx].messages[mIdx].generatedThinkOff = activeGenThinkOff
+            sessions[sIdx].messages[mIdx].metrics = metrics
+            sessions[sIdx].updatedAt = Date()
+            if !selfTestMode { store.save(sessions) }
+        }
+
+        chatVC.finalizeAssistantStreaming(
+            content: activeContentBuffer,
+            reasoning: activeThinkBuffer,
+            metrics: metrics
+        )
+
+        activeGenId = 0
+        activeAssistantMsgId = nil
+        updateTelemetryPill(tel)
+        let cancelTag = cancelled ? " · Stopped" : ""
+        chatVC.setGenerating(false, kvHint: "KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens\(cancelTag)")
+        refreshSidebar()
+
+        if selfTestMode {
+            print(String(
+                format: "[SELF_TEST_TURN_%d] wall=%.2f tok/s | gpu=%.2f tok/s | overhead=%.2f%% | bw=%.1f GB/s (%.1f%%) | ttft=%.1f ms | gen=%d tok | cache_hit=%d tok | prefilled=%d tok",
+                selfTestStage, metrics.wallTps, metrics.gpuTps, metrics.hostOverheadPct,
+                metrics.effBwGbs, metrics.pctCeiling, metrics.ttftMs,
+                metrics.generatedTokens, metrics.cacheHitTokens, metrics.prefilledTokens
+            ))
+            fflush(stdout)
+            selfTestStage += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.runNextSelfTestStep()
+            }
+        }
+    }
+
+    private func runNextSelfTestStep() {
+        if selfTestStage == 1 {
+            // Turn 1: Rich Japanese + Swift code prompt to test streaming speed, Japanese UTF-8, & Markdown rendering!
+            sendUserMessage("Apple Silicon M1 MaxのUnified MemoryがLLM推論で高速な理由を3つの箇条書きで簡潔に解説し、最後に簡単なSwiftの関数例をコードブロックで1つ示してください。")
+        } else if selfTestStage == 2 {
+            // Turn 2: Follow-up to prove 100% live Multi-Turn KV Prefix Cache Hit!
+            sendUserMessage("ありがとう！ではその仕組みにおいてメモリ帯域幅が推論速度にどう影響するか、2文で簡潔に補足してください。")
+        } else if selfTestStage == 3 {
+            // Capture Retina screenshot of the full live window (including unified toolbar!) if requested, then exit cleanly!
+            if let path = selfTestScreenshotPath, let win = self.window, let targetView = win.contentView?.superview ?? win.contentView {
+                win.displayIfNeeded()
+                let bounds = targetView.bounds
+                if let rep = targetView.bitmapImageRepForCachingDisplay(in: bounds) {
+                    targetView.cacheDisplay(in: bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: path))
+                        print("[SELF_TEST] Saved live UI screenshot to \(path)")
+                        fflush(stdout)
+                    }
+                }
+            }
+            print("[SELF_TEST] COMPLETE")
+            fflush(stdout)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func updateTelemetryPill(_ t: Qwen4LiveTelemetry) {
+        if t.decode_wall_tps > 0 {
+            telemetryBtn.title = String(format: " %.1f tok/s · %.0f GB/s", t.decode_wall_tps, t.eff_bw_gbs)
+        } else {
+            telemetryBtn.title = " Ready · KV \(t.seq_pos)"
+        }
+    }
+
+    // MARK: - Toolbar Actions
+
+    @objc private func modelSelected(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        if idx < discoveredModels.count {
+            let chosen = discoveredModels[idx]
+            if chosen.path != settings.selectedModelPath {
+                settings.selectedModelPath = chosen.path
+                settings.save()
+                startModelLoad()
+            }
+        } else if sender.selectedItem?.title == "Choose Model Folder..." {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.message = "Select a converted qwen4-metal model directory containing manifest.json"
+            panel.directoryURL = URL(fileURLWithPath: ModelDiscovery.defaultModelsRoot)
+            if panel.runModal() == .OK, let url = panel.url {
+                settings.selectedModelPath = url.path
+                settings.save()
+                discoveredModels = ModelDiscovery.discoverModels()
+                rebuildModelMenu()
+                startModelLoad()
+            } else {
+                rebuildModelMenu()
+            }
+        }
+    }
+
+    @objc private func effortChanged(_ sender: NSSegmentedControl) {
+        settings.reasoningEffort = ReasoningEffort.fromSegment(sender.selectedSegment)
+        settings.save()
+    }
+
+    @objc func toggleTelemetryPopover(_ sender: Any?) {
+        if let pop = telemetryPopover, pop.isShown {
+            pop.performClose(sender)
+            return
+        }
+        let pop = NSPopover()
+        pop.contentViewController = telemetryVC
+        pop.behavior = .transient
+        telemetryPopover = pop
+
+        var tel = Qwen4LiveTelemetry()
+        qwen4_runner_get_telemetry(runner, &tel)
+        var bench = Qwen4BenchResult()
+        let hasB = qwen4_runner_get_last_bench(runner, &bench) != 0
+        telemetryVC.update(telemetry: tel, benchResult: hasB ? bench : nil)
+
+        pop.show(relativeTo: telemetryBtn.bounds, of: telemetryBtn, preferredEdge: .minY)
+        startStatusPolling()
+    }
+
+    @objc func toggleSettingsPopover(_ sender: Any?) {
+        if let pop = settingsPopover, pop.isShown {
+            pop.performClose(sender)
+            return
+        }
+        let vc = SettingsPopoverViewController(settings: settings)
+        vc.onSettingsChanged = { [weak self] newSettings, needsReload in
+            guard let self = self else { return }
+            self.settings = newSettings
+            self.settings.save()
+            if needsReload {
+                self.startModelLoad()
+            }
+        }
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        settingsPopover = pop
+        pop.show(relativeTo: settingsBtn.bounds, of: settingsBtn, preferredEdge: .minY)
+    }
+
+    @objc func toggleSidebar(_ sender: Any?) {
+        splitVC.toggleSidebar(sender)
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.toggleSidebar, .modelPicker, .flexibleSpace, .effortControl, .telemetryPill, .settingsButton]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.toggleSidebar, .modelPicker, .flexibleSpace, .effortControl, .telemetryPill, .settingsButton]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        switch itemIdentifier {
+        case .modelPicker:
+            item.label = "Model"
+            item.view = modelPopup
+            item.visibilityPriority = .high
+        case .effortControl:
+            item.label = "Reasoning"
+            item.view = effortSeg
+            item.visibilityPriority = .standard
+        case .telemetryPill:
+            item.label = "Telemetry"
+            item.view = telemetryBtn
+            item.visibilityPriority = .high
+        case .settingsButton:
+            item.label = "Settings"
+            item.view = settingsBtn
+            item.visibilityPriority = .high
+        default:
+            return nil
+        }
+        return item
+    }
+}

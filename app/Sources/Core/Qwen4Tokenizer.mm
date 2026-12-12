@@ -1,0 +1,602 @@
+#import <Foundation/Foundation.h>
+#include "Qwen4Tokenizer.h"
+
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace {
+
+static constexpr uint32_t kNoRank = std::numeric_limits<uint32_t>::max();
+
+// Fast branchless Base64 decode for tiktoken.model loading
+static bool base64_decode(const char* src, size_t len, std::string& out) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    out.reserve((len * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (size_t i = 0; i < len; i++) {
+        int8_t d = T[(uint8_t)src[i]];
+        if (d == -2) break;
+        if (d == -1) return false;
+        val = (val << 6) | (uint32_t)d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((char)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return true;
+}
+
+struct SVHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        // FNV-1a 64-bit
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : sv) {
+            h ^= (uint64_t)c;
+            h *= 1099511628211ULL;
+        }
+        return (size_t)h;
+    }
+};
+
+struct SVEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
+static std::string trim_whitespace_utf8(std::string_view s) {
+    // Match Python str.strip() for ASCII + common Unicode whitespace via NSString
+    if (s.empty()) return {};
+    @autoreleasepool {
+        NSString* ns = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
+        if (!ns) return std::string(s);
+        NSString* trimmed = [ns stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        const char* u = trimmed.UTF8String;
+        return u ? std::string(u) : std::string();
+    }
+}
+
+// Compute length of complete valid UTF-8 prefix (holding back only trailing incomplete valid multi-byte codepoints)
+static size_t utf8_complete_prefix_len(const std::string& buf) {
+    const size_t n = buf.size();
+    if (n == 0) return 0;
+    // Inspect at most the last 3 bytes for a valid incomplete lead sequence
+    size_t check = std::min<size_t>(n, 3);
+    for (size_t back = 1; back <= check; back++) {
+        uint8_t b = (uint8_t)buf[n - back];
+        if ((b & 0x80) == 0) {
+            // ASCII byte: everything up to here is complete
+            return n;
+        }
+        if ((b & 0xC0) == 0xC0) {
+            // Found a UTF-8 lead byte at position (n - back)
+            size_t expected = 0;
+            if ((b & 0xE0) == 0xC0) expected = 2;
+            else if ((b & 0xF0) == 0xE0) expected = 3;
+            else if ((b & 0xF8) == 0xF0) expected = 4;
+            else return n; // invalid lead byte -> flush as-is
+            if (back < expected) {
+                // Verify bytes after lead are valid continuation bytes (10xxxxxx)
+                bool valid_cont = true;
+                for (size_t k = 1; k < back; k++) {
+                    if (((uint8_t)buf[n - back + k] & 0xC0) != 0x80) { valid_cont = false; break; }
+                }
+                if (valid_cont) return n - back;
+            }
+            return n;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+struct Qwen4Tokenizer {
+    std::vector<std::string> id_to_bytes;
+    std::unordered_map<std::string_view, int32_t, SVHash, SVEq> bytes_to_id;
+    std::unordered_map<std::string, int32_t> special_to_id;
+    std::vector<std::pair<std::string, int32_t>> special_sorted; // longest-first for greedy matching
+    std::unordered_set<int32_t> special_id_set;
+
+    int32_t num_base_tokens = 0;
+    int32_t vocab_size      = 0;
+    int32_t eos_id          = 248046;
+    int32_t eot_id          = 248044;
+    int32_t im_start_id     = 248045;
+    int32_t think_start_id  = 248068;
+    int32_t think_end_id    = 248069;
+
+    NSRegularExpression* pat_regex = nil;
+    NSRegularExpression* special_regex = nil;
+
+    void bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const {
+        if (piece.empty()) return;
+        // O(1) fast path: whole piece is already a single vocabulary token (>90% of words!)
+        auto it = bytes_to_id.find(piece);
+        if (it != bytes_to_id.end()) {
+            out.push_back(it->second);
+            return;
+        }
+        const size_t n = piece.size();
+        if (n == 1) {
+            // Single byte must exist in byte-level BPE vocab
+            auto bit = bytes_to_id.find(piece);
+            if (bit != bytes_to_id.end()) out.push_back(bit->second);
+            return;
+        }
+
+        // Exact tiktoken _byte_pair_merge algorithm
+        struct Part {
+            uint32_t start;
+            uint32_t rank;
+        };
+        std::vector<Part> parts;
+        parts.reserve(n + 1);
+
+        auto get_rank = [&](const std::vector<Part>& ps, size_t idx) -> uint32_t {
+            if (idx + 2 >= ps.size()) return kNoRank;
+            std::string_view sv(piece.data() + ps[idx].start, ps[idx + 2].start - ps[idx].start);
+            auto fit = bytes_to_id.find(sv);
+            return (fit != bytes_to_id.end()) ? (uint32_t)fit->second : kNoRank;
+        };
+
+        for (size_t i = 0; i <= n; i++) {
+            parts.push_back({(uint32_t)i, kNoRank});
+        }
+        for (size_t i = 0; i + 2 <= n; i++) {
+            std::string_view sv(piece.data() + i, 2);
+            auto fit = bytes_to_id.find(sv);
+            if (fit != bytes_to_id.end()) parts[i].rank = (uint32_t)fit->second;
+        }
+
+        while (parts.size() > 2) {
+            uint32_t min_rank = kNoRank;
+            size_t   min_idx  = 0;
+            const size_t limit = parts.size() - 2;
+            for (size_t i = 0; i < limit; i++) {
+                if (parts[i].rank < min_rank) {
+                    min_rank = parts[i].rank;
+                    min_idx  = i;
+                }
+            }
+            if (min_rank == kNoRank) break;
+
+            // Merge part[min_idx] and part[min_idx + 1]
+            parts.erase(parts.begin() + (ptrdiff_t)(min_idx + 1));
+            parts[min_idx].rank = get_rank(parts, min_idx);
+            if (min_idx > 0) {
+                parts[min_idx - 1].rank = get_rank(parts, min_idx - 1);
+            }
+        }
+
+        for (size_t i = 0; i + 1 < parts.size(); i++) {
+            std::string_view sv(piece.data() + parts[i].start, parts[i + 1].start - parts[i].start);
+            auto fit = bytes_to_id.find(sv);
+            if (fit != bytes_to_id.end()) {
+                out.push_back(fit->second);
+            }
+        }
+    }
+
+    void encode_ordinary(std::string_view utf8, std::vector<int32_t>& out) const {
+        if (utf8.empty()) return;
+        @autoreleasepool {
+            NSString* ns = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
+            if (!ns) {
+                // Fallback: raw BPE on bytes
+                bpe_encode_piece(utf8, out);
+                return;
+            }
+            NSRange full = NSMakeRange(0, ns.length);
+            [pat_regex enumerateMatchesInString:ns options:0 range:full usingBlock:^(NSTextCheckingResult* match, NSMatchingFlags, BOOL*) {
+                if (!match) return;
+                NSRange r = match.range;
+                if (r.length == 0) return;
+                NSString* sub = [ns substringWithRange:r];
+                const char* u = sub.UTF8String;
+                if (u) bpe_encode_piece(std::string_view(u), out);
+            }];
+        }
+    }
+
+    void encode_segment(std::string_view utf8, bool allow_special, std::vector<int32_t>& out) const {
+        if (utf8.empty()) return;
+        if (!allow_special) {
+            encode_ordinary(utf8, out);
+            return;
+        }
+        // Split around special tokens (exact match to tiktoken allowed_special="all")
+        @autoreleasepool {
+            NSString* ns = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
+            if (!ns) {
+                encode_ordinary(utf8, out);
+                return;
+            }
+            NSUInteger cursor = 0;
+            NSUInteger totalLen = ns.length;
+            NSRange full = NSMakeRange(0, totalLen);
+            NSArray<NSTextCheckingResult*>* matches = [special_regex matchesInString:ns options:0 range:full];
+            for (NSTextCheckingResult* m in matches) {
+                NSRange r = m.range;
+                if (r.location > cursor) {
+                    NSString* plain = [ns substringWithRange:NSMakeRange(cursor, r.location - cursor)];
+                    const char* u = plain.UTF8String;
+                    if (u) encode_ordinary(std::string_view(u), out);
+                }
+                NSString* sp = [ns substringWithRange:r];
+                const char* sp_u = sp.UTF8String;
+                if (sp_u) {
+                    auto it = special_to_id.find(std::string(sp_u));
+                    if (it != special_to_id.end()) out.push_back(it->second);
+                }
+                cursor = r.location + r.length;
+            }
+            if (cursor < totalLen) {
+                NSString* tail = [ns substringWithRange:NSMakeRange(cursor, totalLen - cursor)];
+                const char* u = tail.UTF8String;
+                if (u) encode_ordinary(std::string_view(u), out);
+            }
+        }
+    }
+};
+
+struct Qwen4UTF8Stream {
+    std::string pending;
+};
+
+extern "C" {
+
+Qwen4Tokenizer* qwen4_tok_create(const char* tokenizer_dir) {
+    if (!tokenizer_dir) return nullptr;
+    @autoreleasepool {
+        auto* tok = new Qwen4Tokenizer();
+
+        // 1. Load tiktoken.model (base64_piece rank)
+        std::string vocab_path = std::string(tokenizer_dir) + "/tiktoken.model";
+        std::ifstream fin(vocab_path, std::ios::binary);
+        if (!fin) {
+            fprintf(stderr, "Failed to open tiktoken.model: %s\n", vocab_path.c_str());
+            delete tok;
+            return nullptr;
+        }
+        tok->id_to_bytes.reserve(248320);
+
+        std::string line;
+        std::string decoded;
+        int32_t max_base_id = -1;
+        while (std::getline(fin, line)) {
+            if (line.empty()) continue;
+            if (line.back() == '\r') line.pop_back();
+            size_t sp = line.find(' ');
+            if (sp == std::string::npos) continue;
+            if (!base64_decode(line.data(), sp, decoded)) continue;
+            int32_t rank = (int32_t)std::strtol(line.c_str() + sp + 1, nullptr, 10);
+            if (rank >= (int32_t)tok->id_to_bytes.size()) {
+                tok->id_to_bytes.resize((size_t)rank + 1);
+            }
+            tok->id_to_bytes[rank] = decoded;
+            if (rank > max_base_id) max_base_id = rank;
+        }
+        tok->num_base_tokens = max_base_id + 1;
+        tok->vocab_size = tok->num_base_tokens + 276;
+        tok->id_to_bytes.resize((size_t)tok->vocab_size);
+        // Populate string_view map AFTER final resize so all string buffers are stable forever!
+        tok->bytes_to_id.reserve((size_t)tok->num_base_tokens * 4 / 3);
+        for (int32_t r = 0; r < tok->num_base_tokens; r++) {
+            if (!tok->id_to_bytes[r].empty()) {
+                tok->bytes_to_id.emplace(std::string_view(tok->id_to_bytes[r]), r);
+            }
+        }
+
+        // 2. Load tokenizer_config.json for special tokens
+        std::string cfg_path = std::string(tokenizer_dir) + "/tokenizer_config.json";
+        NSData* cfgData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:cfg_path.c_str()]];
+        std::unordered_map<int32_t, std::string> known_specials;
+        if (cfgData) {
+            NSDictionary* cfg = [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:nil];
+            NSDictionary* added = cfg[@"added_tokens_decoder"];
+            if ([added isKindOfClass:[NSDictionary class]]) {
+                for (NSString* key in added) {
+                    int32_t tid = [key intValue];
+                    id val = added[key];
+                    NSString* content = [val isKindOfClass:[NSDictionary class]] ? val[@"content"] : [val description];
+                    if (content) known_specials[tid] = std::string(content.UTF8String);
+                }
+            }
+        }
+
+        for (int32_t tid = tok->num_base_tokens; tid < tok->vocab_size; tid++) {
+            auto it = known_specials.find(tid);
+            std::string s = (it != known_specials.end())
+                ? it->second
+                : ("<|reserved_token_" + std::to_string(tid) + "|>");
+            tok->id_to_bytes[tid] = s;
+            tok->special_to_id[s] = tid;
+            tok->special_id_set.insert(tid);
+            tok->special_sorted.emplace_back(s, tid);
+        }
+
+        auto get_sp = [&](const char* name, int32_t def_id) {
+            auto it = tok->special_to_id.find(name);
+            return (it != tok->special_to_id.end()) ? it->second : def_id;
+        };
+        tok->eos_id         = get_sp("<|im_end|>", 248046);
+        tok->eot_id         = get_sp("<|endoftext|>", 248044);
+        tok->im_start_id    = get_sp("<|im_start|>", 248045);
+        tok->think_start_id = get_sp("<think>", 248068);
+        tok->think_end_id   = get_sp("</think>", 248069);
+
+        // 3. Compile pre-tokenization ICU regex (exact PAT_STR from Qwen4 tokenizer_config.json)
+        NSString* patStr = @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        NSError* err = nil;
+        tok->pat_regex = [NSRegularExpression regularExpressionWithPattern:patStr options:0 error:&err];
+        if (!tok->pat_regex) {
+            fprintf(stderr, "Failed to compile PAT_STR regex: %s\n", err.localizedDescription.UTF8String);
+            delete tok;
+            return nullptr;
+        }
+
+        // 4. Compile special-token alternation regex (longest first!)
+        std::sort(tok->special_sorted.begin(), tok->special_sorted.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        NSMutableArray<NSString*>* escaped = [NSMutableArray arrayWithCapacity:tok->special_sorted.size()];
+        for (const auto& kv : tok->special_sorted) {
+            NSString* s = [NSString stringWithUTF8String:kv.first.c_str()];
+            if (s) [escaped addObject:[NSRegularExpression escapedPatternForString:s]];
+        }
+        NSString* spPat = [escaped componentsJoinedByString:@"|"];
+        tok->special_regex = [NSRegularExpression regularExpressionWithPattern:spPat options:0 error:&err];
+        if (!tok->special_regex) {
+            fprintf(stderr, "Failed to compile special regex: %s\n", err.localizedDescription.UTF8String);
+            delete tok;
+            return nullptr;
+        }
+
+        return tok;
+    }
+}
+
+void qwen4_tok_destroy(Qwen4Tokenizer* tok) {
+    delete tok;
+}
+
+int32_t qwen4_tok_vocab_size(const Qwen4Tokenizer* tok)     { return tok ? tok->vocab_size : 0; }
+int32_t qwen4_tok_eos_id(const Qwen4Tokenizer* tok)         { return tok ? tok->eos_id : 248046; }
+int32_t qwen4_tok_eot_id(const Qwen4Tokenizer* tok)         { return tok ? tok->eot_id : 248044; }
+int32_t qwen4_tok_im_start_id(const Qwen4Tokenizer* tok)    { return tok ? tok->im_start_id : 248045; }
+int32_t qwen4_tok_think_start_id(const Qwen4Tokenizer* tok) { return tok ? tok->think_start_id : 248068; }
+int32_t qwen4_tok_think_end_id(const Qwen4Tokenizer* tok)   { return tok ? tok->think_end_id : 248069; }
+int     qwen4_tok_is_special(const Qwen4Tokenizer* tok, int32_t token_id) {
+    if (!tok) return 0;
+    return tok->special_id_set.count(token_id) ? 1 : 0;
+}
+
+int32_t qwen4_tok_encode(
+    const Qwen4Tokenizer* tok,
+    const char* utf8_text,
+    int allow_special,
+    int32_t** out_ids
+) {
+    if (!tok || !utf8_text || !out_ids) return -1;
+    std::vector<int32_t> ids;
+    tok->encode_segment(std::string_view(utf8_text), allow_special != 0, ids);
+    int32_t* buf = (int32_t*)malloc(std::max<size_t>(1, ids.size()) * sizeof(int32_t));
+    if (!buf) return -1;
+    if (!ids.empty()) memcpy(buf, ids.data(), ids.size() * sizeof(int32_t));
+    *out_ids = buf;
+    return (int32_t)ids.size();
+}
+
+int32_t qwen4_tok_apply_chat_template(
+    const Qwen4Tokenizer* tok,
+    const Qwen4ChatMessageC* messages,
+    int32_t n_messages,
+    const char* reasoning_effort,
+    int add_generation_prompt,
+    int preserve_thinking,
+    int32_t** out_ids
+) {
+    if (!tok || !out_ids) return -1;
+    std::string effort = (reasoning_effort && reasoning_effort[0]) ? reasoning_effort : "off";
+    if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
+        effort = "off";
+    }
+
+    // Find last user index if !preserve_thinking
+    int32_t last_user = -1;
+    if (!preserve_thinking) {
+        for (int32_t i = n_messages - 1; i >= 0; i--) {
+            if (messages[i].role && strcmp(messages[i].role, "user") == 0) {
+                last_user = i;
+                break;
+            }
+        }
+    }
+
+    std::vector<int32_t> ids;
+    ids.reserve(512);
+
+    auto sp = [&](std::string_view s) { tok->encode_segment(s, true, ids); };
+    auto dt = [&](std::string_view s) { tok->encode_segment(s, false, ids); };
+
+    // 1. Official Qwen4 reasoning effort system turn (inserted at position 0, exact match to encoding_qwen4.py)
+    sp("<|im_start|>system\n");
+    std::string effort_msg = "Reasoning effort is set to " + effort + ".";
+    dt(effort_msg);
+    sp("<|im_end|>\n");
+
+    // 2. Render each conversation message
+    for (int32_t i = 0; i < n_messages; i++) {
+        const char* role_c = messages[i].role ? messages[i].role : "user";
+        std::string role(role_c);
+        if (role == "developer") role = "system";
+        std::string content = messages[i].content ? messages[i].content : "";
+        std::string reasoning = messages[i].reasoning_content ? messages[i].reasoning_content : "";
+
+        if (role == "system") {
+            sp("<|im_start|>system\n");
+            if (!content.empty()) dt(content);
+            sp("<|im_end|>\n");
+        } else if (role == "user") {
+            sp("<|im_start|>user\n");
+            if (!content.empty()) dt(content);
+            sp("<|im_end|>\n");
+        } else if (role == "assistant") {
+            sp("<|im_start|>assistant\n");
+            bool use_raw = (messages[i].raw_tokens != nullptr && messages[i].n_raw_tokens > 0 &&
+                            (preserve_thinking || i >= last_user));
+            if (use_raw) {
+                sp("<think>");
+                if (messages[i].generated_think_off) sp("</think>");
+                ids.insert(ids.end(), messages[i].raw_tokens, messages[i].raw_tokens + messages[i].n_raw_tokens);
+                sp("<|im_end|>");
+                sp("\n");
+            } else {
+                std::string trimmed_content = trim_whitespace_utf8(content);
+                std::string trimmed_reason  = (!preserve_thinking && i < last_user)
+                    ? std::string()
+                    : trim_whitespace_utf8(reasoning);
+                sp("<think>");
+                if (!trimmed_reason.empty()) dt(trimmed_reason);
+                sp("</think>");
+                if (!trimmed_content.empty()) dt(trimmed_content);
+                sp("<|im_end|>");
+                sp("\n");
+            }
+        }
+    }
+
+    // 3. Generation prompt
+    if (add_generation_prompt) {
+        sp("<|im_start|>assistant\n");
+        sp("<think>");
+        if (effort == "off") {
+            sp("</think>");
+        }
+    }
+
+    int32_t* buf = (int32_t*)malloc(std::max<size_t>(1, ids.size()) * sizeof(int32_t));
+    if (!buf) return -1;
+    if (!ids.empty()) memcpy(buf, ids.data(), ids.size() * sizeof(int32_t));
+    *out_ids = buf;
+    return (int32_t)ids.size();
+}
+
+void qwen4_tok_free_ids(int32_t* ids) {
+    free(ids);
+}
+
+char* qwen4_tok_decode(
+    const Qwen4Tokenizer* tok,
+    const int32_t* ids,
+    int32_t n_ids,
+    int skip_special_tokens
+) {
+    if (!tok) return nullptr;
+    std::string out;
+    out.reserve((size_t)std::max<int32_t>(0, n_ids) * 4u + 16u);
+    for (int32_t i = 0; i < n_ids; i++) {
+        int32_t tid = ids[i];
+        if (tid < 0 || tid >= tok->vocab_size) continue;
+        if (skip_special_tokens && tok->special_id_set.count(tid)) continue;
+        out.append(tok->id_to_bytes[tid]);
+    }
+    char* res = (char*)malloc(out.size() + 1);
+    if (!res) return nullptr;
+    memcpy(res, out.data(), out.size());
+    res[out.size()] = '\0';
+    return res;
+}
+
+void qwen4_tok_free_str(char* s) {
+    free(s);
+}
+
+const char* qwen4_tok_piece_bytes(const Qwen4Tokenizer* tok, int32_t token_id, size_t* out_len) {
+    if (!tok || token_id < 0 || token_id >= tok->vocab_size) {
+        if (out_len) *out_len = 0;
+        return "";
+    }
+    const std::string& s = tok->id_to_bytes[token_id];
+    if (out_len) *out_len = s.size();
+    return s.data();
+}
+
+Qwen4UTF8Stream* qwen4_utf8_stream_create(void) {
+    return new Qwen4UTF8Stream();
+}
+
+void qwen4_utf8_stream_destroy(Qwen4UTF8Stream* st) {
+    delete st;
+}
+
+void qwen4_utf8_stream_reset(Qwen4UTF8Stream* st) {
+    if (st) st->pending.clear();
+}
+
+size_t qwen4_utf8_stream_push(
+    Qwen4UTF8Stream* st,
+    const Qwen4Tokenizer* tok,
+    int32_t token_id,
+    int skip_special,
+    char* out_buf,
+    size_t out_cap
+) {
+    if (!st || !tok || !out_buf || out_cap == 0) return 0;
+    out_buf[0] = '\0';
+    if (token_id < 0 || token_id >= tok->vocab_size) return 0;
+    if (skip_special && tok->special_id_set.count(token_id)) return 0;
+    st->pending.append(tok->id_to_bytes[token_id]);
+
+    size_t ready = utf8_complete_prefix_len(st->pending);
+    if (ready == 0) return 0;
+    size_t emit = std::min(ready, out_cap - 1);
+    memcpy(out_buf, st->pending.data(), emit);
+    out_buf[emit] = '\0';
+    st->pending.erase(0, emit);
+    return emit;
+}
+
+size_t qwen4_utf8_stream_flush(Qwen4UTF8Stream* st, char* out_buf, size_t out_cap) {
+    if (!st || !out_buf || out_cap == 0) return 0;
+    size_t emit = std::min(st->pending.size(), out_cap - 1);
+    if (emit > 0) memcpy(out_buf, st->pending.data(), emit);
+    out_buf[emit] = '\0';
+    st->pending.clear();
+    return emit;
+}
+
+} // extern "C"

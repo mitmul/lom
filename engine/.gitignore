@@ -1,0 +1,11 @@
+# Compiled binaries and Metal shared library
+*.dylib
+bench_bw
+tune_kernels
+
+# Local caches, weights, and Python environments
+*.bin
+*.npz
+__pycache__/
+*.pyc
+.venv/
