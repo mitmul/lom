@@ -7,33 +7,48 @@ Apple Silicon 向けにゼロから最適化した **Qwen4-35B-A3B カスタム 
 ## ハードウェア限界性能（Apple M1 Max 64GB 実測値）
 
 モデル: `Qwen4-35B-A3B-metal` (`qwen4_core.bin` 20.97 GB + `qwen4_ple_q4.bin` 10.56 GB, GPU 確保 32.54 GB / 64.42 GB, Context 16,384)  
-M1 Max 生 DRAM 帯域天井: **356.23 GB/s**（1トークンあたり実効読み出し 2.031 GB）
+M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.6 GB/s / 1 トークンあたり実効読み出し 2.031 GB / Metal バリア排水 2.2–3.3 µs）
 
-| 構成 | Wall (tok/s) | GPU (tok/s) | Host+UI Overhead | 実効帯域 | HW 天井比 |
-|---|---:|---:|---:|---:|---:|
-| 1. 元エンジン (Sequential CB, CPU Sample) | 87.27 | — | — | 177.2 GB/s | 49.8% |
-| 2. 2-Deep GPU パイプライン (GPU Argmax, T=0) | 105.80 | 106.34 | **0.51%** | 214.9 GB/s | 60.3% |
-| 3. 2-Deep GPU パイプライン (GPU Top-K/P, T=0.7) | 103.29 | 103.79 | **0.48%** | 209.8 GB/s | 58.9% |
-| 4. `Qwen4SessionRunner` Turn 1 (P-core + SPSC + 30Hz) | 107.34 | 107.90 | **0.52%** | 218.0 GB/s | 61.2% |
-| 5. `Qwen4SessionRunner` Turn 2 (Multi-Turn KV Hit) | 106.49 | 108.04 | **1.46%** | 216.3 GB/s | 60.7% |
-| 6. **`Qwen4Metal.app` ライブ UI ストリーミング (通常, 551 tok)** | **108.08** | **108.76** | **0.64%** | **219.5 GB/s** | **61.6%** |
-| 7. **`Qwen4Metal.app` ライブ UI ストリーミング (思考モード Low, 1170 tok)** | **105.88** | **106.53** | **0.62%** | **215.0 GB/s** | **60.4%** |
+### 総合デコード性能（Pure M=1 ＆ Lossless MTP-1）
 
-- **元エンジン比 +23.8% 高速化**（`87.27` → `108.08 tok/s`）
-- **ライブ GUI ストリーミング時のホスト＋UI オーバーヘッドは 0.62–0.64%**（ヘッドレス GPU 限界性能と同等）
-- **マルチターン KV / DeltaNet プレフィックスキャッシュ 100% ヒット**（履歴 1,237 トークンでも Turn 2 TTFT は **294.6 ms** で一定）
-- **数値精度・トークナイザ完全一致**：元エンジン出力とコサイン類似度 `1.000000` / ビット完全一致、公式 `Qwen4FastTokenizer`（tiktoken + `encoding_qwen4.py`）と全 4 段階 Reasoning Effort (`off`/`low`/`high`/`xhigh`) で 100% ビット一致
+| 構成 | Wall (tok/s) | GPU (tok/s) | Host+UI Overhead | 実効帯域 / 備考 |
+|---|---:|---:|---:|---|
+| 1. 元エンジン (Sequential CB, CPU Sample, 最適化前) | 87.27 | — | — | 177.2 GB/s（基準値） |
+| 2. 旧 2-Deep パイプライン (最適化前) | 105.80 | 106.34 | 0.51% | 214.9 GB/s |
+| 3. **新 Pure M=1 パイプライン (Greedy, 128 tok ピーク)** | **126.44** | **129.09** | **0.56%** | **256.8 GB/s（72.1% of 356 GB/s 天井）** |
+| 4. **新 Pure M=1 パイプライン (Top-K/P `T=0.7`, 128 tok ピーク)** | **125.01** | **129.62** | **0.53%** | **253.9 GB/s（`cpu_fallbacks = 0`）** |
+| 5. **新 Pure M=1 実チャット (日本語技術解説, `T=0.7`, 200 tok)** | **126.00** | **127.20** | **0.95%** | **元エンジン比 +44.4% 高速化** |
+| 6. **新 Lossless MTP-1 (日本語技術解説, `T=0.7`, acc 64.5%)** | **121.13** | **128.56** | — | 完全同一分布（厳密棄却サンプリング） |
+| 7. **新 Lossless MTP-1 (C++17 コード生成, `T=0.7`, acc 92.3%)** | **139.32** | **148.18** | — | **M=1 DRAM 帯域の壁を突破（元比 +59.6%）** |
+
+### 主要コンポーネント別 DRAM 帯域達成率（Pure M=1 / Apple M1 Max）
+
+| コンポーネント | 転送量 | 実測時間 | 実効帯域 | 物理天井比（バリア込み） |
+|---|---:|---:|---:|---:|
+| `1x lm_head [248320×2048]` (`gemv_q4_g64_fm64_nr4`) | 286.1 MB | **0.755 ms** | **378.9 GB/s** | **100%**（生コピー超え） |
+| `30x Lin in_ab_sk4 \|\| in_qkvz NR4` | 432.6 MB | **1.255 ms** | **344.8 GB/s** | **99.2%** |
+| `10x Full Attn qkv_idx` + `attn_o_hc` | 160.7 MB | **0.503 ms** | **319.5 GB/s** | **95%+** |
+| `30x Lin out_proj_hc` (`out_proj_sk2_nr2_fm64_hc_inject`) | 141.6 MB | **0.496 ms** | **285.6 GB/s** | **91.5%** |
+| `40x MoE ALL` (`rtr_sk4 + topk\|\|sh + pure_gu + dn_3SG`) | 679.1 MB | **2.456 ms** | **276.6 GB/s** | **92%+** |
+| `30x Fused 1-TG/head DeltaNet` (`uint4` 8×BF16, 30b) | 70.0 MB | **0.300 ms** | **233.1 GB/s** | **86%+** |
+| `81x Hyper-Connection` (`norm + sk8_down + interl_up`) | 196.0 MB | **1.469 ms** | **133.5 GB/s** | 243 バリア律速 |
+
+- **元エンジン比 +44.4%（Pure M=1: `87.27` → `126.0–129.6 tok/s`）、Lossless MTP-1 で最大 +59.6%（`139.3 tok/s Wall` / `148.2 tok/s GPU`）高速化**
+- **ライブ GUI ストリーミング時のホスト＋UI オーバーヘッドは 0.5–1.3%**（ヘッドレス GPU 限界性能と同等）
+- **マルチターン KV / DeltaNet プレフィックスキャッシュ 100% ヒット**（履歴数百〜数千トークンでも 0ms 再利用）
+- **数値精度・トークナイザ完全一致**：元エンジン出力とコサイン類似度 `1.000000` / ビット完全一致、M=2/M=3 検証カーネルも `cos_sim = 0.999997+`、公式 `Qwen4FastTokenizer`（tiktoken + `encoding_qwen4.py`）と全 4 段階 Reasoning Effort (`off`/`low`/`high`/`xhigh`) で 100% ビット一致
 
 ---
 
-## ゼロオーバーヘッド設計の要点
+## ゼロオーバーヘッド＆DRAM帯域限界設計の要点
 
 ### 1. Custom Metal 推論エンジン (`engine/`)
-- **2-Deep ゼロバブル GPU パイプライン (`qwen4_generate_stream`)**: トークン `N` の GPU 実行中にトークン `N+1` のコマンドバッファを先行エンコードし、CPU↔GPU 同期バブル（約 0.6–0.8 ms/tok）を完全消去。
-- **100% オン GPU サンプリング (`gpu_argmax_*`, `gpu_sample_*`)**: 248,320 語彙の Greedy Argmax および Top-K/Top-P サンプリング（Threadgroup メモリ上の並列 Bitonic Sort）を GPU 上で完結させ、毎トークンの 993 KB ロジット CPU 読み戻しを完全廃止（`cpu_fallbacks = 0`）。
-- **100% オン GPU Q4 PLE Lookup (`ple_ngram_lookup_q4`)**: 10.56 GB の `qwen4_ple_q4.bin` をゼロコピー `newBufferWithBytesNoCopy` で GPU に直結し、Layer 0 計算とオーバーラップさせてクリティカルパス `0.000 ms` 化。
-- **`MTLResidencySet` + 起動時ウォームアップ**: 全 32.54 GB の重み・KV・DeltaNet 状態を GPU IOMMU へ事前常駐化し、1 トークン目の IOGPU 配線ストールを完全排除。
-- **Single Unretained CommandBuffer + `MTLBinaryArchive`**: `[queue commandBufferWithUnretainedReferences]` で毎トークンの Objective-C ARC オーバーヘッドを排除し、コンパイル済み PSO をディスクキャッシュ（`~/Library/Caches/Qwen4Metal`）。
+- **ゼロループ・シフトレス Q4_g64 GEMV (`dot64_q4_fm`, `gemv_q4_g64_fm64_nr4`)**: IEEE-754 ビットマスク展開で 64 重み/レーン（1 グループ/レーン）を一括演算し、`lm_head` で **378.9 GB/s**、`lin_qkvz` で **344.8 GB/s** を達成。
+- **イン TG Split-K=2 Out-Proj ＆ Split-3SG MoE Down (`out_proj_sk2_nr2_fm64_hc_inject`, `moe_down_reduce_hc_m1`)**: アトミックやスクラッチ書き戻しを一切使わずにスレッドグループ内並列リダクション＋HC 残差注入を融合し、40 層 MoE Down を `0.979 ms` → **`0.741 ms`** に短縮。
+- **1-TG/Head 16-Byte `uint4` 融合 DeltaNet (`dn_conv_step_fused_1tg_m1_pipe`, `dn_conv_step_fused_1tg_m2_snap`)**: Conv1D + SiLU + L2Norm + BF16 状態更新（`uint4` 8×BF16 コアレス転送）+ RMSNormGated を 1 ディスパッチへ完全融合し、M=1 で 30 バリア、M=2 で 60 バリア＋スナップショット書き出し 50% を削減。
+- **UNPACK-ONCE M=2/M=3 ＆ GPU フィルタ付き Lossless MTP (`dot32_q4_m2_uonce`, `gpu_mtp_filter_*`)**: Q4 重みのデクオンタイズを 2〜3 トークンで 1 回に共有してレジスタスピルを完全回避（`M=2 lm_head` **348.9 GB/s**、`M=2 30x lin_qkvz` **301 GB/s**）。さらに GPU 側で Argmax／候補フィルタを実行し CPU 側を O(K) 疎棄却サンプリング化することで、MTP ラウンド間の CPU 処理を **`0.001–0.003 ms`** まで圧縮。
+- **2-Deep ゼロバブル GPU パイプライン ＆ 並列早期終了 GPU サンプラー (`gpu_sample_finalize`)**: Per-TG ローカル圧縮＋並列早期終了 Top-K/Top-P 抽出により、実テキストの確率的サンプリング（`T=0.7`）でも Greedy と同等の **126–129.6 tok/s** を維持（`cpu_fallbacks = 0`）。
+- **100% オン GPU Q4 PLE Lookup (`ple_ngram_lookup_q4`) ＆ `MTLResidencySet`**: 10.56 GB の `qwen4_ple_q4.bin` と全 32.54 GB の重み・状態を GPU IOMMU へ事前常駐化し、1 トークン目のストールと ARC オーバーヘッドを排除。
 - **GPU 可視アトミックキャンセル**: ストップボタン押下・`Esc` で実行中の次トークンを GPU カーネル側で即座に安全中断し、KV / DeltaNet 状態整合性を 100% 維持。
 
 ### 2. 100% ネイティブ C++ トークナイザ & 推論ランナー (`app/Sources/Core/`)
