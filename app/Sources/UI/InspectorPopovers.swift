@@ -142,7 +142,12 @@ final class TelemetryPopoverViewController: NSViewController {
 
         ttftValue.stringValue = t.ttft_ms > 0 ? String(format: "%.1f ms", t.ttft_ms) : "—"
         prefillValue.stringValue = t.prefill_tps > 0 ? String(format: "%.1f tok/s (%d tok)", t.prefill_tps, t.prefilled_tokens) : "—"
-        cacheHitValue.stringValue = t.cache_hit_tokens > 0 ? "\(t.cache_hit_tokens) tok reused (0ms)" : "0 tok (fresh)"
+        if t.mtp_drafted > 0 {
+            let pct = 100.0 * Double(t.mtp_accepted) / Double(t.mtp_drafted)
+            cacheHitValue.stringValue = String(format: "MTP acc: %d/%d (%.1f%%)", t.mtp_accepted, t.mtp_drafted, pct)
+        } else {
+            cacheHitValue.stringValue = t.cache_hit_tokens > 0 ? "\(t.cache_hit_tokens) tok reused (0ms)" : "0 tok (fresh)"
+        }
 
         let maxSeq = max(1, Int(t.max_seq))
         kvValue.stringValue = "\(t.seq_pos) / \(maxSeq)"
@@ -271,7 +276,7 @@ final class SettingsPopoverViewController: NSViewController {
         refreshPopup.selectItem(at: UIRefreshMode.allCases.firstIndex(of: settings.uiRefreshMode) ?? 1)
         addPopupRow("UI Stream Cadence", refreshPopup)
 
-        mtpPopup.addItems(withTitles: ["Off (Fastest Pipelined)", "MTP-1 (Speculative)", "MTP-2", "MTP-3"])
+        mtpPopup.addItems(withTitles: ["Off (M=1 Pipelined + Prefix Cache)", "MTP-1 (Lossless Speculative, Fastest)", "MTP-2", "MTP-3"])
         mtpPopup.selectItem(at: max(0, min(3, Int(settings.mtpK))))
         addPopupRow("MTP Speculative", mtpPopup)
 
