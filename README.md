@@ -85,7 +85,33 @@ qwen4-metal/
         ├── test_tokenizer_parity.mm # 公式 Tiktoken / チャットテンプレート完全一致テスト
         ├── test_engine_accuracy.mm  # ビット一致・マルチターン・キャンセル・GPUサンプル精度テスト
         └── bench_zero_overhead.mm   # Baseline vs Pipelined vs SessionRunner 比較ベンチマーク
+└── training/                        # 全40層 MLX QLoRA・BF16 Model Soup・評価の再現コード一式
+    ├── fast_gdn_autograd.py         # 3.8x 高速 8-SG Metal GatedDeltaNet VJP カーネル
+    ├── train_qwen4_qlora.py         # 40層 MLX QLoRA 学習器（exact_sft_loss 搭載）
+    ├── merge_lora_to_metal.py       # ゼロオーバーヘッド BF16 Model Soup → 単発 Q4_g64 パッチャー
+    ├── check_pfgen.py               # 公式 pfgen-bench 評価ランナー
+    ├── run_jfbench_metal.py         # 公式 pfnet/jfbench-verified 評価ランナー
+    ├── reproduce_v4_soup.sh         # ワンコマンド再現スクリプト
+    └── data_generation/             # ゼロリーク SFT データ生成スクリプト群
 ```
+
+---
+
+## ゼロオーバーヘッド全40層 QLoRA チューニング（JFBench & `pfgen-bench`）
+
+本リポジトリの [`training/`](training/README.md) には、推論カーネル・`Q4_g64` レイアウトを一切変更せず（**推論オーバーヘッド 0%**）に、日本語指示追従性能と 100字 QA 品質を同時強化する学習・マージ・評価パイプライン一式を収録しています。
+
+- **公開モデル重み**: [`mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen`](https://huggingface.co/mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen)（v4）
+- **公開 SFT データセット**: [`mitmul/Qwen4-35B-A3B-JFBench-SFT`](https://huggingface.co/datasets/mitmul/Qwen4-35B-A3B-JFBench-SFT)（ゼロリーク検証済み）
+
+| モデル | JFBench-Verified `n=1` (200問, Judge: `gemma-4-31b-it`) | Rule-135 | LLM-65 | `pfgen-bench` (10-trial) | デコード速度 (`wall / gpu tok/s`) |
+|---|---:|---:|---:|---:|---:|
+| Base Q4 (`Qwen4-35B-A3B-metal`) | `118/200` (59.00%) | `65/135` (48.15%) | `53/65` (81.54%) | `0.5334` (1t) | `111.0 / 112.8` (`fb=0`) |
+| `v4-r1` (`r=16, s=32, 1600 iters`) | `137/200` (68.50%) | `81/135` (60.00%) | `56/65` (86.15%) | `0.9979` (2t) | `112.7 / 114.7` (`fb=0`) |
+| `v4-r4-1800` (`r=32, s=16, 1800 iters`) | `135/200` (67.50%) | `78/135` (57.78%) | `57/65` (87.69%) | `1.0160` (2t) | `108.0 / 109.8` (`fb=0`) |
+| **最終 `v4-soup` (`0.70*r1 + 0.60*r4`, `lm_head×1.20`)** | **`140/200` (70.00%)** | **`83/135` (61.48%)** | **`57/65` (87.69%)** | **`1.0282 ± 0.0140`** (500/500) | **Core `112.1 / 114.3`** (`fb=0`) |
+
+詳細は [`training/README.md`](training/README.md) を参照してください。
 
 ---
 
