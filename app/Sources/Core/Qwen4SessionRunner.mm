@@ -3,19 +3,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <pthread.h>
 #include <string>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
 
 static constexpr size_t kRingCap  = 16384; // power of 2
 static constexpr size_t kRingMask = kRingCap - 1;
+static constexpr size_t kMaxVisCacheEntries = 24;
 
 struct RingEntry {
     int32_t token_id;
@@ -28,6 +33,30 @@ struct OwnedChatMessage {
     std::string reasoning;
     std::vector<int32_t> raw_tokens;
     int32_t generated_think_off = 0;
+};
+
+struct OwnedAttachImage {
+    int32_t message_index = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t max_pixels = 0;
+    std::string cache_key;
+    std::vector<uint8_t> rgb;
+};
+
+struct ImgKeySpan {
+    int32_t token_offset = 0;
+    int32_t n_tokens = 0;
+    std::string cache_key;
+    bool operator==(const ImgKeySpan& o) const {
+        return token_offset == o.token_offset && n_tokens == o.n_tokens && cache_key == o.cache_key;
+    }
+};
+
+struct CachedVisEmbed {
+    int32_t grid_h = 0;
+    int32_t grid_w = 0;
+    std::vector<float> embeds;
 };
 
 enum class CmdType {
@@ -51,6 +80,7 @@ struct RunnerCmd {
     // Generate
     int32_t gen_id = 0;
     std::vector<OwnedChatMessage> messages;
+    std::vector<OwnedAttachImage> images;
     Qwen4GenParams params{};
     // Benchmark
     int32_t bench_warmup = 10;
@@ -62,6 +92,42 @@ static size_t common_prefix_len(const std::vector<int32_t>& a, const std::vector
     size_t i = 0;
     while (i < n && a[i] == b[i]) i++;
     return i;
+}
+
+// Multimodal prefix match: cached tokens AND all image spans within cached range must match identically!
+static bool multimodal_prefix_matches(
+    const std::vector<int32_t>& cached_toks,
+    const std::vector<ImgKeySpan>& cached_imgs,
+    const std::vector<int32_t>& tgt_toks,
+    const std::vector<ImgKeySpan>& tgt_imgs
+) {
+    if (cached_toks.empty() || tgt_toks.size() <= cached_toks.size()) return false;
+    if (common_prefix_len(cached_toks, tgt_toks) != cached_toks.size()) return false;
+    const int32_t L = (int32_t)cached_toks.size();
+    std::vector<ImgKeySpan> tgt_prefix;
+    for (const auto& sp : tgt_imgs) {
+        if (sp.token_offset < L) {
+            if (sp.token_offset + sp.n_tokens > L) return false; // straddling span
+            tgt_prefix.push_back(sp);
+        }
+    }
+    return cached_imgs == tgt_prefix;
+}
+
+static bool probe_vision_binary(const std::string& model_dir) {
+    if (model_dir.empty()) return false;
+    std::vector<std::string> cands;
+    cands.push_back(model_dir + "/qwen4_vision.bin");
+    size_t slash = model_dir.find_last_of('/');
+    if (slash != std::string::npos) {
+        std::string parent = model_dir.substr(0, slash);
+        cands.push_back(parent + "/Qwen4-35B-A3B-metal/qwen4_vision.bin");
+        cands.push_back(parent + "/qwen4_vision.bin");
+    }
+    for (const auto& p : cands) {
+        if (access(p.c_str(), R_OK) == 0) return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -94,9 +160,16 @@ struct Qwen4SessionRunner {
     std::atomic<int32_t> gen_starts_thinking{0};
 
     // Prefix cache state (touched only on worker thread)
-    std::vector<int32_t> live_tokens;
-    std::vector<int32_t> snap_tokens[4];
-    bool                 snap_valid[4] = {false, false, false, false};
+    std::vector<int32_t>    live_tokens;
+    std::vector<ImgKeySpan> live_img_keys;
+    std::vector<int32_t>    snap_tokens[4];
+    std::vector<ImgKeySpan> snap_img_keys[4];
+    bool                    snap_valid[4] = {false, false, false, false};
+
+    // Encoded vision embedding cache (worker thread only, bounded FIFO/LRU)
+    std::unordered_map<std::string, CachedVisEmbed> vis_cache;
+    std::deque<std::string>                         vis_cache_order;
+    std::atomic<int32_t>                            vision_avail{0};
 
     // Cancellation flag (written from UI thread, read by worker + GPU)
     alignas(64) volatile uint32_t cancel_flag = 0;
@@ -146,8 +219,10 @@ struct Qwen4SessionRunner {
 
     void clear_snapshots() {
         live_tokens.clear();
+        live_img_keys.clear();
         for (int s = 0; s < 4; s++) {
             snap_tokens[s].clear();
+            snap_img_keys[s].clear();
             snap_valid[s] = false;
             if (eng) qwen4_clear_state_slot(eng, s);
         }
@@ -163,6 +238,9 @@ struct Qwen4SessionRunner {
 
             // Destroy old instances cleanly
             clear_snapshots();
+            vis_cache.clear();
+            vis_cache_order.clear();
+            vision_avail.store(0, std::memory_order_release);
             if (eng) { qwen4_destroy(eng); eng = nullptr; }
             if (tok) { qwen4_tok_destroy(tok); tok = nullptr; }
 
@@ -193,6 +271,9 @@ struct Qwen4SessionRunner {
                 return;
             }
 
+            bool vis_ok = probe_vision_binary(cmd.model_dir);
+            vision_avail.store(vis_ok ? 1 : 0, std::memory_order_release);
+
             {
                 std::lock_guard<std::mutex> lk(tel_mtx);
                 tel.error_msg[0] = '\0';
@@ -204,6 +285,9 @@ struct Qwen4SessionRunner {
                 tel.seq_pos = 0;
                 tel.gpu_alloc_gb = (double)qwen4_get_gpu_allocated_bytes(eng) / 1e9;
                 tel.gpu_max_gb   = (double)qwen4_get_gpu_recommended_max_bytes(eng) / 1e9;
+                tel.vision_available = vis_ok ? 1 : 0;
+                tel.encoding_images  = 0;
+                tel.vision_encode_ms = 0.0;
             }
             hot_seq_pos.store(0, std::memory_order_release);
             set_state(QWEN4_RUNNER_READY);
@@ -215,8 +299,10 @@ struct Qwen4SessionRunner {
         if (!eng) return;
         qwen4_reset(eng);
         live_tokens.clear();
+        live_img_keys.clear();
         // Keep slot 0 (system prompt cache) valid; clear turn slot 1
         snap_tokens[1].clear();
+        snap_img_keys[1].clear();
         snap_valid[1] = false;
         qwen4_clear_state_slot(eng, 1);
         hot_seq_pos.store(0, std::memory_order_release);
@@ -235,9 +321,11 @@ struct Qwen4SessionRunner {
             // Save current conversation state into slot 3 so benchmark does not lose chat cache!
             bool saved_live = false;
             std::vector<int32_t> saved_live_toks;
+            std::vector<ImgKeySpan> saved_live_imgs;
             if (!live_tokens.empty()) {
                 qwen4_save_state(eng, 3);
                 saved_live_toks = live_tokens;
+                saved_live_imgs = live_img_keys;
                 saved_live = true;
             }
 
@@ -247,9 +335,11 @@ struct Qwen4SessionRunner {
             if (saved_live) {
                 qwen4_restore_state(eng, 3);
                 qwen4_clear_state_slot(eng, 3);
-                live_tokens = std::move(saved_live_toks);
+                live_tokens   = std::move(saved_live_toks);
+                live_img_keys = std::move(saved_live_imgs);
             } else {
                 live_tokens.clear();
+                live_img_keys.clear();
             }
 
             {
@@ -277,10 +367,46 @@ struct Qwen4SessionRunner {
             __atomic_store_n(&cancel_flag, 0u, __ATOMIC_RELEASE);
             qwen4_clear_cancel(eng);
 
-            // 1. Encode full chat prompt using exact native Qwen4ChatEncoder
+            // 1. Organize per-message images & compute exact visual token grids (instant CPU math)
+            const int32_t n_msgs = (int32_t)cmd.messages.size();
+            const bool has_any_images = !cmd.images.empty();
+            std::vector<std::vector<int32_t>> msg_img_indices((size_t)n_msgs);
+            std::vector<std::vector<int32_t>> msg_img_counts((size_t)n_msgs);
+            std::vector<int32_t> img_grid_h(cmd.images.size(), 0);
+            std::vector<int32_t> img_grid_w(cmd.images.size(), 0);
+            std::vector<int32_t> img_n_toks(cmd.images.size(), 0);
+            std::vector<int32_t> ordered_img_indices;
+            ordered_img_indices.reserve(cmd.images.size());
+
+            if (has_any_images) {
+                for (size_t k = 0; k < cmd.images.size(); k++) {
+                    const auto& im = cmd.images[k];
+                    if (im.message_index < 0 || im.message_index >= n_msgs) continue;
+                    int gh = 0, gw = 0, nt = 0;
+                    qwen4_vision_calc_grid(im.width, im.height, im.max_pixels, &gh, &gw, &nt);
+                    if (nt <= 0) continue;
+                    img_grid_h[k] = gh;
+                    img_grid_w[k] = gw;
+                    img_n_toks[k] = nt;
+                    msg_img_indices[(size_t)im.message_index].push_back((int32_t)k);
+                    msg_img_counts[(size_t)im.message_index].push_back(nt);
+                }
+                for (int32_t i = 0; i < n_msgs; i++) {
+                    if (cmd.messages[(size_t)i].role == "user") {
+                        for (int32_t idx : msg_img_indices[(size_t)i]) {
+                            ordered_img_indices.push_back(idx);
+                        }
+                    }
+                }
+            }
+
+            // Encode full chat prompt using exact native Qwen4ChatEncoder
             std::vector<Qwen4ChatMessageC> cmsgs;
             cmsgs.reserve(cmd.messages.size());
-            for (const auto& m : cmd.messages) {
+            std::vector<const int32_t*> c_img_counts_ptrs(cmd.messages.size(), nullptr);
+            std::vector<int32_t> c_img_n(cmd.messages.size(), 0);
+            for (size_t i = 0; i < cmd.messages.size(); i++) {
+                const auto& m = cmd.messages[i];
                 Qwen4ChatMessageC cm{};
                 cm.role = m.role.c_str();
                 cm.content = m.content.c_str();
@@ -289,12 +415,21 @@ struct Qwen4SessionRunner {
                 cm.n_raw_tokens = (int32_t)m.raw_tokens.size();
                 cm.generated_think_off = m.generated_think_off;
                 cmsgs.push_back(cm);
+                if (!msg_img_counts[i].empty()) {
+                    c_img_counts_ptrs[i] = msg_img_counts[i].data();
+                    c_img_n[i] = (int32_t)msg_img_counts[i].size();
+                }
             }
 
             int32_t* raw_ids = nullptr;
-            int32_t n_target = qwen4_tok_apply_chat_template(
+            std::vector<int32_t> img_offsets(ordered_img_indices.size(), -1);
+            int32_t n_target = qwen4_tok_apply_chat_template_mm(
                 tok, cmsgs.data(), (int32_t)cmsgs.size(),
-                cmd.params.reasoning_effort, 1, cmd.params.preserve_thinking, &raw_ids
+                ordered_img_indices.empty() ? nullptr : c_img_counts_ptrs.data(),
+                ordered_img_indices.empty() ? nullptr : c_img_n.data(),
+                cmd.params.reasoning_effort, 1, cmd.params.preserve_thinking,
+                &raw_ids,
+                ordered_img_indices.empty() ? nullptr : img_offsets.data()
             );
             if (n_target <= 0 || !raw_ids) {
                 if (raw_ids) qwen4_tok_free_ids(raw_ids);
@@ -307,23 +442,53 @@ struct Qwen4SessionRunner {
             std::vector<int32_t> target(raw_ids, raw_ids + n_target);
             qwen4_tok_free_ids(raw_ids);
 
-            // Context window guard: keep room for generation
-            int32_t max_seq = qwen4_get_max_seq(eng);
-            if ((int32_t)target.size() >= max_seq - 16) {
-                // Trim oldest tokens if exceeding max_seq (preserving the newest context)
-                size_t keep = (size_t)std::max(64, max_seq - 256);
-                target.erase(target.begin(), target.end() - (ptrdiff_t)keep);
+            std::vector<ImgKeySpan> target_img_keys;
+            target_img_keys.reserve(ordered_img_indices.size());
+            for (size_t j = 0; j < ordered_img_indices.size(); j++) {
+                int32_t k = ordered_img_indices[j];
+                if (img_offsets[j] >= 0) {
+                    target_img_keys.push_back({img_offsets[j], img_n_toks[(size_t)k], cmd.images[(size_t)k].cache_key});
+                }
             }
 
-            // 2. Smart Prefix Cache Selection (Zero Re-Prefill on Multi-Turn & Regenerate!)
+            // Context window guard: keep room for generation (never slice mid-image!)
+            int32_t max_seq = qwen4_get_max_seq(eng);
+            if ((int32_t)target.size() >= max_seq - 16) {
+                size_t keep = (size_t)std::max(64, max_seq - 256);
+                size_t trim = target.size() - keep;
+                // Advance trim past any image span it would split
+                for (const auto& sp : target_img_keys) {
+                    if ((size_t)sp.token_offset < trim && (size_t)(sp.token_offset + sp.n_tokens) > trim) {
+                        trim = (size_t)(sp.token_offset + sp.n_tokens);
+                    }
+                }
+                if (trim < target.size()) {
+                    target.erase(target.begin(), target.begin() + (ptrdiff_t)trim);
+                    std::vector<int32_t> new_ord;
+                    std::vector<int32_t> new_off;
+                    std::vector<ImgKeySpan> new_keys;
+                    for (size_t j = 0; j < ordered_img_indices.size(); j++) {
+                        if (img_offsets[j] >= (int32_t)trim) {
+                            int32_t noff = img_offsets[j] - (int32_t)trim;
+                            int32_t k = ordered_img_indices[j];
+                            new_ord.push_back(k);
+                            new_off.push_back(noff);
+                            new_keys.push_back({noff, img_n_toks[(size_t)k], cmd.images[(size_t)k].cache_key});
+                        }
+                    }
+                    ordered_img_indices = std::move(new_ord);
+                    img_offsets         = std::move(new_off);
+                    target_img_keys     = std::move(new_keys);
+                }
+            }
+
+            // 2. Smart Multimodal Prefix Cache Selection (Zero Re-Prefill & Zero Re-Encode on Multi-Turn & Regenerate!)
             set_state(QWEN4_RUNNER_PREFILL);
             size_t cache_hit = 0;
 
             if (cmd.params.mtp_k == 0) {
                 // Check live state first (0 ms cost!)
-                bool live_matches = (!live_tokens.empty() &&
-                                     target.size() > live_tokens.size() &&
-                                     common_prefix_len(live_tokens, target) == live_tokens.size());
+                bool live_matches = multimodal_prefix_matches(live_tokens, live_img_keys, target, target_img_keys);
                 if (live_matches) {
                     cache_hit = live_tokens.size();
                 } else {
@@ -331,9 +496,8 @@ struct Qwen4SessionRunner {
                     int best_slot = -1;
                     size_t best_len = 0;
                     for (int s = 0; s < 2; s++) {
-                        if (snap_valid[s] && !snap_tokens[s].empty() &&
-                            target.size() > snap_tokens[s].size() &&
-                            common_prefix_len(snap_tokens[s], target) == snap_tokens[s].size()) {
+                        if (snap_valid[s] &&
+                            multimodal_prefix_matches(snap_tokens[s], snap_img_keys[s], target, target_img_keys)) {
                             if (snap_tokens[s].size() > best_len) {
                                 best_len = snap_tokens[s].size();
                                 best_slot = s;
@@ -342,24 +506,22 @@ struct Qwen4SessionRunner {
                     }
                     if (best_slot >= 0) {
                         qwen4_restore_state(eng, best_slot);
-                        live_tokens = snap_tokens[best_slot];
+                        live_tokens   = snap_tokens[best_slot];
+                        live_img_keys = snap_img_keys[best_slot];
                         cache_hit = best_len;
                     } else {
                         qwen4_reset(eng);
                         live_tokens.clear();
+                        live_img_keys.clear();
                         cache_hit = 0;
                     }
                 }
 
                 // If starting fresh (cache_hit == 0) and we have system header tokens, cache system prefix into slot 0!
-                // Find end of leading system turns (<|im_start|>user\n) so New Chats reuse system prefill instantly!
                 if (cache_hit == 0 && target.size() > 24) {
-                    // Find first user turn boundary: [<|im_end|>, \n, <|im_start|>] after system turns
                     int32_t im_end   = qwen4_tok_eos_id(tok);
                     int32_t im_start = qwen4_tok_im_start_id(tok);
                     size_t sys_end = 0;
-                    // Locate last system turn end before first non-system turn
-                    // Count leading system messages in cmd.messages (+1 for the reasoning_effort turn)
                     int n_sys_turns = 1;
                     for (const auto& m : cmd.messages) {
                         if (m.role == "system" || m.role == "developer") n_sys_turns++;
@@ -370,7 +532,7 @@ struct Qwen4SessionRunner {
                         if (target[i] == im_end && target[i + 2] == im_start) {
                             seen_ends++;
                             if (seen_ends == n_sys_turns) {
-                                sys_end = i + 2; // includes <|im_end|>\n
+                                sys_end = i + 2;
                                 break;
                             }
                         }
@@ -378,30 +540,126 @@ struct Qwen4SessionRunner {
                     if (sys_end >= 8 && sys_end + 4 < target.size()) {
                         qwen4_prefill(eng, target.data(), (int)sys_end);
                         live_tokens.assign(target.begin(), target.begin() + (ptrdiff_t)sys_end);
+                        live_img_keys.clear();
                         qwen4_save_state(eng, 0);
-                        snap_tokens[0] = live_tokens;
-                        snap_valid[0] = true;
-                        cache_hit = 0; // we just prefilled it this turn, don't count as cache hit yet
-                        // Remaining delta starts at sys_end
+                        snap_tokens[0]   = live_tokens;
+                        snap_img_keys[0].clear();
+                        snap_valid[0]    = true;
+                        cache_hit = 0;
                     }
                 }
 
                 // Save pre-delta state into slot 1 for instant Regenerate / Edit-last-message!
                 if (!live_tokens.empty() && live_tokens.size() < target.size()) {
                     qwen4_save_state(eng, 1);
-                    snap_tokens[1] = live_tokens;
-                    snap_valid[1] = true;
+                    snap_tokens[1]   = live_tokens;
+                    snap_img_keys[1] = live_img_keys;
+                    snap_valid[1]    = true;
                 }
             } else {
                 // MTP speculative decode requires full prompt H history
                 qwen4_reset(eng);
                 live_tokens.clear();
+                live_img_keys.clear();
                 cache_hit = 0;
             }
 
             size_t delta_start = live_tokens.size();
             const int* delta_ptr = target.data() + delta_start;
             int n_delta = (int)(target.size() - delta_start);
+
+            // 2b. Encode ONLY uncached delta images on Metal Vision Encoder (with worker embedding cache!)
+            std::vector<Qwen4VisionSpan> delta_spans;
+            std::vector<ImgKeySpan> delta_img_keys;
+            double vis_ms_total = 0.0;
+
+            if (!ordered_img_indices.empty()) {
+                std::vector<size_t> delta_j;
+                for (size_t j = 0; j < ordered_img_indices.size(); j++) {
+                    if (img_offsets[j] >= (int32_t)delta_start) {
+                        delta_j.push_back(j);
+                    }
+                }
+                if (!delta_j.empty()) {
+                    auto t_v0 = std::chrono::steady_clock::now();
+                    int n_to_encode = 0;
+                    for (size_t j : delta_j) {
+                        const auto& im = cmd.images[(size_t)ordered_img_indices[j]];
+                        if (vis_cache.find(im.cache_key) == vis_cache.end()) n_to_encode++;
+                    }
+                    if (n_to_encode > 0) {
+                        std::lock_guard<std::mutex> lk(tel_mtx);
+                        tel.encoding_images = n_to_encode;
+                        snprintf(tel.load_stage, sizeof(tel.load_stage),
+                                 "Encoding %d image%s on Metal GPU...",
+                                 n_to_encode, n_to_encode == 1 ? "" : "s");
+                    }
+                    bool vision_ok = true;
+                    for (size_t j : delta_j) {
+                        if (__atomic_load_n(&cancel_flag, __ATOMIC_ACQUIRE) != 0u) {
+                            vision_ok = false;
+                            break;
+                        }
+                        int32_t k = ordered_img_indices[j];
+                        const auto& im = cmd.images[(size_t)k];
+                        auto it = vis_cache.find(im.cache_key);
+                        if (it == vis_cache.end()) {
+                            if (!qwen4_has_vision(eng)) {
+                                if (qwen4_load_vision(eng, nullptr) != 0) {
+                                    vision_ok = false;
+                                    break;
+                                }
+                                vision_avail.store(1, std::memory_order_release);
+                            }
+                            Qwen4ImageInput qin{};
+                            qin.rgb_data   = im.rgb.data();
+                            qin.width      = im.width;
+                            qin.height     = im.height;
+                            qin.max_pixels = im.max_pixels;
+                            CachedVisEmbed entry{};
+                            int gh = 0, gw = 0;
+                            entry.embeds.resize((size_t)img_n_toks[(size_t)k] * 2048u);
+                            int got = qwen4_encode_image(eng, &qin, &gh, &gw, entry.embeds.data(), img_n_toks[(size_t)k]);
+                            if (got != img_n_toks[(size_t)k]) {
+                                vision_ok = false;
+                                break;
+                            }
+                            entry.grid_h = gh;
+                            entry.grid_w = gw;
+                            // Evict oldest cache entry if full
+                            if (vis_cache.size() >= kMaxVisCacheEntries && !vis_cache_order.empty()) {
+                                vis_cache.erase(vis_cache_order.front());
+                                vis_cache_order.pop_front();
+                            }
+                            auto ins = vis_cache.emplace(im.cache_key, std::move(entry));
+                            vis_cache_order.push_back(im.cache_key);
+                            it = ins.first;
+                        }
+                        Qwen4VisionSpan sp{};
+                        sp.token_offset = img_offsets[j] - (int32_t)delta_start;
+                        sp.grid_h       = it->second.grid_h;
+                        sp.grid_w       = it->second.grid_w;
+                        sp.embeds_f32   = it->second.embeds.data();
+                        delta_spans.push_back(sp);
+                        delta_img_keys.push_back({img_offsets[j], img_n_toks[(size_t)k], im.cache_key});
+                    }
+                    auto t_v1 = std::chrono::steady_clock::now();
+                    vis_ms_total = std::chrono::duration<double, std::milli>(t_v1 - t_v0).count();
+                    {
+                        std::lock_guard<std::mutex> lk(tel_mtx);
+                        tel.encoding_images  = 0;
+                        tel.vision_encode_ms = vis_ms_total;
+                        snprintf(tel.load_stage, sizeof(tel.load_stage), "Ready");
+                    }
+                    if (!vision_ok) {
+                        done_cancelled.store(__atomic_load_n(&cancel_flag, __ATOMIC_ACQUIRE) ? 1 : 0, std::memory_order_release);
+                        done_gen_id.store(cmd.gen_id, std::memory_order_release);
+                        set_state(QWEN4_RUNNER_READY);
+                        [[NSProcessInfo processInfo] endActivity:activity];
+                        return;
+                    }
+                }
+            }
 
             bool starts_thinking = (strcmp(cmd.params.reasoning_effort, "off") != 0);
             gen_starts_thinking.store(starts_thinking ? 1 : 0, std::memory_order_release);
@@ -421,6 +679,7 @@ struct Qwen4SessionRunner {
                 tel.thinking_tokens  = 0;
                 tel.thinking_sec     = 0.0;
                 tel.is_thinking      = starts_thinking ? 1 : 0;
+                tel.vision_encode_ms = vis_ms_total;
             }
 
             // 3. Zero-overhead streaming generation on dedicated P-core!
@@ -498,8 +757,10 @@ struct Qwen4SessionRunner {
             int pos_before = qwen4_get_seq_pos(eng);
             Qwen4StreamStats st{};
 
-            qwen4_generate_stream(
+            qwen4_generate_stream_mm(
                 eng, delta_ptr, n_delta,
+                delta_spans.empty() ? nullptr : delta_spans.data(),
+                (int)delta_spans.size(),
                 cmd.params.max_new_tokens,
                 cmd.params.temperature, cmd.params.top_p, cmd.params.top_k, cmd.params.seed,
                 cmd.params.mtp_k,
@@ -509,11 +770,17 @@ struct Qwen4SessionRunner {
                 &st
             );
 
-            // 4. Sync exact live_tokens to GPU seq_pos (for 100% cache hit on Turn N+1!)
+            // 4. Sync exact live_tokens & live_img_keys to GPU seq_pos (for 100% cache hit on Turn N+1!)
             int pos_after = qwen4_get_seq_pos(eng);
             int actual_pre = st.prefill_tokens;
             if (actual_pre > 0) {
                 live_tokens.insert(live_tokens.end(), delta_ptr, delta_ptr + actual_pre);
+                int32_t pre_end = (int32_t)delta_start + actual_pre;
+                for (const auto& sp : delta_img_keys) {
+                    if (sp.token_offset + sp.n_tokens <= pre_end) {
+                        live_img_keys.push_back(sp);
+                    }
+                }
             }
             int n_dec_in_kv = pos_after - pos_before - actual_pre;
             if (n_dec_in_kv > 0 && n_dec_in_kv <= (int)sctx.emitted.size()) {
@@ -522,6 +789,7 @@ struct Qwen4SessionRunner {
             if ((int)live_tokens.size() != pos_after) {
                 // Safety fallback: never allow live_tokens drift
                 live_tokens.clear();
+                live_img_keys.clear();
             }
 
             // 5. Record final accurate hardware telemetry
@@ -655,10 +923,12 @@ void qwen4_runner_load_async(
     r->cmd_cv.notify_one();
 }
 
-int32_t qwen4_runner_generate_async(
+int32_t qwen4_runner_generate_async_mm(
     Qwen4SessionRunner* r,
     const Qwen4ChatMessageC* messages,
     int32_t n_messages,
+    const Qwen4AttachImageC* images,
+    int32_t n_images,
     const Qwen4GenParams* params
 ) {
     if (!r || !messages || n_messages <= 0 || !params) return -1;
@@ -684,11 +954,42 @@ int32_t qwen4_runner_generate_async(
             om.generated_think_off = messages[i].generated_think_off;
             cmd.messages.push_back(std::move(om));
         }
+        if (images && n_images > 0) {
+            cmd.images.reserve((size_t)n_images);
+            for (int32_t k = 0; k < n_images; k++) {
+                const auto& im = images[k];
+                if (!im.rgb_data || im.width <= 0 || im.height <= 0) continue;
+                OwnedAttachImage oi;
+                oi.message_index = im.message_index;
+                oi.width         = im.width;
+                oi.height        = im.height;
+                oi.max_pixels    = im.max_pixels;
+                oi.cache_key     = (im.cache_key && im.cache_key[0])
+                    ? std::string(im.cache_key)
+                    : ("img_" + std::to_string(gid) + "_" + std::to_string(k));
+                size_t nbytes = (size_t)im.width * (size_t)im.height * 3u;
+                oi.rgb.assign(im.rgb_data, im.rgb_data + nbytes);
+                cmd.images.push_back(std::move(oi));
+            }
+        }
         r->pending_cmd = std::move(cmd);
         r->has_cmd = true;
     }
     r->cmd_cv.notify_one();
     return gid;
+}
+
+int32_t qwen4_runner_generate_async(
+    Qwen4SessionRunner* r,
+    const Qwen4ChatMessageC* messages,
+    int32_t n_messages,
+    const Qwen4GenParams* params
+) {
+    return qwen4_runner_generate_async_mm(r, messages, n_messages, nullptr, 0, params);
+}
+
+int qwen4_runner_vision_available(Qwen4SessionRunner* r) {
+    return r ? r->vision_avail.load(std::memory_order_acquire) : 0;
 }
 
 void qwen4_runner_cancel(Qwen4SessionRunner* r) {

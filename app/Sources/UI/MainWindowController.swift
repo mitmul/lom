@@ -47,11 +47,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     // Optional automated UI self-test mode
     private var selfTestMode = false
     private var selfTestScreenshotPath: String?
+    private var selfTestAttachPath: String?
     private var selfTestStage = 0
+    private var isPreparingAttachments = false
 
-    init(selfTest: Bool = false, screenshotPath: String? = nil, overrideEffort: ReasoningEffort? = nil) {
+    init(
+        selfTest: Bool = false,
+        screenshotPath: String? = nil,
+        overrideEffort: ReasoningEffort? = nil,
+        selfTestAttachPath: String? = nil
+    ) {
         self.selfTestMode = selfTest
         self.selfTestScreenshotPath = screenshotPath
+        self.selfTestAttachPath = selfTestAttachPath
         self.runner = qwen4_runner_create()
         var loadedSettings = AppSettings.load()
         if let eff = overrideEffort {
@@ -216,7 +224,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         sidebarVC.onDeleteSession = { [weak self] id in self?.deleteSession(id) }
         sidebarVC.onRenameSession = { [weak self] id, name in self?.renameSession(id, name: name) }
 
-        chatVC.onSendMessage = { [weak self] text in self?.sendUserMessage(text) }
+        chatVC.onSendMessage = { [weak self] text, attachments in self?.sendUserMessage(text, attachments: attachments) }
         chatVC.onStopGeneration = { [weak self] in self?.stopGeneration() }
         chatVC.onRegenerateLast = { [weak self] in self?.regenerateLastResponse() }
 
@@ -330,16 +338,24 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         sidebarVC.update(sessions: sessions, selectedId: currentSessionId)
     }
 
+    @objc func openAttachmentPicker() {
+        chatVC.presentAttachmentPicker()
+    }
+
     // MARK: - Chat Generation (Zero-Overhead Pipelined Streaming!)
 
-    func sendUserMessage(_ text: String) {
-        guard activeGenId == 0, let sIdx = currentSessionIndex else { return }
+    func sendUserMessage(_ text: String, attachments: [ChatAttachment] = []) {
+        guard activeGenId == 0 && !isPreparingAttachments, let sIdx = currentSessionIndex else { return }
 
-        let userMsg = ChatMessage(role: .user, content: text)
+        let userMsg = ChatMessage(role: .user, content: text, attachments: attachments)
         sessions[sIdx].messages.append(userMsg)
         if sessions[sIdx].title == "New Chat" {
-            let clean = text.replacingOccurrences(of: "\n", with: " ")
-            sessions[sIdx].title = String(clean.prefix(38))
+            let clean = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                sessions[sIdx].title = String(clean.prefix(38))
+            } else if let firstAtt = attachments.first {
+                sessions[sIdx].title = String(firstAtt.fileName.prefix(38))
+            }
         }
         sessions[sIdx].updatedAt = Date()
         chatVC.appendUserMessage(userMsg)
@@ -349,7 +365,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func regenerateLastResponse() {
-        guard activeGenId == 0, let sIdx = currentSessionIndex else { return }
+        guard activeGenId == 0 && !isPreparingAttachments, let sIdx = currentSessionIndex else { return }
         if sessions[sIdx].messages.last?.role == .assistant {
             sessions[sIdx].messages.removeLast()
         }
@@ -378,6 +394,52 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         activeGenThinkOff = thinkOff
         chatVC.beginAssistantStreaming(asstMsg)
 
+        let hasAnyAttachments = promptMessages.contains { !$0.attachments.isEmpty }
+        if !hasAnyAttachments {
+            dispatchGenerationToRunner(sIdx: sIdx, promptMessages: promptMessages, preparedImages: [], extraTexts: [:])
+            return
+        }
+
+        // Rasterize PDF pages & images off the main thread so the macOS UI stays 60fps responsive!
+        isPreparingAttachments = true
+        let visionAvail = qwen4_runner_vision_available(runner) != 0
+        chatVC.setGenerating(true, kvHint: "Preparing images / PDF pages for Metal Vision...")
+        telemetryBtn.title = " Vision..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var allImages: [(Int32, PreparedRGBImage)] = []
+            var extraTexts: [Int: String] = [:]
+            for (idx, m) in promptMessages.enumerated() where !m.attachments.isEmpty {
+                let media = AttachmentProcessor.shared.preparePayload(
+                    for: m.attachments,
+                    visionAvailable: visionAvail
+                )
+                for img in media.images {
+                    allImages.append((Int32(idx), img))
+                }
+                if !media.supplementaryText.isEmpty {
+                    extraTexts[idx] = media.supplementaryText
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isPreparingAttachments = false
+                self.dispatchGenerationToRunner(
+                    sIdx: sIdx,
+                    promptMessages: promptMessages,
+                    preparedImages: allImages,
+                    extraTexts: extraTexts
+                )
+            }
+        }
+    }
+
+    private func dispatchGenerationToRunner(
+        sIdx: Int,
+        promptMessages: [ChatMessage],
+        preparedImages: [(Int32, PreparedRGBImage)],
+        extraTexts: [Int: String]
+    ) {
         // Prepare C structs safely
         var genParams = Qwen4GenParams()
         genParams.max_new_tokens    = settings.maxNewTokens
@@ -401,9 +463,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         var cMsgs: [Qwen4ChatMessageC] = []
         cMsgs.reserveCapacity(promptMessages.count)
 
-        for m in promptMessages {
+        for (idx, m) in promptMessages.enumerated() {
+            let fullContent: String
+            if let extra = extraTexts[idx], !extra.isEmpty {
+                fullContent = m.content.isEmpty ? extra : "\(m.content)\n\n\(extra)"
+            } else {
+                fullContent = m.content
+            }
             let rPtr = strdup(m.role.rawValue)!
-            let cPtr = strdup(m.content)!
+            let cPtr = strdup(fullContent)!
             let rsPtr = m.reasoning.isEmpty ? nil : strdup(m.reasoning)
             var tPtr: UnsafeMutablePointer<Int32>? = nil
             var tCnt: Int32 = 0
@@ -429,9 +497,39 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             ))
         }
 
-        let gid = cMsgs.withUnsafeBufferPointer { buf in
+        var imgDataPtrs: [UnsafeMutablePointer<UInt8>] = []
+        var imgKeyPtrs: [UnsafeMutablePointer<CChar>] = []
+        var cImgs: [Qwen4AttachImageC] = []
+        cImgs.reserveCapacity(preparedImages.count)
+        for (msgIdx, im) in preparedImages {
+            let nBytes = im.rgbBytes.count
+            let dPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, nBytes))
+            im.rgbBytes.copyBytes(to: dPtr, count: nBytes)
+            let kPtr = strdup(im.cacheKey)!
+            imgDataPtrs.append(dPtr)
+            imgKeyPtrs.append(kPtr)
+            cImgs.append(Qwen4AttachImageC(
+                message_index: msgIdx,
+                rgb_data: dPtr,
+                width: im.width,
+                height: im.height,
+                max_pixels: im.maxPixels,
+                cache_key: kPtr
+            ))
+        }
+
+        let gid: Int32 = cMsgs.withUnsafeBufferPointer { mBuf in
             withUnsafePointer(to: &genParams) { pPtr in
-                qwen4_runner_generate_async(runner, buf.baseAddress, Int32(buf.count), pPtr)
+                if cImgs.isEmpty {
+                    return qwen4_runner_generate_async(runner, mBuf.baseAddress, Int32(mBuf.count), pPtr)
+                } else {
+                    return cImgs.withUnsafeBufferPointer { iBuf in
+                        qwen4_runner_generate_async_mm(
+                            runner, mBuf.baseAddress, Int32(mBuf.count),
+                            iBuf.baseAddress, Int32(iBuf.count), pPtr
+                        )
+                    }
+                }
             }
         }
 
@@ -439,18 +537,26 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         for p in contentPtrs { free(p) }
         for p in reasonPtrs { if let p = p { free(p) } }
         for p in tokPtrs { p?.deallocate() }
+        for p in imgDataPtrs { p.deallocate() }
+        for p in imgKeyPtrs { free(p) }
 
         if gid <= 0 {
-            sessions[sIdx].messages.removeLast()
+            if sIdx < sessions.count, let last = sessions[sIdx].messages.last, last.id == activeAssistantMsgId {
+                sessions[sIdx].messages.removeLast()
+            }
             activeAssistantMsgId = nil
-            chatVC.loadSession(sessions[sIdx])
+            chatVC.setGenerating(false, kvHint: "Ready")
+            if sIdx < sessions.count { chatVC.loadSession(sessions[sIdx]) }
             return
         }
 
         activeGenId = gid
         uiTicksCount = 0
         lastTelemetryUpdateTick = 0
-        chatVC.setGenerating(true, kvHint: "Generating on Metal GPU... (Esc or ⌘. to stop)")
+        let hint = cImgs.isEmpty
+            ? "Generating on Metal GPU... (Esc or ⌘. to stop)"
+            : "Encoding \(cImgs.count) visual frame\(cImgs.count == 1 ? "" : "s") & generating on Metal GPU... (Esc or ⌘. to stop)"
+        chatVC.setGenerating(true, kvHint: hint)
         startStreamTimer()
     }
 
@@ -510,9 +616,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             telemetryBtn.title = " Benchmarking..."
         case Int32(QWEN4_RUNNER_READY.rawValue):
             chatVC.updateLoadingState(visible: false, progress: 1.0, stage: "Ready")
-            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · Q4_g64 Metal · %dK Ctx",
+            let visTag = (tel.vision_available != 0) ? " · Native Vision" : ""
+            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · Q4_g64 Metal%@ · %dK Ctx",
                                 devName.isEmpty ? "Apple Silicon" : devName,
-                                tel.gpu_alloc_gb, tel.gpu_max_gb, Int(tel.max_seq / 1024))
+                                tel.gpu_alloc_gb, tel.gpu_max_gb, visTag, Int(tel.max_seq / 1024))
             chatVC.setEngineReady(true, hardwareLine: hwLine)
             sidebarVC.updateHardwareCaption("\(devName.isEmpty ? "Apple Silicon" : devName) · \(String(format: "%.1f GB", tel.gpu_alloc_gb))")
             updateTelemetryPill(tel)
@@ -663,12 +770,31 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     private func runNextSelfTestStep() {
         if selfTestStage == 1 {
-            // Turn 1: Rich Japanese + Swift code prompt to test streaming speed, Japanese UTF-8, & Markdown rendering!
-            sendUserMessage("Apple Silicon M1 MaxのUnified MemoryがLLM推論で高速な理由を3つの箇条書きで簡潔に解説し、最後に簡単なSwiftの関数例をコードブロックで1つ示してください。")
+            if let path = selfTestAttachPath,
+               let att = AttachmentProcessor.shared.importFile(url: URL(fileURLWithPath: path)) {
+                sendUserMessage(
+                    "この添付資料に書かれているタイトル、主な数値・金額、および含まれている図や項目の内容を簡潔に教えてください。",
+                    attachments: [att]
+                )
+            } else {
+                // Turn 1: Rich Japanese + Swift code prompt to test streaming speed, Japanese UTF-8, & Markdown rendering!
+                sendUserMessage("Apple Silicon M1 MaxのUnified MemoryがLLM推論で高速な理由を3つの箇条書きで簡潔に解説し、最後に簡単なSwiftの関数例をコードブロックで1つ示してください。")
+            }
         } else if selfTestStage == 2 {
             // Turn 2: Follow-up to prove 100% live Multi-Turn KV Prefix Cache Hit!
-            sendUserMessage("ありがとう！ではその仕組みにおいてメモリ帯域幅が推論速度にどう影響するか、2文で簡潔に補足してください。")
+            if selfTestAttachPath != nil {
+                sendUserMessage("ありがとう！先ほどの資料の中で最も重要な数値を1つだけ挙げて、1文で要約してください。")
+            } else {
+                sendUserMessage("ありがとう！ではその仕組みにおいてメモリ帯域幅が推論速度にどう影響するか、2文で簡潔に補足してください。")
+            }
         } else if selfTestStage == 3 {
+            // Print final assistant replies in self-test mode for verification
+            if let s = currentSession {
+                for (i, m) in s.messages.enumerated() where m.role == .assistant {
+                    print("[SELF_TEST_REPLY_\(i)] \(m.content)")
+                }
+                fflush(stdout)
+            }
             // Capture Retina screenshot of the full live window (including unified toolbar!) if requested, then exit cleanly!
             if let path = selfTestScreenshotPath, let win = self.window, let targetView = win.contentView?.superview ?? win.contentView {
                 win.displayIfNeeded()
@@ -691,7 +817,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func updateTelemetryPill(_ t: Qwen4LiveTelemetry) {
-        if t.decode_wall_tps > 0 {
+        if t.encoding_images > 0 {
+            telemetryBtn.title = " Vision (\(t.encoding_images))..."
+        } else if t.decode_wall_tps > 0 {
             telemetryBtn.title = String(format: " %.1f tok/s · %.0f GB/s", t.decode_wall_tps, t.eff_bw_gbs)
         } else {
             telemetryBtn.title = " Ready · KV \(t.seq_pos)"

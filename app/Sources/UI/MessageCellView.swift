@@ -154,6 +154,154 @@ final class CodeBlockView: NSView {
     }
 }
 
+// Clickable preview card for sent image & PDF attachments in user messages
+final class MessageAttachmentCardView: NSView {
+    private let filePath: String
+
+    init(attachment: ChatAttachment) {
+        self.filePath = attachment.storedPath
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 0.75
+        layer?.masksToBounds = true
+        toolTip = "\(attachment.fileName) (\(attachment.subtitleText)) — Click to open"
+
+        switch attachment.kind {
+        case .image:
+            let iv = NSImageView()
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.imageAlignment = .alignCenter
+            let thumb = AttachmentProcessor.shared.makeThumbnail(for: attachment, maxDimension: 360)
+            iv.image = thumb
+            addSubview(iv)
+
+            let aspect: CGFloat
+            if attachment.pixelWidth > 0 && attachment.pixelHeight > 0 {
+                aspect = CGFloat(attachment.pixelWidth) / CGFloat(attachment.pixelHeight)
+            } else if let sz = thumb?.size, sz.height > 0 {
+                aspect = sz.width / sz.height
+            } else {
+                aspect = 4.0 / 3.0
+            }
+            let maxW: CGFloat = 220
+            let maxH: CGFloat = 165
+            let w: CGFloat
+            let h: CGFloat
+            if aspect >= maxW / maxH {
+                w = maxW
+                h = max(56, (maxW / aspect).rounded())
+            } else {
+                h = maxH
+                w = max(56, (maxH * aspect).rounded())
+            }
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(equalToConstant: w),
+                heightAnchor.constraint(equalToConstant: h),
+                iv.topAnchor.constraint(equalTo: topAnchor),
+                iv.bottomAnchor.constraint(equalTo: bottomAnchor),
+                iv.leadingAnchor.constraint(equalTo: leadingAnchor),
+                iv.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+
+        case .pdf:
+            let thumbView = NSImageView()
+            thumbView.translatesAutoresizingMaskIntoConstraints = false
+            thumbView.wantsLayer = true
+            thumbView.layer?.cornerRadius = 5
+            thumbView.layer?.masksToBounds = true
+            thumbView.layer?.borderWidth = 0.5
+            thumbView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            thumbView.imageScaling = .scaleProportionallyUpOrDown
+            thumbView.image = AttachmentProcessor.shared.makeThumbnail(for: attachment, maxDimension: 120)
+                ?? NSImage(systemSymbolName: "doc.richtext.fill", accessibilityDescription: "PDF")
+
+            let badge = NSTextField(labelWithString: "PDF")
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            badge.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+            badge.textColor = .white
+            badge.alignment = .center
+            badge.wantsLayer = true
+            badge.layer?.cornerRadius = 4
+            badge.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.88).cgColor
+
+            let title = NSTextField(labelWithString: attachment.fileName)
+            title.translatesAutoresizingMaskIntoConstraints = false
+            title.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+            title.textColor = .labelColor
+            title.lineBreakMode = .byTruncatingMiddle
+            title.maximumNumberOfLines = 1
+
+            let sub = NSTextField(labelWithString: attachment.subtitleText)
+            sub.translatesAutoresizingMaskIntoConstraints = false
+            sub.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            sub.textColor = .secondaryLabelColor
+            sub.lineBreakMode = .byTruncatingTail
+
+            addSubview(thumbView)
+            addSubview(badge)
+            addSubview(title)
+            addSubview(sub)
+
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(greaterThanOrEqualToConstant: 190),
+                widthAnchor.constraint(lessThanOrEqualToConstant: 260),
+                heightAnchor.constraint(equalToConstant: 64),
+
+                thumbView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+                thumbView.centerYAnchor.constraint(equalTo: centerYAnchor),
+                thumbView.widthAnchor.constraint(equalToConstant: 38),
+                thumbView.heightAnchor.constraint(equalToConstant: 50),
+
+                badge.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+                badge.leadingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: 10),
+                badge.widthAnchor.constraint(equalToConstant: 28),
+                badge.heightAnchor.constraint(equalToConstant: 15),
+
+                title.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+                title.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 6),
+                title.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+
+                sub.topAnchor.constraint(equalTo: badge.bottomAnchor, constant: 6),
+                sub.leadingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: 10),
+                sub.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+            ])
+        }
+
+        let click = NSClickGestureRecognizer(target: self, action: #selector(openFile))
+        addGestureRecognizer(click)
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func openFile() {
+        let url = URL(fileURLWithPath: filePath)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.04).cgColor
+            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+        }
+    }
+}
+
 // Message view supporting BOTH zero-overhead incremental streaming AND rich finalized Markdown
 final class MessageRowView: NSView {
     let messageId: UUID
@@ -202,7 +350,7 @@ final class MessageRowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         if role == .user {
-            setupUserView(text: message.content)
+            setupUserView(message: message)
         } else {
             setupAssistantView(message: message, isStreaming: isStreaming, showRegenerate: showRegenerate)
         }
@@ -210,40 +358,87 @@ final class MessageRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private func setupUserView(text: String) {
-        userBubble.translatesAutoresizingMaskIntoConstraints = false
-        userBubble.wantsLayer = true
-        userBubble.layer?.cornerRadius = 14
-        userBubble.layer?.borderWidth = 0.5
-        updateAppearanceColors()
+    private func setupUserView(message: ChatMessage) {
+        let userCol = NSStackView()
+        userCol.translatesAutoresizingMaskIntoConstraints = false
+        userCol.orientation = .vertical
+        userCol.alignment = .trailing
+        userCol.spacing = 6
 
-        userTextView.translatesAutoresizingMaskIntoConstraints = false
-        userTextView.isEditable = false
-        userTextView.isSelectable = true
-        userTextView.drawsBackground = false
-        userTextView.textContainerInset = NSSize(width: 14, height: 10)
-        userTextView.textContainer?.lineFragmentPadding = 0
-        userTextView.textContainer?.widthTracksTextView = true
-        userTextView.textStorage?.setAttributedString(
-            NSAttributedString(string: text, attributes: MarkdownRenderer.streamingAttributes)
-        )
+        if !message.attachments.isEmpty {
+            // Lay out attachments in rows of up to 3 cards, right-aligned above the message bubble
+            let rowsStack = NSStackView()
+            rowsStack.translatesAutoresizingMaskIntoConstraints = false
+            rowsStack.orientation = .vertical
+            rowsStack.alignment = .trailing
+            rowsStack.spacing = 6
 
-        userBubble.addSubview(userTextView)
-        addSubview(userBubble)
+            var idx = 0
+            while idx < message.attachments.count {
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 8
+                let end = min(idx + 3, message.attachments.count)
+                for j in idx..<end {
+                    row.addArrangedSubview(MessageAttachmentCardView(attachment: message.attachments[j]))
+                }
+                rowsStack.addArrangedSubview(row)
+                idx = end
+            }
+            userCol.addArrangedSubview(rowsStack)
+        }
 
-        let maxW = userBubble.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.78)
-        let minW = userBubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty || message.attachments.isEmpty {
+            userBubble.translatesAutoresizingMaskIntoConstraints = false
+            userBubble.wantsLayer = true
+            userBubble.layer?.cornerRadius = 14
+            userBubble.layer?.borderWidth = 0.5
+            updateAppearanceColors()
+
+            userTextView.translatesAutoresizingMaskIntoConstraints = false
+            userTextView.isEditable = false
+            userTextView.isSelectable = true
+            userTextView.drawsBackground = false
+            userTextView.textContainerInset = NSSize(width: 14, height: 10)
+            userTextView.textContainer?.lineFragmentPadding = 0
+            userTextView.textContainer?.widthTracksTextView = true
+            let attrStr = NSAttributedString(string: message.content, attributes: MarkdownRenderer.streamingAttributes)
+            userTextView.textStorage?.setAttributedString(attrStr)
+
+            userBubble.addSubview(userTextView)
+            userCol.addArrangedSubview(userBubble)
+
+            let measuredW = ceil(attrStr.boundingRect(
+                with: NSSize(width: 560, height: CGFloat.greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).width) + 32.0
+            let prefW = userBubble.widthAnchor.constraint(greaterThanOrEqualToConstant: min(560, max(48, measuredW)))
+            prefW.priority = .defaultHigh
+
+            NSLayoutConstraint.activate([
+                userBubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+                prefW,
+                userTextView.topAnchor.constraint(equalTo: userBubble.topAnchor),
+                userTextView.bottomAnchor.constraint(equalTo: userBubble.bottomAnchor),
+                userTextView.leadingAnchor.constraint(equalTo: userBubble.leadingAnchor),
+                userTextView.trailingAnchor.constraint(equalTo: userBubble.trailingAnchor)
+            ])
+        }
+
+        addSubview(userCol)
+
+        let maxW = userCol.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.80)
         NSLayoutConstraint.activate([
-            userBubble.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            userBubble.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
-            userBubble.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
-            maxW, minW,
-
-            userTextView.topAnchor.constraint(equalTo: userBubble.topAnchor),
-            userTextView.bottomAnchor.constraint(equalTo: userBubble.bottomAnchor),
-            userTextView.leadingAnchor.constraint(equalTo: userBubble.leadingAnchor),
-            userTextView.trailingAnchor.constraint(equalTo: userBubble.trailingAnchor)
+            userCol.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            userCol.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            userCol.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
+            maxW
         ])
+        if userBubble.superview != nil {
+            userBubble.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.78).isActive = true
+        }
     }
 
     private func setupAssistantView(message: ChatMessage, isStreaming: Bool, showRegenerate: Bool) {

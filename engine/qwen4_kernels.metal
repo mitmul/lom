@@ -3930,11 +3930,13 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
     device half*             idx_k_comp [[buffer(11)]],
     device const DecodeCtrl* ctrl       [[buffer(12)]],
     constant uint&           pos        [[buffer(13)]],
+    constant int&            rope_delta [[buffer(14)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid   [[thread_index_in_threadgroup]]
 ) {
     if (ctrl->abort != 0) return;
     uint task = tg_id;
+    uint rope_pos = (uint)((int)pos + rope_delta);
     threadgroup float sh[256], tg_ss[8];
     uint sg = tid >> 5, lane = tid & 31u;
 
@@ -3952,7 +3954,7 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
         float out_v = qn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(pos) * kRoPEInvFreq[hd];
+            float ang = float(rope_pos) * kRoPEInvFreq[hd];
             float c = cos(ang), s = sin(ang);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
@@ -3971,7 +3973,7 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
         float out_v = kn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(pos) * kRoPEInvFreq[hd];
+            float ang = float(rope_pos) * kRoPEInvFreq[hd];
             float c = cos(ang), s = sin(ang);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
@@ -3990,7 +3992,7 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
             float out_v = qn;
             if (tid < 64u) {
                 uint hd = tid & 31u;
-                float ang = float(pos) * kRoPEInvFreq[hd];
+                float ang = float(rope_pos) * kRoPEInvFreq[hd];
                 float c = cos(ang), s = sin(ang);
                 out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
             }
@@ -4003,6 +4005,7 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
         if ((pos & 3u) == 3u) {
             uint g = pos >> 2;
             uint p0 = g * 4u;
+            uint rope_p0 = (uint)((int)p0 + rope_delta);
             float km = (tid < 128u) ? (0.25f * (idx_k_raw[(size_t)(p0 + 0u) * 128u + tid] +
                                                 idx_k_raw[(size_t)(p0 + 1u) * 128u + tid] +
                                                 idx_k_raw[(size_t)(p0 + 2u) * 128u + tid] + cur)) : 0.0f;
@@ -4017,7 +4020,7 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
                 float out_v = kn;
                 if (tid < 64u) {
                     uint hd = tid & 31u;
-                    float ang = float(p0) * kRoPEInvFreq[hd];
+                    float ang = float(rope_p0) * kRoPEInvFreq[hd];
                     float c = cos(ang), s = sin(ang);
                     out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
                 }
@@ -4646,4 +4649,398 @@ kernel void gpu_mtp_filter_p2(
         meta[t].sum_all = (tg_a[0] + tg_a[1]) + (tg_a[2] + tg_a[3]);
         meta[t].sum_hi  = (tg_h[0] + tg_h[1]) + (tg_h[2] + tg_h[3]);
     }
+}
+
+// ============================================================================
+// 12. Multimodal Embedding, 3D Interleaved M-RoPE, and Native Vision Kernels
+// ============================================================================
+
+kernel void embed_hc_init_mm(
+    device const int*     token_ids  [[buffer(0)]],
+    device const half*    embed_w    [[buffer(1)]],
+    device const float*   vis_embeds [[buffer(2)]], // [M, 2048] FP32
+    device const uchar*   vis_mask   [[buffer(3)]], // [M] 1 => use vis_embeds[t]
+    device float*         H          [[buffer(4)]],
+    constant uint&        M          [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= 2048u || t >= M) return;
+    float v = (vis_mask[t] != 0u)
+        ? vis_embeds[(size_t)t * 2048u + d]
+        : float(embed_w[(size_t)token_ids[t] * 2048u + d]);
+    size_t base = (size_t)t * 8192u + d;
+    H[base + 0u]    = v;
+    H[base + 2048u] = v;
+    H[base + 4096u] = v;
+    H[base + 6144u] = v;
+}
+
+inline uint mrope_select_pos(uint4 p3, uint hd) {
+    // Qwen4 interleaved M-RoPE section [11, 11, 10] across hd in 0..31:
+    //   hd % 3 == 1 (1,4,7,...,31 => 11 freqs): H (p3.y)
+    //   hd % 3 == 2 (2,5,8,...,29 => 10 freqs): W (p3.z)
+    //   hd % 3 == 0 (0,3,6,...,30 => 11 freqs): T (p3.x)
+    uint r = hd % 3u;
+    return (r == 1u) ? p3.y : ((r == 2u) ? p3.z : p3.x);
+}
+
+kernel void qsa_prep_qkv_rope_mrope(
+    device const float* qkv_idx    [[buffer(0)]],
+    device const float* q_norm_w   [[buffer(1)]],
+    device const float* k_norm_w   [[buffer(2)]],
+    device const float* idx_qn_w   [[buffer(3)]],
+    device float*       q_out      [[buffer(4)]],
+    device float*       gate_out   [[buffer(5)]],
+    device half*        k_cache    [[buffer(6)]],
+    device half*        v_cache    [[buffer(7)]],
+    device float*       idx_q_out  [[buffer(8)]],
+    device float*       idx_k_raw  [[buffer(9)]],
+    device const uint4* pos_thw    [[buffer(10)]],
+    constant uint&      pos_start  [[buffer(11)]],
+    constant uint&      M          [[buffer(12)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid    [[thread_index_in_threadgroup]]
+) {
+    uint task = tg_id.x, t = tg_id.y;
+    if (t >= M) return;
+    uint pos = pos_start + t;
+    uint4 p3 = pos_thw[pos];
+    size_t base = (size_t)t * 9856u;
+
+    threadgroup float sh[256], tg_ss[8];
+    uint sg = tid >> 5, lane = tid & 31u;
+
+    if (task < 16u) {
+        uint h = task;
+        float qv = qkv_idx[base + h * 512u + tid];
+        gate_out[(size_t)t * 4096u + h * 256u + tid] = qkv_idx[base + h * 512u + 256u + tid];
+        float s2 = simd_sum(qv * qv);
+        if (lane == 0u) tg_ss[sg] = s2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt((tg_ss[0]+tg_ss[1]+tg_ss[2]+tg_ss[3]+tg_ss[4]+tg_ss[5]+tg_ss[6]+tg_ss[7]) / 256.0f + 1e-6f);
+        float qn = qv * inv * q_norm_w[tid];
+        sh[tid] = qn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float out_v = qn;
+        if (tid < 64u) {
+            uint hd = tid & 31u;
+            float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
+            float c = cos(ang), s = sin(ang);
+            out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
+        }
+        q_out[(size_t)t * 4096u + h * 256u + tid] = out_v;
+    } else if (task < 18u) {
+        uint h = task - 16u;
+        float kv = qkv_idx[base + 8192u + h * 256u + tid];
+        v_cache[(size_t)pos * 512u + h * 256u + tid] = half(qkv_idx[base + 8704u + h * 256u + tid]);
+        float s2 = simd_sum(kv * kv);
+        if (lane == 0u) tg_ss[sg] = s2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt((tg_ss[0]+tg_ss[1]+tg_ss[2]+tg_ss[3]+tg_ss[4]+tg_ss[5]+tg_ss[6]+tg_ss[7]) / 256.0f + 1e-6f);
+        float kn = kv * inv * k_norm_w[tid];
+        sh[tid] = kn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float out_v = kn;
+        if (tid < 64u) {
+            uint hd = tid & 31u;
+            float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
+            float c = cos(ang), s = sin(ang);
+            out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
+        }
+        k_cache[(size_t)pos * 512u + h * 256u + tid] = half(out_v);
+    } else if (task < 22u) {
+        uint h = task - 18u;
+        float qv = (tid < 128u) ? qkv_idx[base + 9216u + h * 128u + tid] : 0.0f;
+        float s2 = simd_sum(qv * qv);
+        if (lane == 0u) tg_ss[sg] = s2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt((tg_ss[0]+tg_ss[1]+tg_ss[2]+tg_ss[3]) / 128.0f + 1e-6f);
+        float qn = (tid < 128u) ? (qv * inv * idx_qn_w[tid]) : 0.0f;
+        if (tid < 128u) sh[tid] = qn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) {
+            float out_v = qn;
+            if (tid < 64u) {
+                uint hd = tid & 31u;
+                float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
+                float c = cos(ang), s = sin(ang);
+                out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
+            }
+            idx_q_out[(size_t)t * 512u + h * 128u + tid] = out_v;
+        }
+    } else if (task == 22u) {
+        if (tid < 128u) idx_k_raw[(size_t)pos * 128u + tid] = qkv_idx[base + 9728u + tid];
+    }
+}
+
+kernel void qsa_compress_idx_keys_mrope(
+    device const float* idx_k_raw   [[buffer(0)]],
+    device const float* idx_kn_w    [[buffer(1)]],
+    device half*        idx_k_comp  [[buffer(2)]],
+    device const uint4* pos_thw     [[buffer(3)]],
+    constant uint&      g_start     [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    uint g = g_start + tg_id, p0 = g * 4u;
+    uint4 p3 = pos_thw[p0];
+    float km = 0.25f * (idx_k_raw[(size_t)(p0 + 0u) * 128u + tid] +
+                        idx_k_raw[(size_t)(p0 + 1u) * 128u + tid] +
+                        idx_k_raw[(size_t)(p0 + 2u) * 128u + tid] +
+                        idx_k_raw[(size_t)(p0 + 3u) * 128u + tid]);
+    threadgroup float sh[128], tg_ss[4];
+    float s2 = simd_sum(km * km);
+    if ((tid & 31u) == 0u) tg_ss[tid >> 5] = s2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3]) / 128.0f + 1e-6f);
+    float kn = km * inv * idx_kn_w[tid];
+    sh[tid] = kn;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float out_v = kn;
+    if (tid < 64u) {
+        uint hd = tid & 31u;
+        float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
+        float c = cos(ang), s = sin(ang);
+        out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
+    }
+    idx_k_comp[(size_t)g * 128u + tid] = half(out_v);
+}
+
+// --- Qwen4 Vision Encoder (27-layer ViT + 2x2 Merger) Metal Kernels ---
+
+kernel void vis_add_bias_pos(
+    device half*         x          [[buffer(0)]], // [N, 1152] in-place
+    device const float*  bias       [[buffer(1)]], // [1152]
+    device const half*   pos_embed  [[buffer(2)]], // [2304, 1152]
+    device const uint4*  interp_idx [[buffer(3)]], // [N] 4 bilinear indices
+    device const float4* interp_w   [[buffer(4)]], // [N] 4 bilinear weights
+    constant uint&       N          [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]          // x: d(0..1151), y: p(0..N-1)
+) {
+    uint d = gid.x, p = gid.y;
+    if (d >= 1152u || p >= N) return;
+    uint4 idx = interp_idx[p];
+    float4 w  = interp_w[p];
+    float pe  = w.x * float(pos_embed[(size_t)idx.x * 1152u + d])
+              + w.y * float(pos_embed[(size_t)idx.y * 1152u + d])
+              + w.z * float(pos_embed[(size_t)idx.z * 1152u + d])
+              + w.w * float(pos_embed[(size_t)idx.w * 1152u + d]);
+    size_t off = (size_t)p * 1152u + d;
+    x[off] = half(float(x[off]) + bias[d] + pe);
+}
+
+kernel void vis_layernorm(
+    device const half*  x   [[buffer(0)]], // [N, D]
+    device const float* w   [[buffer(1)]], // [D]
+    device const float* b   [[buffer(2)]], // [D]
+    device half*        y   [[buffer(3)]], // [N, D]
+    constant uint&      D   [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]] // 256 threads
+) {
+    device const half* xr = x + (size_t)tg_id * D;
+    device half*       yr = y + (size_t)tg_id * D;
+    threadgroup float tg_m[8];
+    threadgroup float tg_v[8];
+    uint sg = tid >> 5, lane = tid & 31u;
+
+    float sum = 0.0f;
+    for (uint d = tid; d < D; d += 256u) sum += float(xr[d]);
+    sum = simd_sum(sum);
+    if (lane == 0u) tg_m[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = ((tg_m[0]+tg_m[1]+tg_m[2]+tg_m[3]) + (tg_m[4]+tg_m[5]+tg_m[6]+tg_m[7])) / float(D);
+
+    float var_sum = 0.0f;
+    for (uint d = tid; d < D; d += 256u) {
+        float diff = float(xr[d]) - mean;
+        var_sum += diff * diff;
+    }
+    var_sum = simd_sum(var_sum);
+    if (lane == 0u) tg_v[sg] = var_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float var = ((tg_v[0]+tg_v[1]+tg_v[2]+tg_v[3]) + (tg_v[4]+tg_v[5]+tg_v[6]+tg_v[7])) / float(D);
+    float inv = rsqrt(var + 1e-6f);
+
+    for (uint d = tid; d < D; d += 256u) {
+        yr[d] = half(clamp((float(xr[d]) - mean) * inv * w[d] + b[d], -65500.0f, 65500.0f));
+    }
+}
+
+kernel void vis_qkv_rope(
+    device const half*  qkv      [[buffer(0)]], // [N, 3456] -> [N, 3, 16, 72]
+    device const float* qkv_bias [[buffer(1)]], // [3456]
+    device const float* rope_cos [[buffer(2)]], // [N, 36]
+    device const float* rope_sin [[buffer(3)]], // [N, 36]
+    device half*        Q_out    [[buffer(4)]], // [16, N, 72]
+    device half*        K_out    [[buffer(5)]], // [16, N, 72]
+    device half*        V_out    [[buffer(6)]], // [16, N, 72]
+    constant uint&      N        [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]]       // x: j(0..35), y: h(0..15), z: p(0..N-1)
+) {
+    uint j = gid.x, h = gid.y, p = gid.z;
+    if (j >= 36u || h >= 16u || p >= N) return;
+    size_t row = (size_t)p * 3456u;
+    uint q0_i = 0u    + h * 72u + j;
+    uint k0_i = 1152u + h * 72u + j;
+    uint v0_i = 2304u + h * 72u + j;
+
+    float q0 = float(qkv[row + q0_i])       + qkv_bias[q0_i];
+    float q1 = float(qkv[row + q0_i + 36u]) + qkv_bias[q0_i + 36u];
+    float k0 = float(qkv[row + k0_i])       + qkv_bias[k0_i];
+    float k1 = float(qkv[row + k0_i + 36u]) + qkv_bias[k0_i + 36u];
+    float v0 = float(qkv[row + v0_i])       + qkv_bias[v0_i];
+    float v1 = float(qkv[row + v0_i + 36u]) + qkv_bias[v0_i + 36u];
+
+    float c = rope_cos[(size_t)p * 36u + j];
+    float s = rope_sin[(size_t)p * 36u + j];
+
+    size_t out_off = ((size_t)h * N + p) * 72u + j;
+    Q_out[out_off]       = half(q0 * c - q1 * s);
+    Q_out[out_off + 36u] = half(q1 * c + q0 * s);
+    K_out[out_off]       = half(k0 * c - k1 * s);
+    K_out[out_off + 36u] = half(k1 * c + k0 * s);
+    V_out[out_off]       = half(v0);
+    V_out[out_off + 36u] = half(v1);
+}
+
+// Flash-style tiled online-softmax bidirectional SDPA (head_dim=72, 4 query rows / TG, BK=32)
+kernel void vis_sdpa(
+    device const half* Q   [[buffer(0)]], // [16, N, 72]
+    device const half* K   [[buffer(1)]], // [16, N, 72]
+    device const half* V   [[buffer(2)]], // [16, N, 72]
+    device half*       out [[buffer(3)]], // [N, 1152]
+    constant uint&     N   [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]], // x: (N+3)/4, y: h(0..15)
+    uint  tid   [[thread_index_in_threadgroup]]   // 128 threads = 4 simdgroups
+) {
+    uint sg = tid >> 5, lane = tid & 31u;
+    uint h = tg_id.y;
+    uint q_row = tg_id.x * 4u + sg;
+    bool valid_q = (q_row < N);
+
+    size_t h_base = (size_t)h * N * 72u;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f;
+    if (valid_q) {
+        size_t qo = h_base + (size_t)q_row * 72u;
+        q0 = float(Q[qo + lane]);
+        q1 = float(Q[qo + lane + 32u]);
+        q2 = (lane < 8u) ? float(Q[qo + lane + 64u]) : 0.0f;
+    }
+
+    const float scale = rsqrt(72.0f);
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+
+    threadgroup half sh_K[32 * 72];
+    threadgroup half sh_V[32 * 72];
+
+    for (uint k0 = 0u; k0 < N; k0 += 32u) {
+        uint tile_n = min(32u, N - k0);
+        // Cooperatively load [tile_n, 72] of K and V into threadgroup SRAM
+        uint total_elems = tile_n * 72u;
+        for (uint idx = tid; idx < total_elems; idx += 128u) {
+            uint kr = idx / 72u;
+            uint kd = idx - kr * 72u;
+            size_t go = h_base + (size_t)(k0 + kr) * 72u + kd;
+            sh_K[idx] = K[go];
+            sh_V[idx] = V[go];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_q) {
+            for (uint kr = 0u; kr < tile_n; kr++) {
+                uint kb = kr * 72u;
+                float dot_p = q0 * float(sh_K[kb + lane])
+                            + q1 * float(sh_K[kb + lane + 32u])
+                            + ((lane < 8u) ? (q2 * float(sh_K[kb + lane + 64u])) : 0.0f);
+                float sc = simd_sum(dot_p) * scale;
+                float m_new = (k0 == 0u && kr == 0u) ? sc : max(m_i, sc);
+                float alpha = (k0 == 0u && kr == 0u) ? 0.0f : exp(m_i - m_new);
+                float p_w = exp(sc - m_new);
+                l_i = l_i * alpha + p_w;
+                o0 = o0 * alpha + p_w * float(sh_V[kb + lane]);
+                o1 = o1 * alpha + p_w * float(sh_V[kb + lane + 32u]);
+                if (lane < 8u) o2 = o2 * alpha + p_w * float(sh_V[kb + lane + 64u]);
+                m_i = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_q) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        size_t oo = (size_t)q_row * 1152u + h * 72u;
+        out[oo + lane]       = half(o0 * inv_l);
+        out[oo + lane + 32u] = half(o1 * inv_l);
+        if (lane < 8u) out[oo + lane + 64u] = half(o2 * inv_l);
+    }
+}
+
+kernel void vis_residual_add_bias(
+    device half*        x     [[buffer(0)]],
+    device const half*  delta [[buffer(1)]],
+    device const float* bias  [[buffer(2)]],
+    constant uint&      N     [[buffer(3)]],
+    constant uint&      D     [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x, r = gid.y;
+    if (d >= D || r >= N) return;
+    size_t idx = (size_t)r * D + d;
+    x[idx] = half(float(x[idx]) + float(delta[idx]) + bias[d]);
+}
+
+kernel void vis_gelu_tanh_bias(
+    device half*        x    [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    constant uint&      N    [[buffer(2)]],
+    constant uint&      D    [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x, r = gid.y;
+    if (d >= D || r >= N) return;
+    size_t idx = (size_t)r * D + d;
+    float v = float(x[idx]) + bias[d];
+    float inner = clamp(0.7978845608028654f * (v + 0.044715f * v * v * v), -15.0f, 15.0f);
+    x[idx] = half(clamp(0.5f * v * (1.0f + tanh(inner)), -65500.0f, 65500.0f));
+}
+
+inline float vis_fast_erff(float x) {
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float a = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a);
+    return s * y;
+}
+
+kernel void vis_gelu_exact_bias(
+    device half*        x    [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    constant uint&      N    [[buffer(2)]],
+    constant uint&      D    [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x, r = gid.y;
+    if (d >= D || r >= N) return;
+    size_t idx = (size_t)r * D + d;
+    float v = float(x[idx]) + bias[d];
+    x[idx] = half(0.5f * v * (1.0f + vis_fast_erff(v * 0.7071067811865475f)));
+}
+
+kernel void vis_add_bias_to_f32(
+    device const half*  x_f16   [[buffer(0)]],
+    device const float* bias    [[buffer(1)]],
+    device float*       out_f32 [[buffer(2)]],
+    constant uint&      N       [[buffer(3)]],
+    constant uint&      D       [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x, r = gid.y;
+    if (d >= D || r >= N) return;
+    size_t idx = (size_t)r * D + d;
+    out_f32[idx] = float(x_f16[idx]) + bias[d];
 }
