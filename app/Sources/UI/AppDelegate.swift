@@ -16,8 +16,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let idx = args.firstIndex(of: "--effort"), idx + 1 < args.count {
             overrideEffort = ReasoningEffort(rawValue: args[idx + 1])
         }
+        var selfTestAttachPath: String? = nil
+        if let idx = args.firstIndex(of: "--self-test-attach"), idx + 1 < args.count {
+            selfTestAttachPath = args[idx + 1]
+        }
 
-        let wc = MainWindowController(selfTest: selfTest, screenshotPath: screenshotPath, overrideEffort: overrideEffort)
+        let wc = MainWindowController(
+            selfTest: selfTest,
+            screenshotPath: screenshotPath,
+            overrideEffort: overrideEffort,
+            selfTestAttachPath: selfTestAttachPath
+        )
         self.mainWindowController = wc
         wc.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -54,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "Conversation")
         fileMenu.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: "Attach Image or PDF...", action: #selector(attachFiles), keyEquivalent: "o")
         fileMenu.addItem(withTitle: "Clear Current Chat", action: #selector(clearChat), keyEquivalent: "k")
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Stop Generation", action: #selector(stopGen), keyEquivalent: ".")
@@ -98,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func newChat()        { mainWindowController?.createNewChat() }
+    @objc private func attachFiles()    { mainWindowController?.openAttachmentPicker() }
     @objc private func clearChat()      { mainWindowController?.clearCurrentConversation() }
     @objc private func stopGen()        { mainWindowController?.stopGeneration() }
     @objc private func openSettings()   { mainWindowController?.toggleSettingsPopover(nil) }

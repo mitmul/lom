@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "qwen4_api.h"
+#include "qwen4_vision.h"
 
 #include <algorithm>
 #include <atomic>
@@ -83,6 +84,9 @@ struct SavedState {
     bool valid = false;
     uint32_t seq_pos = 0;
     uint32_t mtp_pos = 0;
+    int32_t  mrope_delta = 0;
+    bool     use_mrope_active = false;
+    std::vector<uint32_t> pos_thw; // [seq_pos * 4]
     std::vector<int> token_hist;
     std::vector<uint8_t> deltanet_S;
     std::vector<uint8_t> deltanet_conv;
@@ -130,6 +134,9 @@ struct Qwen4Engine {
 
     // Pipelines
     id<MTLComputePipelineState> pso_embed_hc_init = nil;
+    id<MTLComputePipelineState> pso_embed_hc_init_mm = nil;
+    id<MTLComputePipelineState> pso_qsa_prep_mrope = nil;
+    id<MTLComputePipelineState> pso_qsa_comp_mrope = nil;
     id<MTLComputePipelineState> pso_ple_gate_norm = nil;
     id<MTLComputePipelineState> pso_ple_conv_add = nil;
     id<MTLComputePipelineState> pso_hc_norm_only = nil;
@@ -330,6 +337,15 @@ struct Qwen4Engine {
     id<MTLBuffer> buf_samp_cand_i = nil;
     id<MTLBuffer> buf_mtp_meta    = nil;
     id<MTLBuffer> buf_zero_ctrl   = nil;
+
+    // Multimodal / Vision state (zero overhead on text-only decode!)
+    std::string          model_dir_str;
+    Qwen4VisionEncoder*  vision           = nullptr;
+    int32_t              mrope_delta      = 0;
+    bool                 use_mrope_active = false;
+    id<MTLBuffer>        buf_pos_thw      = nil; // [max_seq] uint4
+    id<MTLBuffer>        buf_vis_embeds   = nil; // [kMaxBatchPrefill, 2048] float
+    id<MTLBuffer>        buf_vis_mask     = nil; // [kMaxBatchPrefill] uint8_t
 
     SavedState saved_states[kNumSavedSlots];
 };
@@ -809,31 +825,58 @@ static void encode_full_attn_block(
     encode_q4_linear(eng, enc, L.attn_qkv_idx, eng->buf_mixed, 0, eng->buf_qkvz, 0, M, 9856, 2048);
     barrier(enc);
 
-    [enc setComputePipelineState:eng->pso_qsa_prep];
-    [enc setBuffer:eng->buf_qkvz offset:0 atIndex:0];
-    [enc setBuffer:eng->buf_core offset:L.attn_q_norm.offset atIndex:1];
-    [enc setBuffer:eng->buf_core offset:L.attn_k_norm.offset atIndex:2];
-    [enc setBuffer:eng->buf_core offset:L.attn_idx_q_norm.offset atIndex:3];
-    [enc setBuffer:eng->buf_q offset:0 atIndex:4];
-    [enc setBuffer:eng->buf_gate offset:0 atIndex:5];
-    [enc setBuffer:kv_k offset:kv_k_off atIndex:6];
-    [enc setBuffer:kv_v offset:kv_v_off atIndex:7];
-    [enc setBuffer:eng->buf_idx_q offset:0 atIndex:8];
-    [enc setBuffer:idx_raw offset:idx_raw_off atIndex:9];
-    [enc setBytes:&pos_start length:4 atIndex:10];
-    [enc setBytes:&M length:4 atIndex:11];
-    [enc dispatchThreadgroups:MTLSizeMake(23, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (eng->use_mrope_active) {
+        [enc setComputePipelineState:eng->pso_qsa_prep_mrope];
+        [enc setBuffer:eng->buf_qkvz offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_core offset:L.attn_q_norm.offset atIndex:1];
+        [enc setBuffer:eng->buf_core offset:L.attn_k_norm.offset atIndex:2];
+        [enc setBuffer:eng->buf_core offset:L.attn_idx_q_norm.offset atIndex:3];
+        [enc setBuffer:eng->buf_q offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_gate offset:0 atIndex:5];
+        [enc setBuffer:kv_k offset:kv_k_off atIndex:6];
+        [enc setBuffer:kv_v offset:kv_v_off atIndex:7];
+        [enc setBuffer:eng->buf_idx_q offset:0 atIndex:8];
+        [enc setBuffer:idx_raw offset:idx_raw_off atIndex:9];
+        [enc setBuffer:eng->buf_pos_thw offset:0 atIndex:10];
+        [enc setBytes:&pos_start length:4 atIndex:11];
+        [enc setBytes:&M length:4 atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake(23, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_qsa_prep];
+        [enc setBuffer:eng->buf_qkvz offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_core offset:L.attn_q_norm.offset atIndex:1];
+        [enc setBuffer:eng->buf_core offset:L.attn_k_norm.offset atIndex:2];
+        [enc setBuffer:eng->buf_core offset:L.attn_idx_q_norm.offset atIndex:3];
+        [enc setBuffer:eng->buf_q offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_gate offset:0 atIndex:5];
+        [enc setBuffer:kv_k offset:kv_k_off atIndex:6];
+        [enc setBuffer:kv_v offset:kv_v_off atIndex:7];
+        [enc setBuffer:eng->buf_idx_q offset:0 atIndex:8];
+        [enc setBuffer:idx_raw offset:idx_raw_off atIndex:9];
+        [enc setBytes:&pos_start length:4 atIndex:10];
+        [enc setBytes:&M length:4 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(23, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     barrier(enc);
 
     uint32_t g_prev = pos_start >> 2;
     uint32_t g_now  = (pos_start + M) >> 2;
     bool need_sparse = (pos_start + M > 2051u);
     if (g_now > g_prev) {
-        [enc setComputePipelineState:eng->pso_qsa_comp];
-        [enc setBuffer:idx_raw offset:idx_raw_off atIndex:0];
-        [enc setBuffer:eng->buf_core offset:L.attn_idx_k_norm.offset atIndex:1];
-        [enc setBuffer:idx_comp offset:idx_comp_off atIndex:2];
-        [enc setBytes:&g_prev length:4 atIndex:3];
+        if (eng->use_mrope_active) {
+            [enc setComputePipelineState:eng->pso_qsa_comp_mrope];
+            [enc setBuffer:idx_raw offset:idx_raw_off atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.attn_idx_k_norm.offset atIndex:1];
+            [enc setBuffer:idx_comp offset:idx_comp_off atIndex:2];
+            [enc setBuffer:eng->buf_pos_thw offset:0 atIndex:3];
+            [enc setBytes:&g_prev length:4 atIndex:4];
+        } else {
+            [enc setComputePipelineState:eng->pso_qsa_comp];
+            [enc setBuffer:idx_raw offset:idx_raw_off atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.attn_idx_k_norm.offset atIndex:1];
+            [enc setBuffer:idx_comp offset:idx_comp_off atIndex:2];
+            [enc setBytes:&g_prev length:4 atIndex:3];
+        }
         [enc dispatchThreadgroups:MTLSizeMake(g_now - g_prev, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (need_sparse) barrier(enc);
     }
@@ -1196,13 +1239,24 @@ static void forward_main_chunk(
     float* dbg_l39 = nullptr,
     float* dbg_final_h = nullptr,
     L39TailCapture* cap = nullptr,
-    float mtp_filter_temp = -1.0f
+    float mtp_filter_temp = -1.0f,
+    const float* chunk_vis_embeds = nullptr,
+    const uint8_t* chunk_vis_mask = nullptr,
+    bool pos_thw_prepopulated = false
 ) {
     int* tin = (int*)eng->buf_token_in.contents;
     int* hist = (int*)eng->buf_token_hist.contents;
     for (uint32_t t = 0; t < M; t++) {
         tin[t] = tokens[t];
         hist[pos_start + t + 2] = tokens[t];
+    }
+    if (eng->use_mrope_active && !pos_thw_prepopulated) {
+        uint32_t* pthw = (uint32_t*)eng->buf_pos_thw.contents;
+        for (uint32_t t = 0; t < M; t++) {
+            uint32_t rp = (uint32_t)((int)(pos_start + t) + eng->mrope_delta);
+            uint32_t* dst = pthw + (size_t)(pos_start + t) * 4u;
+            dst[0] = rp; dst[1] = rp; dst[2] = rp; dst[3] = 0u;
+        }
     }
     double t_ple0 = now_sec();
     // 16-row PLE Q4/Q8 lookup on CPU directly from mmap (1 KB/tok, avoids 10.56 GB GPU buffer churn in MTP!)
@@ -1220,13 +1274,26 @@ static void forward_main_chunk(
     id<MTLCommandBuffer> cb = use_unretained ? [eng->queue commandBufferWithUnretainedReferences] : [eng->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
-    // 1. Embed + 4-stream HC init
-    [enc setComputePipelineState:eng->pso_embed_hc_init];
-    [enc setBuffer:eng->buf_token_in offset:0 atIndex:0];
-    [enc setBuffer:eng->buf_core offset:eng->w_embed.offset atIndex:1];
-    [enc setBuffer:eng->buf_H offset:0 atIndex:2];
-    [enc setBytes:&M length:4 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(2048 / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    // 1. Embed + 4-stream HC init (with optional multimodal vision embedding scatter)
+    if (chunk_vis_embeds && chunk_vis_mask) {
+        memcpy(eng->buf_vis_embeds.contents, chunk_vis_embeds, (size_t)M * 2048u * sizeof(float));
+        memcpy(eng->buf_vis_mask.contents, chunk_vis_mask, (size_t)M);
+        [enc setComputePipelineState:eng->pso_embed_hc_init_mm];
+        [enc setBuffer:eng->buf_token_in offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_core offset:eng->w_embed.offset atIndex:1];
+        [enc setBuffer:eng->buf_vis_embeds offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_vis_mask offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_H offset:0 atIndex:4];
+        [enc setBytes:&M length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(2048 / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_embed_hc_init];
+        [enc setBuffer:eng->buf_token_in offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_core offset:eng->w_embed.offset atIndex:1];
+        [enc setBuffer:eng->buf_H offset:0 atIndex:2];
+        [enc setBytes:&M length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(2048 / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     barrier(enc);
 
     // 2. All 40 Decoder Layers
@@ -1511,8 +1578,10 @@ static void encode_full_attn_block_m1_pipe(
     [enc setBuffer:eng->buf_idx_q offset:0 atIndex:9];
     [enc setBuffer:idx_raw offset:idx_raw_off atIndex:10];
     [enc setBuffer:idx_comp offset:idx_comp_off atIndex:11];
+    int32_t rd = eng->mrope_delta;
     [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:12];
     [enc setBytes:&pos length:4 atIndex:13];
+    [enc setBytes:&rd length:4 atIndex:14];
     [enc dispatchThreadgroups:MTLSizeMake(23, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier(enc);
 
@@ -1827,6 +1896,17 @@ static void forward_mtp_step(
 ) {
     int* tin = (int*)eng->buf_mtp_tok.contents;
     for (uint32_t t = 0; t < M; t++) tin[t] = tokens[t];
+    if (eng->use_mrope_active) {
+        uint32_t* pthw = (uint32_t*)eng->buf_pos_thw.contents;
+        for (uint32_t t = 0; t < M; t++) {
+            uint32_t p = pos_start + t;
+            if (p >= eng->seq_pos && p < eng->max_seq) {
+                uint32_t rp = (uint32_t)((int)p + eng->mrope_delta);
+                uint32_t* dst = pthw + (size_t)p * 4u;
+                dst[0] = rp; dst[1] = rp; dst[2] = rp; dst[3] = 0u;
+            }
+        }
+    }
 
     id<MTLCommandBuffer> cb = (M <= 8) ? [eng->queue commandBufferWithUnretainedReferences] : [eng->queue commandBuffer];
     if (snap_idx >= 0) {
@@ -2170,6 +2250,7 @@ Qwen4Engine* qwen4_create_ex(
         report(0.02f, "Initializing Metal device...");
 
         auto* eng = new Qwen4Engine();
+        eng->model_dir_str = model_dir ? std::string(model_dir) : std::string();
         eng->max_seq = (uint32_t)((max_seq_len + 63) & ~63);
         eng->dev = MTLCreateSystemDefaultDevice();
         if (!eng->dev) { fprintf(stderr, "No Metal device!\n"); delete eng; return nullptr; }
@@ -2221,6 +2302,9 @@ Qwen4Engine* qwen4_create_ex(
         };
 
         eng->pso_embed_hc_init       = mkpso(@"embed_hc_init");
+        eng->pso_embed_hc_init_mm    = mkpso(@"embed_hc_init_mm");
+        eng->pso_qsa_prep_mrope      = mkpso(@"qsa_prep_qkv_rope_mrope");
+        eng->pso_qsa_comp_mrope      = mkpso(@"qsa_compress_idx_keys_mrope");
         eng->pso_ple_gate_norm       = mkpso(@"ple_gate_and_norm");
         eng->pso_ple_conv_add        = mkpso(@"ple_dilated_conv_add");
         eng->pso_hc_norm_only        = mkpso(@"hc_norm_only");
@@ -2512,9 +2596,14 @@ Qwen4Engine* qwen4_create_ex(
         eng->buf_samp_cand_i = mkbuf((size_t)(kMaxMtpK + 1) * 2048 * sizeof(int));
         eng->buf_mtp_meta    = mkbuf((size_t)(kMaxMtpK + 1) * sizeof(MtpFilterMetaHost));
         eng->buf_zero_ctrl   = mkbuf(sizeof(DecodeCtrlHost));
+        eng->buf_pos_thw     = mkbuf((size_t)MS * 4u * sizeof(uint32_t));
+        eng->buf_vis_embeds  = mkbuf((size_t)MB * 2048u * sizeof(float));
+        eng->buf_vis_mask    = mkbuf((size_t)MB);
         memset(eng->buf_decode_ctrl.contents, 0, eng->buf_decode_ctrl.length);
         memset(eng->buf_cancel_flag.contents, 0, eng->buf_cancel_flag.length);
         memset(eng->buf_zero_ctrl.contents, 0, eng->buf_zero_ctrl.length);
+        memset(eng->buf_pos_thw.contents, 0, eng->buf_pos_thw.length);
+        memset(eng->buf_vis_mask.contents, 0, eng->buf_vis_mask.length);
 
         // Lock all weight + state buffers permanently resident in GPU IOMMU via MTLResidencySet (macOS 15+)!
         // Eliminates ALL first-turn & per-command-buffer IOGPU wiring/validation stalls forever!
@@ -2547,7 +2636,8 @@ Qwen4Engine* qwen4_create_ex(
                     eng->buf_mtp_eproj, eng->buf_mtp_hproj, eng->buf_mtp_tok,
                     eng->buf_decode_ctrl, eng->buf_step_res, eng->buf_cancel_flag,
                     eng->buf_samp_part_v, eng->buf_samp_part_i, eng->buf_samp_part_h,
-                    eng->buf_samp_cand_p, eng->buf_samp_cand_i, eng->buf_mtp_meta, eng->buf_zero_ctrl
+                    eng->buf_samp_cand_p, eng->buf_samp_cand_i, eng->buf_mtp_meta, eng->buf_zero_ctrl,
+                    eng->buf_pos_thw, eng->buf_vis_embeds, eng->buf_vis_mask
                 };
                 for (id<MTLBuffer> b : all_bufs) {
                     if (b) [rset addAllocation:b];
@@ -2579,6 +2669,10 @@ Qwen4Engine* qwen4_create(const char* model_dir, const char* shader_path, int ma
 
 void qwen4_destroy(Qwen4Engine* eng) {
     if (!eng) return;
+    if (eng->vision) {
+        qwen4_vision_destroy(eng->vision);
+        eng->vision = nullptr;
+    }
     if (@available(macOS 15.0, *)) {
         if (eng->residency_set) {
             if (eng->queue) [eng->queue removeResidencySet:eng->residency_set];
@@ -2599,6 +2693,8 @@ void qwen4_destroy(Qwen4Engine* eng) {
 void qwen4_reset(Qwen4Engine* eng) {
     eng->seq_pos = 0;
     eng->mtp_pos = 0;
+    eng->mrope_delta = 0;
+    eng->use_mrope_active = false;
     int* hist = (int*)eng->buf_token_hist.contents;
     hist[0] = kEosPleId;
     hist[1] = kEosPleId;
@@ -2672,6 +2768,10 @@ int qwen4_save_state(Qwen4Engine* eng, int slot) {
     st.valid   = true;
     st.seq_pos = eng->seq_pos;
     st.mtp_pos = eng->mtp_pos;
+    st.mrope_delta = eng->mrope_delta;
+    st.use_mrope_active = eng->use_mrope_active;
+    st.pos_thw.resize((size_t)eng->seq_pos * 4u);
+    if (eng->seq_pos > 0) memcpy(st.pos_thw.data(), eng->buf_pos_thw.contents, (size_t)eng->seq_pos * 4u * sizeof(uint32_t));
     st.token_hist.resize(eng->seq_pos + 2);
     memcpy(st.token_hist.data(), eng->buf_token_hist.contents, (eng->seq_pos + 2) * sizeof(int));
     auto copy_buf = [](std::vector<uint8_t>& dst, id<MTLBuffer> src, size_t nbytes) {
@@ -2704,6 +2804,9 @@ int qwen4_restore_state(Qwen4Engine* eng, int slot) {
     const SavedState& st = eng->saved_states[slot];
     eng->seq_pos = st.seq_pos;
     eng->mtp_pos = st.mtp_pos;
+    eng->mrope_delta = st.mrope_delta;
+    eng->use_mrope_active = st.use_mrope_active;
+    if (!st.pos_thw.empty()) memcpy(eng->buf_pos_thw.contents, st.pos_thw.data(), st.pos_thw.size() * sizeof(uint32_t));
     memcpy(eng->buf_token_hist.contents, st.token_hist.data(), st.token_hist.size() * sizeof(int));
     memcpy(eng->buf_dn_S.contents, st.deltanet_S.data(), st.deltanet_S.size());
     memcpy(eng->buf_dn_conv.contents, st.deltanet_conv.data(), st.deltanet_conv.size());
@@ -2950,9 +3053,10 @@ int qwen4_generate(
     }
 }
 
-int qwen4_generate_stream(
+int qwen4_generate_stream_mm(
     Qwen4Engine* eng,
     const int* prompt_tokens, int n_prompt,
+    const Qwen4VisionSpan* vision_spans, int n_vision_spans,
     int max_new_tokens,
     float temperature, float top_p, int top_k, uint64_t seed,
     int mtp_k,
@@ -2989,6 +3093,104 @@ int qwen4_generate_stream(
             if (actual_prompt < 0) actual_prompt = 0;
         }
 
+        // Prepare exact 3D interleaved M-RoPE positions & vision span index map if multimodal
+        const bool has_vis = (vision_spans != nullptr && n_vision_spans > 0 && actual_prompt > 0);
+        std::vector<std::pair<int, const float*>> vis_lookup; // per-prompt-token optional embed ptr
+        bool pos_thw_ready = false;
+
+        if (has_vis) {
+            // Backfill earlier pure-text positions if this is the first multimodal turn in a chat
+            uint32_t* pthw = (uint32_t*)eng->buf_pos_thw.contents;
+            if (!eng->use_mrope_active && eng->seq_pos > 0) {
+                for (uint32_t p = 0; p < eng->seq_pos; p++) {
+                    uint32_t* dst = pthw + (size_t)p * 4u;
+                    dst[0] = p; dst[1] = p; dst[2] = p; dst[3] = 0u;
+                }
+            }
+            eng->use_mrope_active = true;
+
+            // Sort spans by token_offset (defensive)
+            std::vector<const Qwen4VisionSpan*> spans;
+            spans.reserve((size_t)n_vision_spans);
+            for (int s = 0; s < n_vision_spans; s++) {
+                if (vision_spans[s].embeds_f32 && vision_spans[s].grid_h >= 2 && vision_spans[s].grid_w >= 2) {
+                    spans.push_back(&vision_spans[s]);
+                }
+            }
+            std::sort(spans.begin(), spans.end(), [](const Qwen4VisionSpan* a, const Qwen4VisionSpan* b) {
+                return a->token_offset < b->token_offset;
+            });
+
+            vis_lookup.assign((size_t)actual_prompt, {-1, nullptr});
+            int cur_rope_pos = (int)eng->seq_pos + eng->mrope_delta;
+            size_t sp_idx = 0;
+            int t = 0;
+            while (t < actual_prompt) {
+                while (sp_idx < spans.size() && spans[sp_idx]->token_offset < t) sp_idx++;
+                if (sp_idx < spans.size() && spans[sp_idx]->token_offset == t) {
+                    const Qwen4VisionSpan* sp = spans[sp_idx++];
+                    int llm_h = sp->grid_h / 2;
+                    int llm_w = sp->grid_w / 2;
+                    int n_vis = llm_h * llm_w;
+                    for (int r = 0; r < llm_h; r++) {
+                        for (int c = 0; c < llm_w; c++) {
+                            int local_i = r * llm_w + c;
+                            if (t + local_i >= actual_prompt) break;
+                            uint32_t gpos = eng->seq_pos + (uint32_t)(t + local_i);
+                            uint32_t* dst = pthw + (size_t)gpos * 4u;
+                            dst[0] = (uint32_t)cur_rope_pos;
+                            dst[1] = (uint32_t)(cur_rope_pos + r);
+                            dst[2] = (uint32_t)(cur_rope_pos + c);
+                            dst[3] = 0u;
+                            vis_lookup[(size_t)(t + local_i)] = {local_i, sp->embeds_f32 + (size_t)local_i * 2048u};
+                        }
+                    }
+                    cur_rope_pos += std::max(llm_h, llm_w);
+                    t += n_vis;
+                } else {
+                    uint32_t gpos = eng->seq_pos + (uint32_t)t;
+                    uint32_t* dst = pthw + (size_t)gpos * 4u;
+                    dst[0] = (uint32_t)cur_rope_pos;
+                    dst[1] = (uint32_t)cur_rope_pos;
+                    dst[2] = (uint32_t)cur_rope_pos;
+                    dst[3] = 0u;
+                    cur_rope_pos += 1;
+                    t += 1;
+                }
+            }
+            eng->mrope_delta = cur_rope_pos - (int)(eng->seq_pos + (uint32_t)actual_prompt);
+            pos_thw_ready = true;
+        }
+
+        std::vector<float> chunk_vis_emb;
+        std::vector<uint8_t> chunk_vis_msk;
+        auto run_prefill_chunk = [&](int off, uint32_t chunk) {
+            const float* vis_ptr = nullptr;
+            const uint8_t* msk_ptr = nullptr;
+            if (has_vis) {
+                bool any_v = false;
+                for (uint32_t i = 0; i < chunk; i++) {
+                    if (vis_lookup[(size_t)(off + (int)i)].second != nullptr) { any_v = true; break; }
+                }
+                if (any_v) {
+                    chunk_vis_emb.resize((size_t)chunk * 2048u);
+                    chunk_vis_msk.assign(chunk, 0u);
+                    for (uint32_t i = 0; i < chunk; i++) {
+                        const float* ep = vis_lookup[(size_t)(off + (int)i)].second;
+                        if (ep) {
+                            memcpy(chunk_vis_emb.data() + (size_t)i * 2048u, ep, 2048u * sizeof(float));
+                            chunk_vis_msk[i] = 1u;
+                        }
+                    }
+                    vis_ptr = chunk_vis_emb.data();
+                    msk_ptr = chunk_vis_msk.data();
+                }
+            }
+            forward_main_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, false, false,
+                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, -1.0f,
+                               vis_ptr, msk_ptr, pos_thw_ready);
+        };
+
         if (mtp_k > 0 && actual_prompt > 0) {
             eng->mtp_pos = eng->seq_pos;
             prefill_H_all.resize((size_t)actual_prompt * 8192u);
@@ -2996,7 +3198,7 @@ int qwen4_generate_stream(
             while (off < actual_prompt) {
                 if (is_cancelled()) break;
                 uint32_t chunk = (uint32_t)std::min<int>(actual_prompt - off, (int)kMaxBatchPrefill);
-                forward_main_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, false, false);
+                run_prefill_chunk(off, chunk);
                 memcpy(prefill_H_all.data() + (size_t)off * 8192u, eng->buf_H.contents, (size_t)chunk * 8192u * sizeof(float));
                 eng->seq_pos += chunk;
                 off += (int)chunk;
@@ -3007,7 +3209,7 @@ int qwen4_generate_stream(
             while (off < actual_prompt) {
                 if (is_cancelled()) break;
                 uint32_t chunk = (uint32_t)std::min<int>(actual_prompt - off, (int)kMaxBatchPrefill);
-                forward_main_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, false, false);
+                run_prefill_chunk(off, chunk);
                 eng->seq_pos += chunk;
                 off += (int)chunk;
             }
@@ -3016,6 +3218,7 @@ int qwen4_generate_stream(
             logits = (const float*)eng->buf_logits.contents;
         }
         double t1 = now_sec();
+        const uint32_t seq_pos_after_prefill = eng->seq_pos;
 
         int n_gen = 0, mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0, cpu_fallbacks = 0;
         int stopped_by_cancel = 0;
@@ -3312,6 +3515,17 @@ int qwen4_generate_stream(
             }
         }
 
+        // Keep buf_pos_thw synced for any decoded text tokens so future multi-turn prefills
+        // compressing a straddling 4-token QSA group read exact positions!
+        if (eng->use_mrope_active && eng->seq_pos > seq_pos_after_prefill) {
+            uint32_t* pthw = (uint32_t*)eng->buf_pos_thw.contents;
+            for (uint32_t p = seq_pos_after_prefill; p < eng->seq_pos && p < eng->max_seq; p++) {
+                uint32_t rp = (uint32_t)((int)p + eng->mrope_delta);
+                uint32_t* dst = pthw + (size_t)p * 4u;
+                dst[0] = rp; dst[1] = rp; dst[2] = rp; dst[3] = 0u;
+            }
+        }
+
         double td1 = now_sec();
         if (stats) {
             *stats = {
@@ -3323,6 +3537,84 @@ int qwen4_generate_stream(
         }
         return n_gen;
     }
+}
+
+int qwen4_generate_stream(
+    Qwen4Engine* eng,
+    const int* prompt_tokens, int n_prompt,
+    int max_new_tokens,
+    float temperature, float top_p, int top_k, uint64_t seed,
+    int mtp_k,
+    const int* stop_ids, int n_stop_ids,
+    volatile uint32_t* cancel_flag,
+    Qwen4TokenCallback token_cb,
+    void* token_ctx,
+    Qwen4StreamStats* stats
+) {
+    return qwen4_generate_stream_mm(
+        eng, prompt_tokens, n_prompt, nullptr, 0,
+        max_new_tokens, temperature, top_p, top_k, seed, mtp_k,
+        stop_ids, n_stop_ids, cancel_flag, token_cb, token_ctx, stats
+    );
+}
+
+void qwen4_vision_calc_grid(
+    int width, int height, int max_pixels,
+    int* out_grid_h, int* out_grid_w, int* out_n_tokens
+) {
+    qwen4_vision_calc_grid_impl(width, height, max_pixels, out_grid_h, out_grid_w, out_n_tokens);
+}
+
+int qwen4_load_vision(Qwen4Engine* eng, const char* vision_bin_path) {
+    if (!eng) return -1;
+    if (eng->vision) return 0;
+
+    std::vector<std::string> candidates;
+    if (vision_bin_path && vision_bin_path[0]) {
+        candidates.push_back(vision_bin_path);
+    }
+    if (!eng->model_dir_str.empty()) {
+        candidates.push_back(eng->model_dir_str + "/qwen4_vision.bin");
+        // Also check sibling base model dir (e.g. Qwen4-35B-A3B-metal/qwen4_vision.bin)
+        size_t slash = eng->model_dir_str.find_last_of('/');
+        if (slash != std::string::npos) {
+            std::string parent = eng->model_dir_str.substr(0, slash);
+            candidates.push_back(parent + "/Qwen4-35B-A3B-metal/qwen4_vision.bin");
+            candidates.push_back(parent + "/qwen4_vision.bin");
+        }
+    }
+
+    for (const auto& p : candidates) {
+        if (access(p.c_str(), R_OK) == 0) {
+            eng->vision = qwen4_vision_create(eng->dev, eng->queue, eng->lib, p.c_str());
+            if (eng->vision) return 0;
+        }
+    }
+    return -1;
+}
+
+int qwen4_has_vision(const Qwen4Engine* eng) {
+    return (eng && eng->vision != nullptr) ? 1 : 0;
+}
+
+int qwen4_encode_image(
+    Qwen4Engine* eng,
+    const Qwen4ImageInput* img,
+    int* out_grid_h,
+    int* out_grid_w,
+    float* out_embeds_f32,
+    int max_tokens_cap
+) {
+    if (!eng || !img) return -1;
+    if (!eng->vision && out_embeds_f32 != nullptr) {
+        if (qwen4_load_vision(eng, nullptr) != 0) return -1;
+    }
+    if (!out_embeds_f32) {
+        int n_vis = 0;
+        qwen4_vision_calc_grid_impl(img->width, img->height, img->max_pixels, out_grid_h, out_grid_w, &n_vis);
+        return n_vis;
+    }
+    return qwen4_vision_encode_rgb(eng->vision, img, out_grid_h, out_grid_w, out_embeds_f32, max_tokens_cap);
 }
 
 void qwen4_run_quick_bench(Qwen4Engine* eng, int n_warmup, int n_iters, Qwen4BenchResult* out_res) {
@@ -3568,8 +3860,10 @@ void qwen4_profile_breakdown(Qwen4Engine* eng, int n_iters) {
                 [enc setBuffer:eng->buf_idx_q offset:0 atIndex:9];
                 [enc setBuffer:eng->buf_idx_k_raw offset:ir_off atIndex:10];
                 [enc setBuffer:eng->buf_idx_k_comp offset:ic_off atIndex:11];
+                int32_t rd0 = 0;
                 [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:12];
                 [enc setBytes:&pos length:4 atIndex:13];
+                [enc setBytes:&rd0 length:4 atIndex:14];
                 [enc dispatchThreadgroups:MTLSizeMake(23, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier(enc);
                 [enc setComputePipelineState:eng->pso_qsa_attn];

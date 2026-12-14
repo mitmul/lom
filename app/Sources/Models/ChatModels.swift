@@ -71,6 +71,34 @@ struct MessageMetrics: Codable, Equatable {
     var prefilledTokens: Int
 }
 
+struct ChatAttachment: Codable, Identifiable, Equatable {
+    enum Kind: String, Codable {
+        case image
+        case pdf
+    }
+
+    var id: UUID = UUID()
+    var kind: Kind
+    var fileName: String
+    var storedPath: String
+    var pixelWidth: Int = 0
+    var pixelHeight: Int = 0
+    var pageCount: Int = 1
+    var estimatedVisionTokens: Int = 0
+
+    var subtitleText: String {
+        switch kind {
+        case .image:
+            if pixelWidth > 0 && pixelHeight > 0 {
+                return "\(pixelWidth)×\(pixelHeight)"
+            }
+            return "Image"
+        case .pdf:
+            return pageCount == 1 ? "PDF · 1 page" : "PDF · \(pageCount) pages"
+        }
+    }
+}
+
 struct ChatMessage: Codable, Identifiable {
     enum Role: String, Codable {
         case system
@@ -86,6 +114,46 @@ struct ChatMessage: Codable, Identifiable {
     var rawTokenIds: [Int32]? = nil
     var generatedThinkOff: Bool = true
     var metrics: MessageMetrics? = nil
+    var attachments: [ChatAttachment] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, content, reasoning, timestamp, rawTokenIds, generatedThinkOff, metrics, attachments
+    }
+
+    init(
+        id: UUID = UUID(),
+        role: Role,
+        content: String,
+        reasoning: String = "",
+        timestamp: Date = Date(),
+        rawTokenIds: [Int32]? = nil,
+        generatedThinkOff: Bool = true,
+        metrics: MessageMetrics? = nil,
+        attachments: [ChatAttachment] = []
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.reasoning = reasoning
+        self.timestamp = timestamp
+        self.rawTokenIds = rawTokenIds
+        self.generatedThinkOff = generatedThinkOff
+        self.metrics = metrics
+        self.attachments = attachments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.role = try c.decode(Role.self, forKey: .role)
+        self.content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.rawTokenIds = try c.decodeIfPresent([Int32].self, forKey: .rawTokenIds)
+        self.generatedThinkOff = try c.decodeIfPresent(Bool.self, forKey: .generatedThinkOff) ?? true
+        self.metrics = try c.decodeIfPresent(MessageMetrics.self, forKey: .metrics)
+        self.attachments = try c.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+    }
 }
 
 struct ChatSession: Codable, Identifiable {
@@ -98,7 +166,12 @@ struct ChatSession: Codable, Identifiable {
     var previewText: String {
         if let first = messages.first(where: { $0.role == .user }) {
             let trimmed = first.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "New Chat" : String(trimmed.prefix(80))
+            if !trimmed.isEmpty { return String(trimmed.prefix(80)) }
+            if !first.attachments.isEmpty {
+                let names = first.attachments.map(\.fileName).joined(separator: ", ")
+                return "📎 " + String(names.prefix(74))
+            }
+            return "New Chat"
         }
         return "Empty conversation"
     }
@@ -185,6 +258,8 @@ enum ModelDiscovery {
                 friendlyName = "Qwen4-35B-A3B (Base Q4)"
             } else if entry == "Qwen4-35B-A3B-metal-tuned" {
                 friendlyName = "Qwen4-35B-A3B (Tuned Q4)"
+            } else if entry == "Qwen4-35B-A3B-metal-tuned-v4" {
+                friendlyName = "Qwen4-35B-A3B (Tuned v4 Q4)"
             } else {
                 friendlyName = entry
             }

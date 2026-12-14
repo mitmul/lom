@@ -14,11 +14,13 @@ APP_RES   := $(APP_DIR)/Contents/Resources
 
 OBJ_FILES := \
 	$(OBJ_DIR)/qwen4_engine.o \
+	$(OBJ_DIR)/qwen4_vision.o \
 	$(OBJ_DIR)/Qwen4Tokenizer.o \
 	$(OBJ_DIR)/Qwen4SessionRunner.o
 
 SWIFT_SOURCES := \
 	app/Sources/Models/ChatModels.swift \
+	app/Sources/Models/AttachmentProcessor.swift \
 	app/Sources/Rendering/MarkdownRenderer.swift \
 	app/Sources/UI/MessageCellView.swift \
 	app/Sources/UI/SidebarViewController.swift \
@@ -44,7 +46,10 @@ app/Resources/AppIcon.icns: app/Resources/generate_icon.swift
 $(OBJ_DIR):
 	@mkdir -p $(OBJ_DIR)
 
-$(OBJ_DIR)/qwen4_engine.o: engine/qwen4_engine.mm engine/qwen4_api.h | $(OBJ_DIR)
+$(OBJ_DIR)/qwen4_engine.o: engine/qwen4_engine.mm engine/qwen4_api.h engine/qwen4_vision.h | $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/qwen4_vision.o: engine/qwen4_vision.mm engine/qwen4_vision.h engine/qwen4_api.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/Qwen4Tokenizer.o: app/Sources/Core/Qwen4Tokenizer.mm app/Sources/Core/Qwen4Tokenizer.h | $(OBJ_DIR)
@@ -61,7 +66,7 @@ $(APP_MACOS)/$(APP_NAME): $(OBJ_FILES) $(SWIFT_SOURCES) app/Sources/Core/Qwen4Br
 		$(SWIFT_SOURCES) \
 		$(OBJ_FILES) \
 		-Xlinker -lc++ \
-		-framework Metal -framework Foundation -framework AppKit \
+		-framework Metal -framework MetalPerformanceShaders -framework Foundation -framework AppKit -framework PDFKit -framework UniformTypeIdentifiers \
 		-o $@
 	cp app/Resources/Info.plist $(APP_DIR)/Contents/Info.plist
 	cp engine/qwen4_kernels.metal $(APP_RES)/qwen4_kernels.metal
@@ -75,13 +80,13 @@ $(BUILD_DIR)/test_tokenizer_parity: app/Tests/test_tokenizer_parity.mm $(OBJ_DIR
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -framework Foundation $< $(OBJ_DIR)/Qwen4Tokenizer.o -o $@
 
-$(BUILD_DIR)/test_engine_accuracy: app/Tests/test_engine_accuracy.mm $(OBJ_DIR)/qwen4_engine.o
+$(BUILD_DIR)/test_engine_accuracy: app/Tests/test_engine_accuracy.mm $(OBJ_DIR)/qwen4_engine.o $(OBJ_DIR)/qwen4_vision.o
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -framework Metal -framework Foundation $< $(OBJ_DIR)/qwen4_engine.o -o $@
+	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(OBJ_DIR)/qwen4_engine.o $(OBJ_DIR)/qwen4_vision.o -o $@
 
 $(BUILD_DIR)/bench_zero_overhead: app/Tests/bench_zero_overhead.mm $(OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -framework Metal -framework Foundation $< $(OBJ_FILES) -o $@
+	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(OBJ_FILES) -o $@
 
 run: app
 	open $(APP_DIR)

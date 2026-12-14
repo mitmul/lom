@@ -138,6 +138,9 @@ struct Qwen4Tokenizer {
     int32_t im_start_id     = 248045;
     int32_t think_start_id  = 248068;
     int32_t think_end_id    = 248069;
+    int32_t vision_start_id = 248053;
+    int32_t vision_end_id   = 248054;
+    int32_t image_pad_id    = 248056;
 
     NSRegularExpression* pat_regex = nil;
     NSRegularExpression* special_regex = nil;
@@ -353,11 +356,14 @@ Qwen4Tokenizer* qwen4_tok_create(const char* tokenizer_dir) {
             auto it = tok->special_to_id.find(name);
             return (it != tok->special_to_id.end()) ? it->second : def_id;
         };
-        tok->eos_id         = get_sp("<|im_end|>", 248046);
-        tok->eot_id         = get_sp("<|endoftext|>", 248044);
-        tok->im_start_id    = get_sp("<|im_start|>", 248045);
-        tok->think_start_id = get_sp("<think>", 248068);
-        tok->think_end_id   = get_sp("</think>", 248069);
+        tok->eos_id          = get_sp("<|im_end|>", 248046);
+        tok->eot_id          = get_sp("<|endoftext|>", 248044);
+        tok->im_start_id     = get_sp("<|im_start|>", 248045);
+        tok->think_start_id  = get_sp("<think>", 248068);
+        tok->think_end_id    = get_sp("</think>", 248069);
+        tok->vision_start_id = get_sp("<|vision_start|>", 248053);
+        tok->vision_end_id   = get_sp("<|vision_end|>", 248054);
+        tok->image_pad_id    = get_sp("<|image_pad|>", 248056);
 
         // 3. Compile pre-tokenization ICU regex (exact PAT_STR from Qwen4 tokenizer_config.json)
         NSString* patStr = @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
@@ -397,8 +403,11 @@ int32_t qwen4_tok_vocab_size(const Qwen4Tokenizer* tok)     { return tok ? tok->
 int32_t qwen4_tok_eos_id(const Qwen4Tokenizer* tok)         { return tok ? tok->eos_id : 248046; }
 int32_t qwen4_tok_eot_id(const Qwen4Tokenizer* tok)         { return tok ? tok->eot_id : 248044; }
 int32_t qwen4_tok_im_start_id(const Qwen4Tokenizer* tok)    { return tok ? tok->im_start_id : 248045; }
-int32_t qwen4_tok_think_start_id(const Qwen4Tokenizer* tok) { return tok ? tok->think_start_id : 248068; }
-int32_t qwen4_tok_think_end_id(const Qwen4Tokenizer* tok)   { return tok ? tok->think_end_id : 248069; }
+int32_t qwen4_tok_think_start_id(const Qwen4Tokenizer* tok)  { return tok ? tok->think_start_id : 248068; }
+int32_t qwen4_tok_think_end_id(const Qwen4Tokenizer* tok)    { return tok ? tok->think_end_id : 248069; }
+int32_t qwen4_tok_vision_start_id(const Qwen4Tokenizer* tok) { return tok ? tok->vision_start_id : 248053; }
+int32_t qwen4_tok_vision_end_id(const Qwen4Tokenizer* tok)   { return tok ? tok->vision_end_id : 248054; }
+int32_t qwen4_tok_image_pad_id(const Qwen4Tokenizer* tok)    { return tok ? tok->image_pad_id : 248056; }
 int     qwen4_tok_is_special(const Qwen4Tokenizer* tok, int32_t token_id) {
     if (!tok) return 0;
     return tok->special_id_set.count(token_id) ? 1 : 0;
@@ -420,14 +429,17 @@ int32_t qwen4_tok_encode(
     return (int32_t)ids.size();
 }
 
-int32_t qwen4_tok_apply_chat_template(
+int32_t qwen4_tok_apply_chat_template_mm(
     const Qwen4Tokenizer* tok,
     const Qwen4ChatMessageC* messages,
     int32_t n_messages,
+    const int32_t* const* msg_image_counts,
+    const int32_t* msg_n_images,
     const char* reasoning_effort,
     int add_generation_prompt,
     int preserve_thinking,
-    int32_t** out_ids
+    int32_t** out_ids,
+    int32_t* out_image_offsets
 ) {
     if (!tok || !out_ids) return -1;
     std::string effort = (reasoning_effort && reasoning_effort[0]) ? reasoning_effort : "off";
@@ -458,6 +470,8 @@ int32_t qwen4_tok_apply_chat_template(
     dt(effort_msg);
     sp("<|im_end|>\n");
 
+    int32_t img_out_cursor = 0;
+
     // 2. Render each conversation message
     for (int32_t i = 0; i < n_messages; i++) {
         const char* role_c = messages[i].role ? messages[i].role : "user";
@@ -472,6 +486,23 @@ int32_t qwen4_tok_apply_chat_template(
             sp("<|im_end|>\n");
         } else if (role == "user") {
             sp("<|im_start|>user\n");
+            // Emit Qwen4 visual placeholders before user text:
+            // <|vision_start|> + N * <|image_pad|> + <|vision_end|> (exact match to encoding_qwen4.py)
+            if (msg_image_counts && msg_n_images && msg_n_images[i] > 0 && msg_image_counts[i]) {
+                int32_t n_imgs = msg_n_images[i];
+                for (int32_t k = 0; k < n_imgs; k++) {
+                    int32_t n_pads = msg_image_counts[i][k];
+                    ids.push_back(tok->vision_start_id);
+                    if (out_image_offsets) {
+                        out_image_offsets[img_out_cursor] = (int32_t)ids.size();
+                    }
+                    img_out_cursor++;
+                    if (n_pads > 0) {
+                        ids.insert(ids.end(), (size_t)n_pads, tok->image_pad_id);
+                    }
+                    ids.push_back(tok->vision_end_id);
+                }
+            }
             if (!content.empty()) dt(content);
             sp("<|im_end|>\n");
         } else if (role == "assistant") {
@@ -513,6 +544,21 @@ int32_t qwen4_tok_apply_chat_template(
     if (!ids.empty()) memcpy(buf, ids.data(), ids.size() * sizeof(int32_t));
     *out_ids = buf;
     return (int32_t)ids.size();
+}
+
+int32_t qwen4_tok_apply_chat_template(
+    const Qwen4Tokenizer* tok,
+    const Qwen4ChatMessageC* messages,
+    int32_t n_messages,
+    const char* reasoning_effort,
+    int add_generation_prompt,
+    int preserve_thinking,
+    int32_t** out_ids
+) {
+    return qwen4_tok_apply_chat_template_mm(
+        tok, messages, n_messages, nullptr, nullptr,
+        reasoning_effort, add_generation_prompt, preserve_thinking, out_ids, nullptr
+    );
 }
 
 void qwen4_tok_free_ids(int32_t* ids) {

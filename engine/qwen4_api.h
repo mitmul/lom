@@ -136,6 +136,63 @@ void qwen4_benchmark_decode(Qwen4Engine* eng, int n_warmup, int n_iters);
 void qwen4_profile_breakdown(Qwen4Engine* eng, int n_iters);
 void qwen4_profile_detailed(Qwen4Engine* eng);
 
+// ============================================================================
+// Native Metal Vision Encoder & Multimodal (Image / PDF Page) APIs
+// ============================================================================
+
+typedef struct {
+    const uint8_t* rgb_data;   // tightly packed RGB888 (height * width * 3 bytes)
+    int            width;
+    int            height;
+    int            max_pixels; // 0 -> default 786432 (~768 visual tokens)
+} Qwen4ImageInput;
+
+typedef struct {
+    int          token_offset; // index of first <|image_pad|> token in prompt_tokens
+    int          grid_h;       // unmerged patch grid H (even, e.g. 28)
+    int          grid_w;       // unmerged patch grid W (even, e.g. 28)
+    const float* embeds_f32;   // [(grid_h/2) * (grid_w/2) * 2048] FP32 embeddings
+} Qwen4VisionSpan;
+
+// Compute Qwen4 smart_resize patch grid and merged vision token count without running ViT.
+void qwen4_vision_calc_grid(
+    int width, int height, int max_pixels,
+    int* out_grid_h, int* out_grid_w, int* out_n_tokens
+);
+
+// Load qwen4_vision.bin (idempotent; if path is NULL, auto-discovers alongside model_dir).
+// Returns 0 on success, -1 if unavailable.
+int qwen4_load_vision(Qwen4Engine* eng, const char* vision_bin_path);
+int qwen4_has_vision(const Qwen4Engine* eng);
+
+// Encode a single RGB888 image on Metal GPU (27-layer ViT + 2x2 Merger -> [N_vis, 2048] FP32).
+// If out_embeds_f32 is NULL, only fills out_grid_h/out_grid_w and returns N_vis.
+// Returns N_vis (>0) on success, -1 on error.
+int qwen4_encode_image(
+    Qwen4Engine* eng,
+    const Qwen4ImageInput* img,
+    int* out_grid_h,
+    int* out_grid_w,
+    float* out_embeds_f32,
+    int max_tokens_cap
+);
+
+// Multimodal prefill + zero-overhead pipelined streaming generation.
+// Replaces <|image_pad|> positions with vision_spans[].embeds_f32 and applies exact 3D M-RoPE.
+int qwen4_generate_stream_mm(
+    Qwen4Engine* eng,
+    const int* prompt_tokens, int n_prompt,
+    const Qwen4VisionSpan* vision_spans, int n_vision_spans,
+    int max_new_tokens,
+    float temperature, float top_p, int top_k, uint64_t seed,
+    int mtp_k,
+    const int* stop_ids, int n_stop_ids,
+    volatile uint32_t* cancel_flag,
+    Qwen4TokenCallback token_cb,
+    void* token_ctx,
+    Qwen4StreamStats* stats
+);
+
 #ifdef __cplusplus
 }
 #endif

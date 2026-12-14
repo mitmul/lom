@@ -50,7 +50,19 @@ typedef struct {
     int32_t  is_thinking;        // 1 while inside <think>...</think>
     double   thinking_sec;
     int32_t  thinking_tokens;
+    int32_t  vision_available;   // 1 if qwen4_vision.bin is found/loaded for current model
+    int32_t  encoding_images;    // >0 while encoding N images on Metal ViT
+    double   vision_encode_ms;   // vision encode latency (ms) on current/last turn
 } Qwen4LiveTelemetry;
+
+typedef struct {
+    int32_t        message_index; // index into messages[] this image belongs to
+    const uint8_t* rgb_data;      // tightly packed RGB888 [height, width, 3]
+    int32_t        width;
+    int32_t        height;
+    int32_t        max_pixels;    // 0 => default (786432)
+    const char*    cache_key;     // unique stable key (e.g. "<uuid>:p0:786432")
+} Qwen4AttachImageC;
 
 typedef struct {
     int32_t  max_new_tokens;
@@ -99,6 +111,20 @@ int32_t qwen4_runner_generate_async(
     int32_t n_messages,
     const Qwen4GenParams* params
 );
+
+// Multimodal chat generation (images attached to user messages via message_index).
+// Lazily loads native Metal ViT on first image/PDF and caches encoded embeddings + KV prefix!
+int32_t qwen4_runner_generate_async_mm(
+    Qwen4SessionRunner* r,
+    const Qwen4ChatMessageC* messages,
+    int32_t n_messages,
+    const Qwen4AttachImageC* images,
+    int32_t n_images,
+    const Qwen4GenParams* params
+);
+
+// Returns 1 if native vision encoder binary (qwen4_vision.bin) is available for the loaded model.
+int qwen4_runner_vision_available(Qwen4SessionRunner* r);
 
 // Instant zero-latency GPU + CPU cancellation (atomic store, safe from Main Thread!)
 void qwen4_runner_cancel(Qwen4SessionRunner* r);
