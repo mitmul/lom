@@ -5,6 +5,7 @@ import AppKit
 final class TelemetryPopoverViewController: NSViewController {
     var onRunBenchmark: (() -> Void)?
 
+    private let headerLabel = NSTextField(labelWithString: "Hardware Telemetry · LOM Metal")
     private let deviceValue = NSTextField(labelWithString: "Apple Silicon")
     private let wallTpsValue = NSTextField(labelWithString: "—")
     private let gpuTpsValue = NSTextField(labelWithString: "—")
@@ -34,9 +35,8 @@ final class TelemetryPopoverViewController: NSViewController {
         stack.alignment = .leading
         stack.spacing = 8
 
-        let header = NSTextField(labelWithString: "Hardware Telemetry · Metal Q4_g64")
-        header.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-        stack.addArrangedSubview(header)
+        headerLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        stack.addArrangedSubview(headerLabel)
 
         let sep1 = NSBox(); sep1.boxType = .separator
         stack.addArrangedSubview(sep1)
@@ -98,7 +98,7 @@ final class TelemetryPopoverViewController: NSViewController {
 
         benchResultLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         benchResultLabel.textColor = .secondaryLabelColor
-        benchResultLabel.stringValue = "Verifies live M1 Max GPU-pipelined decode vs 356 GB/s raw DRAM ceiling."
+        benchResultLabel.stringValue = "Verifies live Apple Silicon GPU-pipelined decode vs raw DRAM bandwidth ceiling."
         stack.addArrangedSubview(benchResultLabel)
         benchResultLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -111,9 +111,11 @@ final class TelemetryPopoverViewController: NSViewController {
         ])
     }
 
-    func update(telemetry t: Qwen4LiveTelemetry, benchResult: Qwen4BenchResult?) {
-        let devName = withUnsafePointer(to: t.device_name) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 128) { String(cString: $0) }
+    func update(telemetry t: LomLiveTelemetry, benchResult: LomBenchResult?) {
+        let devName = lomCString(t.device_name)
+        let quantDesc = lomCString(t.quant_desc)
+        if !quantDesc.isEmpty {
+            headerLabel.stringValue = "Hardware Telemetry · \(quantDesc)"
         }
         deviceValue.stringValue = devName.isEmpty ? "Apple Silicon" : devName
 
@@ -157,9 +159,10 @@ final class TelemetryPopoverViewController: NSViewController {
             memValue.stringValue = String(format: "%.2f / %.1f GB (ResidencySet)", t.gpu_alloc_gb, t.gpu_max_gb)
         }
 
-        let isReady = (t.state == QWEN4_RUNNER_READY.rawValue)
-        let isBench = (t.state == QWEN4_RUNNER_BENCH.rawValue)
-        benchBtn.isEnabled = isReady
+        let isReady = (t.state == LOM_RUNNER_READY.rawValue)
+        let isBench = (t.state == LOM_RUNNER_BENCH.rawValue)
+        let canBench = (t.capabilities & LOM_CAP_BENCHMARK.rawValue) != 0
+        benchBtn.isEnabled = isReady && canBench
         benchBtn.title = isBench ? "Running 100-token GPU benchmark..." : "Run Hardware Limit Benchmark (100 tok)"
 
         if let b = benchResult {
@@ -268,7 +271,7 @@ final class SettingsPopoverViewController: NSViewController {
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        ctxPopup.addItems(withTitles: ["4,096 tokens", "8,192 tokens", "16,384 tokens (QSA Max)"])
+        ctxPopup.addItems(withTitles: ["4,096 tokens", "8,192 tokens", "16,384 tokens"])
         ctxPopup.selectItem(at: settings.contextLength <= 4096 ? 0 : (settings.contextLength <= 8192 ? 1 : 2))
         addPopupRow("Context Window", ctxPopup)
 

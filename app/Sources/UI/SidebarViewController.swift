@@ -25,7 +25,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private let newChatBtn = NSButton()
     private let tableView = NSTableView()
     private let scrollView = NSScrollView()
-    private let hwLabel = NSTextField(labelWithString: "Apple Silicon · Metal Q4")
+    private let hwLabel = NSTextField(labelWithString: "Apple Silicon · LOM Metal")
 
     override func loadView() {
         effectView.material = .sidebar

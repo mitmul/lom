@@ -51,7 +51,7 @@ class BF16Reader:
 
 
 def quantize_q4_g64_np(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Exact affine Q4_g64 matching engine/convert_weights.py (CPU numpy, zero GPU contention)."""
+    """Exact affine Q4_g64 matching engine/qwen4/convert_weights.py (CPU numpy, zero GPU contention)."""
     orig = w.shape
     K = orig[-1]
     assert K % 64 == 0, f"K={K} not divisible by 64"

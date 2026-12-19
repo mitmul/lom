@@ -5,7 +5,8 @@
 #include <cstring>
 #include <vector>
 #include <mach/mach_time.h>
-#include "/Users/shunta/Codes/qwen4-metal/engine/qwen4_api.h"
+#include "qwen4_api.h"
+#include "lom_api.h"
 
 static double now_sec() {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -29,10 +30,10 @@ static void on_token(int tid, double /*elapsed*/, int /*is_first*/, void* vctx) 
     }
 }
 
-int main() {
-    const char* model_dir = "/Users/shunta/Models/Qwen4-35B-A3B-metal";
-    const char* shader    = "/Users/shunta/Codes/qwen4-metal/engine/qwen4_kernels.metal";
-    const char* cache_dir = "/tmp/qwen4_metal_test_cache";
+int main(int argc, char** argv) {
+    const char* model_dir = (argc > 1) ? argv[1] : "/Users/shunta/Models/Qwen4-35B-A3B-metal";
+    const char* shader    = (argc > 2) ? argv[2] : "engine/qwen4/qwen4_kernels.metal";
+    const char* cache_dir = "/tmp/lom_test_cache";
 
     double t0 = now_sec();
     Qwen4Engine* eng = qwen4_create_ex(model_dir, shader, 16384, cache_dir, 0, nullptr, nullptr);

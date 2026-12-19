@@ -1,5 +1,5 @@
 #import <Foundation/Foundation.h>
-#include "Qwen4Tokenizer.h"
+#include "LomTokenizer.h"
 
 #include <algorithm>
 #include <climits>
@@ -10,6 +10,8 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <strings.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,6 +20,10 @@
 namespace {
 
 static constexpr uint32_t kNoRank = std::numeric_limits<uint32_t>::max();
+
+enum class LomTokenizerKind {
+    Qwen4Tiktoken = 0,
+};
 
 // Fast branchless Base64 decode for tiktoken.model loading
 static bool base64_decode(const char* src, size_t len, std::string& out) {
@@ -60,7 +66,6 @@ static bool base64_decode(const char* src, size_t len, std::string& out) {
 struct SVHash {
     using is_transparent = void;
     size_t operator()(std::string_view sv) const noexcept {
-        // FNV-1a 64-bit
         uint64_t h = 14695981039346656037ULL;
         for (unsigned char c : sv) {
             h ^= (uint64_t)c;
@@ -78,7 +83,6 @@ struct SVEq {
 };
 
 static std::string trim_whitespace_utf8(std::string_view s) {
-    // Match Python str.strip() for ASCII + common Unicode whitespace via NSString
     if (s.empty()) return {};
     @autoreleasepool {
         NSString* ns = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
@@ -93,23 +97,19 @@ static std::string trim_whitespace_utf8(std::string_view s) {
 static size_t utf8_complete_prefix_len(const std::string& buf) {
     const size_t n = buf.size();
     if (n == 0) return 0;
-    // Inspect at most the last 3 bytes for a valid incomplete lead sequence
     size_t check = std::min<size_t>(n, 3);
     for (size_t back = 1; back <= check; back++) {
         uint8_t b = (uint8_t)buf[n - back];
         if ((b & 0x80) == 0) {
-            // ASCII byte: everything up to here is complete
             return n;
         }
         if ((b & 0xC0) == 0xC0) {
-            // Found a UTF-8 lead byte at position (n - back)
             size_t expected = 0;
             if ((b & 0xE0) == 0xC0) expected = 2;
             else if ((b & 0xF0) == 0xE0) expected = 3;
             else if ((b & 0xF8) == 0xF0) expected = 4;
-            else return n; // invalid lead byte -> flush as-is
+            else return n;
             if (back < expected) {
-                // Verify bytes after lead are valid continuation bytes (10xxxxxx)
                 bool valid_cont = true;
                 for (size_t k = 1; k < back; k++) {
                     if (((uint8_t)buf[n - back + k] & 0xC0) != 0x80) { valid_cont = false; break; }
@@ -124,7 +124,10 @@ static size_t utf8_complete_prefix_len(const std::string& buf) {
 
 } // namespace
 
-struct Qwen4Tokenizer {
+struct LomTokenizer {
+    LomTokenizerKind kind = LomTokenizerKind::Qwen4Tiktoken;
+    std::string arch = "qwen4";
+
     std::vector<std::string> id_to_bytes;
     std::unordered_map<std::string_view, int32_t, SVHash, SVEq> bytes_to_id;
     std::unordered_map<std::string, int32_t> special_to_id;
@@ -155,7 +158,6 @@ struct Qwen4Tokenizer {
         }
         const size_t n = piece.size();
         if (n == 1) {
-            // Single byte must exist in byte-level BPE vocab
             auto bit = bytes_to_id.find(piece);
             if (bit != bytes_to_id.end()) out.push_back(bit->second);
             return;
@@ -197,7 +199,6 @@ struct Qwen4Tokenizer {
             }
             if (min_rank == kNoRank) break;
 
-            // Merge part[min_idx] and part[min_idx + 1]
             parts.erase(parts.begin() + (ptrdiff_t)(min_idx + 1));
             parts[min_idx].rank = get_rank(parts, min_idx);
             if (min_idx > 0) {
@@ -219,7 +220,6 @@ struct Qwen4Tokenizer {
         @autoreleasepool {
             NSString* ns = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
             if (!ns) {
-                // Fallback: raw BPE on bytes
                 bpe_encode_piece(utf8, out);
                 return;
             }
@@ -241,7 +241,6 @@ struct Qwen4Tokenizer {
             encode_ordinary(utf8, out);
             return;
         }
-        // Split around special tokens (exact match to tiktoken allowed_special="all")
         @autoreleasepool {
             NSString* ns = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
             if (!ns) {
@@ -276,22 +275,23 @@ struct Qwen4Tokenizer {
     }
 };
 
-struct Qwen4UTF8Stream {
+struct LomUTF8Stream {
     std::string pending;
 };
 
-extern "C" {
+namespace {
 
-Qwen4Tokenizer* qwen4_tok_create(const char* tokenizer_dir) {
-    if (!tokenizer_dir) return nullptr;
+static LomTokenizer* load_qwen4_tiktoken(const char* tokenizer_dir) {
     @autoreleasepool {
-        auto* tok = new Qwen4Tokenizer();
+        auto* tok = new LomTokenizer();
+        tok->kind = LomTokenizerKind::Qwen4Tiktoken;
+        tok->arch = "qwen4";
 
         // 1. Load tiktoken.model (base64_piece rank)
         std::string vocab_path = std::string(tokenizer_dir) + "/tiktoken.model";
         std::ifstream fin(vocab_path, std::ios::binary);
         if (!fin) {
-            fprintf(stderr, "Failed to open tiktoken.model: %s\n", vocab_path.c_str());
+            fprintf(stderr, "LOM: Failed to open tiktoken.model: %s\n", vocab_path.c_str());
             delete tok;
             return nullptr;
         }
@@ -370,7 +370,7 @@ Qwen4Tokenizer* qwen4_tok_create(const char* tokenizer_dir) {
         NSError* err = nil;
         tok->pat_regex = [NSRegularExpression regularExpressionWithPattern:patStr options:0 error:&err];
         if (!tok->pat_regex) {
-            fprintf(stderr, "Failed to compile PAT_STR regex: %s\n", err.localizedDescription.UTF8String);
+            fprintf(stderr, "LOM: Failed to compile PAT_STR regex: %s\n", err.localizedDescription.UTF8String);
             delete tok;
             return nullptr;
         }
@@ -386,7 +386,7 @@ Qwen4Tokenizer* qwen4_tok_create(const char* tokenizer_dir) {
         NSString* spPat = [escaped componentsJoinedByString:@"|"];
         tok->special_regex = [NSRegularExpression regularExpressionWithPattern:spPat options:0 error:&err];
         if (!tok->special_regex) {
-            fprintf(stderr, "Failed to compile special regex: %s\n", err.localizedDescription.UTF8String);
+            fprintf(stderr, "LOM: Failed to compile special regex: %s\n", err.localizedDescription.UTF8String);
             delete tok;
             return nullptr;
         }
@@ -395,26 +395,48 @@ Qwen4Tokenizer* qwen4_tok_create(const char* tokenizer_dir) {
     }
 }
 
-void qwen4_tok_destroy(Qwen4Tokenizer* tok) {
+} // namespace
+
+extern "C" {
+
+LomTokenizer* lom_tok_create(const char* arch, const char* tokenizer_dir) {
+    if (!tokenizer_dir || !tokenizer_dir[0]) return nullptr;
+
+    // Dispatch by architecture (or auto-detect from tokenizer files when arch is NULL/empty)
+    if (!arch || !arch[0] || strcasecmp(arch, "qwen4") == 0) {
+        std::string tik_path = std::string(tokenizer_dir) + "/tiktoken.model";
+        if (access(tik_path.c_str(), R_OK) == 0) {
+            return load_qwen4_tiktoken(tokenizer_dir);
+        }
+    }
+
+    fprintf(stderr, "LOM: Unsupported or missing tokenizer in %s (arch=%s)\n",
+            tokenizer_dir, arch ? arch : "<auto>");
+    return nullptr;
+}
+
+void lom_tok_destroy(LomTokenizer* tok) {
     delete tok;
 }
 
-int32_t qwen4_tok_vocab_size(const Qwen4Tokenizer* tok)     { return tok ? tok->vocab_size : 0; }
-int32_t qwen4_tok_eos_id(const Qwen4Tokenizer* tok)         { return tok ? tok->eos_id : 248046; }
-int32_t qwen4_tok_eot_id(const Qwen4Tokenizer* tok)         { return tok ? tok->eot_id : 248044; }
-int32_t qwen4_tok_im_start_id(const Qwen4Tokenizer* tok)    { return tok ? tok->im_start_id : 248045; }
-int32_t qwen4_tok_think_start_id(const Qwen4Tokenizer* tok)  { return tok ? tok->think_start_id : 248068; }
-int32_t qwen4_tok_think_end_id(const Qwen4Tokenizer* tok)    { return tok ? tok->think_end_id : 248069; }
-int32_t qwen4_tok_vision_start_id(const Qwen4Tokenizer* tok) { return tok ? tok->vision_start_id : 248053; }
-int32_t qwen4_tok_vision_end_id(const Qwen4Tokenizer* tok)   { return tok ? tok->vision_end_id : 248054; }
-int32_t qwen4_tok_image_pad_id(const Qwen4Tokenizer* tok)    { return tok ? tok->image_pad_id : 248056; }
-int     qwen4_tok_is_special(const Qwen4Tokenizer* tok, int32_t token_id) {
+const char* lom_tok_arch(const LomTokenizer* tok) { return tok ? tok->arch.c_str() : ""; }
+int32_t lom_tok_vocab_size(const LomTokenizer* tok)     { return tok ? tok->vocab_size : 0; }
+int32_t lom_tok_eos_id(const LomTokenizer* tok)         { return tok ? tok->eos_id : -1; }
+int32_t lom_tok_eot_id(const LomTokenizer* tok)         { return tok ? tok->eot_id : -1; }
+int32_t lom_tok_im_start_id(const LomTokenizer* tok)    { return tok ? tok->im_start_id : -1; }
+int32_t lom_tok_think_start_id(const LomTokenizer* tok)  { return tok ? tok->think_start_id : -1; }
+int32_t lom_tok_think_end_id(const LomTokenizer* tok)    { return tok ? tok->think_end_id : -1; }
+int32_t lom_tok_vision_start_id(const LomTokenizer* tok) { return tok ? tok->vision_start_id : -1; }
+int32_t lom_tok_vision_end_id(const LomTokenizer* tok)   { return tok ? tok->vision_end_id : -1; }
+int32_t lom_tok_image_pad_id(const LomTokenizer* tok)    { return tok ? tok->image_pad_id : -1; }
+
+int lom_tok_is_special(const LomTokenizer* tok, int32_t token_id) {
     if (!tok) return 0;
     return tok->special_id_set.count(token_id) ? 1 : 0;
 }
 
-int32_t qwen4_tok_encode(
-    const Qwen4Tokenizer* tok,
+int32_t lom_tok_encode(
+    const LomTokenizer* tok,
     const char* utf8_text,
     int allow_special,
     int32_t** out_ids
@@ -429,9 +451,9 @@ int32_t qwen4_tok_encode(
     return (int32_t)ids.size();
 }
 
-int32_t qwen4_tok_apply_chat_template_mm(
-    const Qwen4Tokenizer* tok,
-    const Qwen4ChatMessageC* messages,
+int32_t lom_tok_apply_chat_template_mm(
+    const LomTokenizer* tok,
+    const LomChatMessageC* messages,
     int32_t n_messages,
     const int32_t* const* msg_image_counts,
     const int32_t* msg_n_images,
@@ -442,12 +464,14 @@ int32_t qwen4_tok_apply_chat_template_mm(
     int32_t* out_image_offsets
 ) {
     if (!tok || !out_ids) return -1;
+
+    // Currently implements Qwen4 chat protocol (exact parity with encoding_qwen4.py).
+    // Additional model families dispatch via tok->kind here.
     std::string effort = (reasoning_effort && reasoning_effort[0]) ? reasoning_effort : "off";
     if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
         effort = "off";
     }
 
-    // Find last user index if !preserve_thinking
     int32_t last_user = -1;
     if (!preserve_thinking) {
         for (int32_t i = n_messages - 1; i >= 0; i--) {
@@ -464,7 +488,7 @@ int32_t qwen4_tok_apply_chat_template_mm(
     auto sp = [&](std::string_view s) { tok->encode_segment(s, true, ids); };
     auto dt = [&](std::string_view s) { tok->encode_segment(s, false, ids); };
 
-    // 1. Official Qwen4 reasoning effort system turn (inserted at position 0, exact match to encoding_qwen4.py)
+    // 1. Official Qwen4 reasoning effort system turn (inserted at position 0)
     sp("<|im_start|>system\n");
     std::string effort_msg = "Reasoning effort is set to " + effort + ".";
     dt(effort_msg);
@@ -486,8 +510,6 @@ int32_t qwen4_tok_apply_chat_template_mm(
             sp("<|im_end|>\n");
         } else if (role == "user") {
             sp("<|im_start|>user\n");
-            // Emit Qwen4 visual placeholders before user text:
-            // <|vision_start|> + N * <|image_pad|> + <|vision_end|> (exact match to encoding_qwen4.py)
             if (msg_image_counts && msg_n_images && msg_n_images[i] > 0 && msg_image_counts[i]) {
                 int32_t n_imgs = msg_n_images[i];
                 for (int32_t k = 0; k < n_imgs; k++) {
@@ -546,27 +568,27 @@ int32_t qwen4_tok_apply_chat_template_mm(
     return (int32_t)ids.size();
 }
 
-int32_t qwen4_tok_apply_chat_template(
-    const Qwen4Tokenizer* tok,
-    const Qwen4ChatMessageC* messages,
+int32_t lom_tok_apply_chat_template(
+    const LomTokenizer* tok,
+    const LomChatMessageC* messages,
     int32_t n_messages,
     const char* reasoning_effort,
     int add_generation_prompt,
     int preserve_thinking,
     int32_t** out_ids
 ) {
-    return qwen4_tok_apply_chat_template_mm(
+    return lom_tok_apply_chat_template_mm(
         tok, messages, n_messages, nullptr, nullptr,
         reasoning_effort, add_generation_prompt, preserve_thinking, out_ids, nullptr
     );
 }
 
-void qwen4_tok_free_ids(int32_t* ids) {
+void lom_tok_free_ids(int32_t* ids) {
     free(ids);
 }
 
-char* qwen4_tok_decode(
-    const Qwen4Tokenizer* tok,
+char* lom_tok_decode(
+    const LomTokenizer* tok,
     const int32_t* ids,
     int32_t n_ids,
     int skip_special_tokens
@@ -587,11 +609,11 @@ char* qwen4_tok_decode(
     return res;
 }
 
-void qwen4_tok_free_str(char* s) {
+void lom_tok_free_str(char* s) {
     free(s);
 }
 
-const char* qwen4_tok_piece_bytes(const Qwen4Tokenizer* tok, int32_t token_id, size_t* out_len) {
+const char* lom_tok_piece_bytes(const LomTokenizer* tok, int32_t token_id, size_t* out_len) {
     if (!tok || token_id < 0 || token_id >= tok->vocab_size) {
         if (out_len) *out_len = 0;
         return "";
@@ -601,21 +623,21 @@ const char* qwen4_tok_piece_bytes(const Qwen4Tokenizer* tok, int32_t token_id, s
     return s.data();
 }
 
-Qwen4UTF8Stream* qwen4_utf8_stream_create(void) {
-    return new Qwen4UTF8Stream();
+LomUTF8Stream* lom_utf8_stream_create(void) {
+    return new LomUTF8Stream();
 }
 
-void qwen4_utf8_stream_destroy(Qwen4UTF8Stream* st) {
+void lom_utf8_stream_destroy(LomUTF8Stream* st) {
     delete st;
 }
 
-void qwen4_utf8_stream_reset(Qwen4UTF8Stream* st) {
+void lom_utf8_stream_reset(LomUTF8Stream* st) {
     if (st) st->pending.clear();
 }
 
-size_t qwen4_utf8_stream_push(
-    Qwen4UTF8Stream* st,
-    const Qwen4Tokenizer* tok,
+size_t lom_utf8_stream_push(
+    LomUTF8Stream* st,
+    const LomTokenizer* tok,
     int32_t token_id,
     int skip_special,
     char* out_buf,
@@ -636,7 +658,7 @@ size_t qwen4_utf8_stream_push(
     return emit;
 }
 
-size_t qwen4_utf8_stream_flush(Qwen4UTF8Stream* st, char* out_buf, size_t out_cap) {
+size_t lom_utf8_stream_flush(LomUTF8Stream* st, char* out_buf, size_t out_cap) {
     if (!st || !out_buf || out_cap == 0) return 0;
     size_t emit = std::min(st->pending.size(), out_cap - 1);
     if (emit > 0) memcpy(out_buf, st->pending.data(), emit);

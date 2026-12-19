@@ -193,6 +193,10 @@ int qwen4_generate_stream_mm(
     Qwen4StreamStats* stats
 );
 
+// LOM multi-model backend descriptor for Qwen4-35B-A3B
+struct LomBackendOps;
+const struct LomBackendOps* lom_qwen4_backend(void);
+
 #ifdef __cplusplus
 }
 #endif

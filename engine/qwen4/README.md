@@ -1,24 +1,29 @@
-# qwen4-metal
+# LOM — `qwen4` Engine Backend (`Qwen4-35B-A3B`)
 
-Apple M1 Max(32-core GPU/64GB Unified Memory)向けに`Qwen4-35B-A3B`をハードウェア限界級の速度で推論するカスタムMetalカーネルと、MLX QATによる重み編集および`pfgen-bench`評価パイプラインです。
+**LOM (LLMs Optimized for Metal)** における `Qwen4-35B-A3B` 向けの最適化 Metal バックエンド（`engine/qwen4/`）です。Apple M1 Max (32-core GPU / 64GB Unified Memory) 向けにハードウェア限界級の速度で推論するカスタム Metal カーネル、ネイティブ 27 層 Metal Vision Encoder、MLX QAT による重み編集、および `pfgen-bench` 評価パイプラインを収録しています。
 
 > 重みファイル(`*.bin`、`*.safetensors`)はリポジトリに含めず、リポジトリ外(`/Users/shunta/Models/`など)に配置します。
 
 ## 構成
 
 - [qwen4_kernels.metal](qwen4_kernels.metal): `Q4_g64` GEMV/GEMM、4-stream Hyper-Connections(HC)、BF16状態Gated DeltaNet、QSA Sparse Full Attention、257-expert MoE(Zero-barrier Top-8+Shared Expert)、MTP用カスタムMetalシェーダ
-- [qwen4_engine.mm](qwen4_engine.mm) / [qwen4_api.h](qwen4_api.h): Objective-C++推論ランタイムおよびC API(`mmap`+`newBufferWithBytesNoCopy`、Q4 PLE CPU参照、2段階厳密Top-pサンプリング、KV/DeltaNet状態スナップショット)
-- [convert_weights.py](convert_weights.py) / [repack_v4.py](repack_v4.py) / [repack_ple_q4.py](repack_ple_q4.py): BF16 safetensorsから`qwen4_core.bin`(20.97GB)と`qwen4_ple_q4.bin`(10.56GB)への変換・事前インターリーブ・Q4パッキング
+- [qwen4_engine.mm](qwen4_engine.mm) / [qwen4_api.h](qwen4_api.h): Objective-C++推論ランタイム、直接 C API、および LOM 共通バックエンドアダプタ（`lom_qwen4_backend()`）
+- [qwen4_vision.mm](qwen4_vision.mm) / [qwen4_vision.h](qwen4_vision.h): ネイティブ 27 層 Metal ViT + 2×2 Spatial Merger
+- [convert_weights.py](convert_weights.py) / [convert_vision.py](convert_vision.py) / [repack_v4.py](repack_v4.py) / [repack_ple_q4.py](repack_ple_q4.py): BF16 safetensors から `qwen4_core.bin` (20.97GB)・`qwen4_ple_q4.bin` (10.56GB)・`qwen4_vision.bin` (894MB) への変換・事前インターリーブ・Q4パッキング
 - [tune_weights_pfgen.py](tune_weights_pfgen.py): MLX上でのLayer39 Shared Expert+`final_hc`+`lm_head` QAT重み編集(厳密`Q4_g64` STE+Stage-2 Q4ポリッシュ+KL正則化+APFS CoWパッチ)
 - [verify_and_bench.py](verify_and_bench.py) / [diag_consistency.py](diag_consistency.py) / [ref_verify.py](ref_verify.py): BF16/FP32参照モデルとの数値一致検証およびスループット計測
 - [run_pfgen_metal.py](run_pfgen_metal.py): 無改変の`pfgen-bench`(`pfgen.py`/`pfgen_eval.py`)とカスタムMetalエンジンを接続する評価ランナー
-- [bench_bw.mm](bench_bw.mm) / [tune_kernels.mm](tune_kernels.mm): M1 Maxの生DRAM帯域上限計測とカーネル単体マイクロベンチマーク
+- [`../common/bench_bw.mm`](../common/bench_bw.mm) / [`../common/tune_kernels.mm`](../common/tune_kernels.mm): M1 Maxの生DRAM帯域上限計測とカーネル単体マイクロベンチマーク
 
 ## ビルド
 
 ```bash
-cd qwen4-metal
+# Qwen4 バックエンド単体 (libqwen4_metal.dylib)
+cd engine/qwen4
 make
+
+# またはリポジトリルートから統合エンジン (engine/liblom.dylib) を含めてビルド
+make engine
 ```
 
 ## 実行手順

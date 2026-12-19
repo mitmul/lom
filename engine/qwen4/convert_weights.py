@@ -418,6 +418,7 @@ def main():
 
     if not args.only_ple:
         core_entries, core_bytes = convert_core(reader, args.dst, lm_head_bits=args.lm_head_bits, hc_bits=args.hc_bits)
+        manifest["arch"] = "qwen4"
         manifest["core_file"] = "qwen4_core.bin"
         manifest["core_nbytes"] = core_bytes
         manifest["lm_head_bits"] = args.lm_head_bits

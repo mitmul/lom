@@ -24,16 +24,37 @@ final class AttachmentProcessor {
     static let maxOverflowTextChars = 16_000
 
     private let attachmentsDir: URL
+    private let legacyAttachmentsDir: URL
     private let thumbCache = NSCache<NSString, NSImage>()
 
     private init() {
         let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSup
-            .appendingPathComponent("Qwen4MetalChat", isDirectory: true)
+            .appendingPathComponent("LOM", isDirectory: true)
             .appendingPathComponent("attachments", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.attachmentsDir = dir
+        self.legacyAttachmentsDir = appSup
+            .appendingPathComponent("Qwen4MetalChat", isDirectory: true)
+            .appendingPathComponent("attachments", isDirectory: true)
         thumbCache.countLimit = 128
+    }
+
+    private static func visionPatchSize(forArch arch: String) -> Int {
+        if let info = ModelDiscovery.archInfo(for: arch), info.vision_patch_size > 0 {
+            return Int(info.vision_patch_size)
+        }
+        return 16
+    }
+
+    private static func calcVisionGrid(
+        arch: String, width: Int32, height: Int32, maxPixels: Int32
+    ) -> (gh: Int32, gw: Int32, nt: Int32) {
+        var gh: Int32 = 0, gw: Int32 = 0, nt: Int32 = 0
+        arch.withCString { aPtr in
+            lom_vision_calc_grid(aPtr, width, height, maxPixels, &gh, &gw, &nt)
+        }
+        return (gh, gw, nt)
     }
 
     static var supportedContentTypes: [UTType] {
@@ -52,7 +73,7 @@ final class AttachmentProcessor {
 
     // MARK: - Importing Files & Clipboard Images
 
-    func importFile(url: URL) -> ChatAttachment? {
+    func importFile(url: URL, arch: String = "qwen4") -> ChatAttachment? {
         guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { return nil }
         let ext = url.pathExtension.lowercased()
         let isPdf = (ext == "pdf") || (UTType(filenameExtension: ext)?.conforms(to: .pdf) == true)
@@ -84,8 +105,7 @@ final class AttachmentProcessor {
             }
             let visPages = min(pages, Self.maxPdfVisualPages)
             let budget = Self.pixelBudgetPerFrame(totalFrames: visPages)
-            var gh: Int32 = 0, gw: Int32 = 0, nt: Int32 = 0
-            qwen4_vision_calc_grid(Int32(pageW), Int32(pageH), budget, &gh, &gw, &nt)
+            let (_, _, nt) = Self.calcVisionGrid(arch: arch, width: Int32(pageW), height: Int32(pageH), maxPixels: budget)
             return ChatAttachment(
                 id: id,
                 kind: .pdf,
@@ -102,8 +122,7 @@ final class AttachmentProcessor {
                 return nil
             }
             let budget = Self.pixelBudgetPerFrame(totalFrames: 1)
-            var gh: Int32 = 0, gw: Int32 = 0, nt: Int32 = 0
-            qwen4_vision_calc_grid(Int32(w), Int32(h), budget, &gh, &gw, &nt)
+            let (_, _, nt) = Self.calcVisionGrid(arch: arch, width: Int32(w), height: Int32(h), maxPixels: budget)
             return ChatAttachment(
                 id: id,
                 kind: .image,
@@ -117,7 +136,7 @@ final class AttachmentProcessor {
         }
     }
 
-    func importImage(_ image: NSImage, suggestedName: String? = nil) -> ChatAttachment? {
+    func importImage(_ image: NSImage, suggestedName: String? = nil, arch: String = "qwen4") -> ChatAttachment? {
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               let pngData = rep.representation(using: .png, properties: [:]) else {
@@ -133,8 +152,7 @@ final class AttachmentProcessor {
         let w = rep.pixelsWide > 0 ? rep.pixelsWide : max(1, Int(image.size.width.rounded()))
         let h = rep.pixelsHigh > 0 ? rep.pixelsHigh : max(1, Int(image.size.height.rounded()))
         let budget = Self.pixelBudgetPerFrame(totalFrames: 1)
-        var gh: Int32 = 0, gw: Int32 = 0, nt: Int32 = 0
-        qwen4_vision_calc_grid(Int32(w), Int32(h), budget, &gh, &gw, &nt)
+        let (_, _, nt) = Self.calcVisionGrid(arch: arch, width: Int32(w), height: Int32(h), maxPixels: budget)
 
         let name: String
         if let s = suggestedName, !s.isEmpty {
@@ -157,7 +175,8 @@ final class AttachmentProcessor {
     }
 
     func removeStoredFile(for attachment: ChatAttachment) {
-        if attachment.storedPath.hasPrefix(attachmentsDir.path) {
+        if attachment.storedPath.hasPrefix(attachmentsDir.path) ||
+           attachment.storedPath.hasPrefix(legacyAttachmentsDir.path) {
             try? FileManager.default.removeItem(atPath: attachment.storedPath)
         }
     }
@@ -220,6 +239,7 @@ final class AttachmentProcessor {
 
     func preparePayload(
         for attachments: [ChatAttachment],
+        arch: String = "qwen4",
         visionAvailable: Bool,
         maxVisualFrames: Int = 8
     ) -> PreparedMessageMedia {
@@ -251,7 +271,7 @@ final class AttachmentProcessor {
             switch att.kind {
             case .image:
                 guard framesRemaining > 0 else { continue }
-                if let prep = rasterizeImageToRGB(url: url, attachmentId: att.id, maxPixels: perFrameBudget) {
+                if let prep = rasterizeImageToRGB(url: url, attachmentId: att.id, arch: arch, maxPixels: perFrameBudget) {
                     outImages.append(prep)
                     framesRemaining -= 1
                 }
@@ -261,7 +281,7 @@ final class AttachmentProcessor {
                 let visualCount = min(doc.pageCount, min(Self.maxPdfVisualPages, framesRemaining))
                 for p in 0..<visualCount {
                     if let page = doc.page(at: p),
-                       let prep = rasterizePdfPageToRGB(page: page, attachmentId: att.id, pageIndex: p, maxPixels: perFrameBudget) {
+                       let prep = rasterizePdfPageToRGB(page: page, attachmentId: att.id, pageIndex: p, arch: arch, maxPixels: perFrameBudget) {
                         outImages.append(prep)
                         framesRemaining -= 1
                     }
@@ -325,16 +345,16 @@ final class AttachmentProcessor {
         return nil
     }
 
-    private func rasterizeImageToRGB(url: URL, attachmentId: UUID, maxPixels: Int32) -> PreparedRGBImage? {
+    private func rasterizeImageToRGB(url: URL, attachmentId: UUID, arch: String, maxPixels: Int32) -> PreparedRGBImage? {
         guard let img = NSImage(contentsOf: url) else { return nil }
         let (origW, origH) = imagePixelSize(url: url) ?? (max(1, Int(img.size.width.rounded())), max(1, Int(img.size.height.rounded())))
         guard origW > 0 && origH > 0 else { return nil }
 
-        // Compute exact Qwen4 native ViT grid dimensions so CoreGraphics renders cleanly with zero resize waste!
-        var gh: Int32 = 0, gw: Int32 = 0, nt: Int32 = 0
-        qwen4_vision_calc_grid(Int32(origW), Int32(origH), maxPixels, &gh, &gw, &nt)
-        let dstW = Int(gw) * 16
-        let dstH = Int(gh) * 16
+        // Compute exact native ViT grid dimensions so CoreGraphics renders cleanly with zero resize waste!
+        let (gh, gw, _) = Self.calcVisionGrid(arch: arch, width: Int32(origW), height: Int32(origH), maxPixels: maxPixels)
+        let patch = Self.visionPatchSize(forArch: arch)
+        let dstW = Int(gw) * patch
+        let dstH = Int(gh) * patch
         guard dstW > 0 && dstH > 0 else { return nil }
 
         guard let rgb = drawIntoRGB888(width: dstW, height: dstH, draw: { ctx in
@@ -360,15 +380,15 @@ final class AttachmentProcessor {
         )
     }
 
-    private func rasterizePdfPageToRGB(page: PDFPage, attachmentId: UUID, pageIndex: Int, maxPixels: Int32) -> PreparedRGBImage? {
+    private func rasterizePdfPageToRGB(page: PDFPage, attachmentId: UUID, pageIndex: Int, arch: String, maxPixels: Int32) -> PreparedRGBImage? {
         let eff = effectivePageSize(page)
         // Compute native ViT pixel grid from 2x-point PDF dimensions (crisp vector rasterization directly at ViT grid!)
         let refW = Int32(max(32, Int((eff.width * 2.0).rounded())))
         let refH = Int32(max(32, Int((eff.height * 2.0).rounded())))
-        var gh: Int32 = 0, gw: Int32 = 0, nt: Int32 = 0
-        qwen4_vision_calc_grid(refW, refH, maxPixels, &gh, &gw, &nt)
-        let dstW = Int(gw) * 16
-        let dstH = Int(gh) * 16
+        let (gh, gw, _) = Self.calcVisionGrid(arch: arch, width: refW, height: refH, maxPixels: maxPixels)
+        let patch = Self.visionPatchSize(forArch: arch)
+        let dstW = Int(gw) * patch
+        let dstH = Int(gh) * patch
         guard dstW > 0 && dstH > 0 else { return nil }
 
         guard let rgb = drawIntoRGB888(width: dstW, height: dstH, draw: { ctx in

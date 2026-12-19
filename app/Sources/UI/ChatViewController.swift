@@ -261,6 +261,7 @@ final class ChatViewController: NSViewController {
     var onSendMessage: ((String, [ChatAttachment]) -> Void)?
     var onStopGeneration: (() -> Void)?
     var onRegenerateLast: (() -> Void)?
+    var currentModelArch: String = "qwen4"
 
     private let dropRoot = DropTargetRootView()
     private let scrollView = NSScrollView()
@@ -269,15 +270,15 @@ final class ChatViewController: NSViewController {
 
     // Empty state view
     private let welcomeContainer = NSView()
-    private let welcomeTitle = NSTextField(labelWithString: "Qwen4 Metal")
-    private let welcomeSubtitle = NSTextField(labelWithString: "35B-A3B · Native Metal Vision + Q4_g64 Engine · Images & PDFs Ready")
+    private let welcomeTitle = NSTextField(labelWithString: "LOM")
+    private let welcomeSubtitle = NSTextField(labelWithString: "LLMs Optimized for Metal · Zero-Overhead Native Apple Silicon Engine")
     private let welcomeHwBadge = NSTextField(labelWithString: "Apple Silicon Unified Memory")
     private let chipsStack = NSStackView()
 
     // Loading progress banner (non-blocking at top of chat)
     private let loadingBanner = NSView()
     private let loadingBar = NSProgressIndicator()
-    private let loadingLabel = NSTextField(labelWithString: "Initializing Metal engine...")
+    private let loadingLabel = NSTextField(labelWithString: "Initializing LOM Metal engine...")
     private var loadingBannerHeight: NSLayoutConstraint?
 
     // Drag-and-drop translucent overlay
@@ -294,7 +295,7 @@ final class ChatViewController: NSViewController {
     private let attachBtn = NSButton()
     private let composerScroll = NSScrollView()
     private let composerTextView = ComposerTextView()
-    private let placeholderLabel = NSTextField(labelWithString: "Message Qwen4, or drop / paste images & PDFs...")
+    private let placeholderLabel = NSTextField(labelWithString: "Message LOM, or drop / paste images & PDFs...")
     private let actionBtn = NSButton()
     private let hintLabel = NSTextField(labelWithString: "")
     private var composerTextHeightConstraint: NSLayoutConstraint?
@@ -416,7 +417,7 @@ final class ChatViewController: NSViewController {
 
         let icon = NSImageView()
         icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "Qwen4 Metal")
+        icon.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "LOM")
         icon.contentTintColor = .controlAccentColor
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 26, weight: .semibold)
         iconWrap.addSubview(icon)
@@ -773,7 +774,7 @@ final class ChatViewController: NSViewController {
         var added = false
         for url in urls {
             guard pendingAttachments.count < 8 else { break }
-            if let att = AttachmentProcessor.shared.importFile(url: url) {
+            if let att = AttachmentProcessor.shared.importFile(url: url, arch: currentModelArch) {
                 pendingAttachments.append(att)
                 added = true
             }
@@ -787,7 +788,7 @@ final class ChatViewController: NSViewController {
 
     func importPastedImage(_ image: NSImage) {
         guard pendingAttachments.count < 8 else { return }
-        if let att = AttachmentProcessor.shared.importImage(image) {
+        if let att = AttachmentProcessor.shared.importImage(image, arch: currentModelArch) {
             pendingAttachments.append(att)
             rebuildAttachmentStrip()
             updateSendButtonState()
@@ -886,10 +887,13 @@ final class ChatViewController: NSViewController {
         loadingLabel.textColor = isError ? .systemRed : .secondaryLabelColor
     }
 
-    func setEngineReady(_ ready: Bool, hardwareLine: String) {
+    func setEngineReady(_ ready: Bool, hardwareLine: String, modelSubtitle: String? = nil) {
         isEngineReady = ready
         if !hardwareLine.isEmpty {
             welcomeHwBadge.stringValue = hardwareLine
+        }
+        if let sub = modelSubtitle, !sub.isEmpty {
+            welcomeSubtitle.stringValue = sub
         }
         updateSendButtonState()
     }

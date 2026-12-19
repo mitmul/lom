@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 import AppKit
 
-// Generate crisp squircle macOS app icon for Qwen4 Metal directly to .icns
+// Generate crisp squircle macOS app icon for LOM (LLMs Optimized for Metal) directly to .icns
 let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "app/Resources/AppIcon.icns"
 
 func renderIcon(size: Int) -> Data? {
@@ -65,14 +65,15 @@ func renderIcon(size: Int) -> Data? {
     ctx.drawLinearGradient(bGrad, start: CGPoint(x: s * 0.5, y: s * 0.80), end: CGPoint(x: s * 0.5, y: s * 0.20), options: [])
     ctx.restoreGState()
 
-    // Subtle "Q4" monospaced stamp at bottom-right
+    // Subtle "LOM" monospaced stamp at bottom-right
     if size >= 64 {
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: s * 0.12, weight: .bold),
-            .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.75)
+            .font: NSFont.monospacedSystemFont(ofSize: s * 0.11, weight: .bold),
+            .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.78)
         ]
-        let str = NSAttributedString(string: "Q4", attributes: attrs)
-        str.draw(at: CGPoint(x: s * 0.66, y: s * 0.14))
+        let str = NSAttributedString(string: "LOM", attributes: attrs)
+        let sz = str.size()
+        str.draw(at: CGPoint(x: rect.maxX - sz.width - s * 0.08, y: rect.minY + s * 0.055))
     }
 
     NSGraphicsContext.restoreGraphicsState()
