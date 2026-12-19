@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "qwen4_api.h"
 #include "qwen4_vision.h"
+#include "../common/lom_api.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4130,6 +4131,237 @@ void qwen4_profile_detailed(Qwen4Engine* eng) {
             printf("  %-36s: %6.3f ms\n", "Prefill512: 40x MoE grouped (wall)", (now_sec() - t0) * 1e3);
         }
     }
+}
+
+// ============================================================================
+// LOM Multi-Model Backend Adapter (engine/qwen4 -> LomBackendOps)
+// ============================================================================
+
+static int qwen4_be_probe_model_dir(const char* model_dir) {
+    if (!model_dir || !model_dir[0]) return 0;
+    @autoreleasepool {
+        NSString* dir = [NSString stringWithUTF8String:model_dir];
+        NSString* mpath = [dir stringByAppendingPathComponent:@"manifest.json"];
+        NSData* data = [NSData dataWithContentsOfFile:mpath];
+        if (!data) return 0;
+        NSDictionary* json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]]) return 0;
+        NSString* arch = json[@"arch"];
+        if ([arch isKindOfClass:[NSString class]] && arch.length > 0) {
+            return ([arch caseInsensitiveCompare:@"qwen4"] == NSOrderedSame) ? 1 : 0;
+        }
+        // Legacy Qwen4 manifests (without "arch" key) identify via hc_up_interleaved + core_file
+        if (![json[@"hc_up_interleaved"] boolValue]) return 0;
+        NSString* coreFile = json[@"core_file"];
+        if (![coreFile isKindOfClass:[NSString class]] || coreFile.length == 0) return 0;
+        NSString* corePath = [dir stringByAppendingPathComponent:coreFile];
+        return [[NSFileManager defaultManager] fileExistsAtPath:corePath] ? 1 : 0;
+    }
+}
+
+static int qwen4_be_probe_vision_available(const char* model_dir) {
+    if (!model_dir || !model_dir[0]) return 0;
+    std::string dir(model_dir);
+    std::vector<std::string> cands;
+    cands.push_back(dir + "/qwen4_vision.bin");
+    size_t slash = dir.find_last_of('/');
+    if (slash != std::string::npos) {
+        std::string parent = dir.substr(0, slash);
+        cands.push_back(parent + "/Qwen4-35B-A3B-metal/qwen4_vision.bin");
+        cands.push_back(parent + "/qwen4_vision.bin");
+    }
+    for (const auto& p : cands) {
+        if (access(p.c_str(), R_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+static void qwen4_be_get_default_info(LomModelInfo* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->arch, sizeof(out->arch), "qwen4");
+    snprintf(out->display_name, sizeof(out->display_name), "Qwen4-35B-A3B");
+    snprintf(out->quant_desc, sizeof(out->quant_desc), "Q4_g64 Metal");
+    snprintf(out->default_shader, sizeof(out->default_shader), "qwen4_kernels.metal");
+    out->capabilities = LOM_CAP_VISION | LOM_CAP_REASONING_EFFORT | LOM_CAP_MTP |
+                        LOM_CAP_STATE_SNAPSHOT | LOM_CAP_BENCHMARK;
+    out->hidden_size             = (int32_t)kHidden;
+    out->vocab_size              = (int32_t)kVocabSize;
+    out->max_context_default     = 16384;
+    out->vision_patch_size       = 16;
+    out->active_bytes_per_tok_gb = 2.031;
+}
+
+static void qwen4_be_get_info(const void* impl, LomModelInfo* out) {
+    qwen4_be_get_default_info(out);
+    if (impl && out) {
+        const auto* eng = (const Qwen4Engine*)impl;
+        if (eng->max_seq > 0) out->max_context_default = (int32_t)eng->max_seq;
+    }
+}
+
+static void* qwen4_be_create(
+    const char* model_dir,
+    const char* shader_path,
+    int max_seq_len,
+    const char* cache_dir,
+    int warm_weights,
+    LomProgressCallback progress_cb,
+    void* progress_ctx
+) {
+    return (void*)qwen4_create_ex(
+        model_dir, shader_path, max_seq_len, cache_dir, warm_weights,
+        (Qwen4ProgressCallback)progress_cb, progress_ctx
+    );
+}
+
+static void qwen4_be_destroy(void* impl) { qwen4_destroy((Qwen4Engine*)impl); }
+static void qwen4_be_reset(void* impl)   { qwen4_reset((Qwen4Engine*)impl); }
+
+static const float* qwen4_be_prefill(void* impl, const int* tokens, int n_tokens) {
+    return qwen4_prefill((Qwen4Engine*)impl, tokens, n_tokens);
+}
+
+static const float* qwen4_be_decode_one(void* impl, int token_id) {
+    return qwen4_decode_one((Qwen4Engine*)impl, token_id);
+}
+
+static int qwen4_be_generate_stream_mm(
+    void* impl,
+    const int* prompt_tokens, int n_prompt,
+    const LomVisionSpan* vision_spans, int n_vision_spans,
+    int max_new_tokens,
+    float temperature, float top_p, int top_k, uint64_t seed,
+    int mtp_k,
+    const int* stop_ids, int n_stop_ids,
+    volatile uint32_t* cancel_flag,
+    LomTokenCallback token_cb,
+    void* token_ctx,
+    LomStreamStats* stats
+) {
+    std::vector<Qwen4VisionSpan> qspans;
+    if (vision_spans && n_vision_spans > 0) {
+        qspans.resize((size_t)n_vision_spans);
+        for (int i = 0; i < n_vision_spans; i++) {
+            qspans[(size_t)i].token_offset = vision_spans[i].token_offset;
+            qspans[(size_t)i].grid_h       = vision_spans[i].grid_h;
+            qspans[(size_t)i].grid_w       = vision_spans[i].grid_w;
+            qspans[(size_t)i].embeds_f32   = vision_spans[i].embeds_f32;
+        }
+    }
+    Qwen4StreamStats qst{};
+    int n = qwen4_generate_stream_mm(
+        (Qwen4Engine*)impl,
+        prompt_tokens, n_prompt,
+        qspans.empty() ? nullptr : qspans.data(), (int)qspans.size(),
+        max_new_tokens, temperature, top_p, top_k, seed, mtp_k,
+        stop_ids, n_stop_ids, cancel_flag,
+        (Qwen4TokenCallback)token_cb, token_ctx,
+        stats ? &qst : nullptr
+    );
+    if (stats) {
+        stats->prefill_sec       = qst.prefill_sec;
+        stats->decode_sec        = qst.decode_sec;
+        stats->decode_gpu_sec    = qst.decode_gpu_sec;
+        stats->ttft_sec          = qst.ttft_sec;
+        stats->prefill_tokens    = qst.prefill_tokens;
+        stats->decode_tokens     = qst.decode_tokens;
+        stats->mtp_rounds        = qst.mtp_rounds;
+        stats->mtp_drafted       = qst.mtp_drafted;
+        stats->mtp_accepted      = qst.mtp_accepted;
+        stats->cpu_fallbacks     = qst.cpu_fallbacks;
+        stats->stopped_by_cancel = qst.stopped_by_cancel;
+    }
+    return n;
+}
+
+static int qwen4_be_save_state(void* impl, int slot)       { return qwen4_save_state((Qwen4Engine*)impl, slot); }
+static int qwen4_be_restore_state(void* impl, int slot)    { return qwen4_restore_state((Qwen4Engine*)impl, slot); }
+static int qwen4_be_clear_state_slot(void* impl, int slot) { return qwen4_clear_state_slot((Qwen4Engine*)impl, slot); }
+static void qwen4_be_request_cancel(void* impl)            { qwen4_request_cancel((Qwen4Engine*)impl); }
+static void qwen4_be_clear_cancel(void* impl)              { qwen4_clear_cancel((Qwen4Engine*)impl); }
+static int qwen4_be_load_vision(void* impl, const char* p) { return qwen4_load_vision((Qwen4Engine*)impl, p); }
+static int qwen4_be_has_vision(const void* impl)           { return qwen4_has_vision((const Qwen4Engine*)impl); }
+
+static int qwen4_be_encode_image(
+    void* impl,
+    const LomImageInput* img,
+    int* out_grid_h,
+    int* out_grid_w,
+    float* out_embeds_f32,
+    int max_tokens_cap
+) {
+    if (!img) return -1;
+    Qwen4ImageInput qin{};
+    qin.rgb_data   = img->rgb_data;
+    qin.width      = img->width;
+    qin.height     = img->height;
+    qin.max_pixels = img->max_pixels;
+    return qwen4_encode_image((Qwen4Engine*)impl, &qin, out_grid_h, out_grid_w, out_embeds_f32, max_tokens_cap);
+}
+
+static int qwen4_be_get_seq_pos(const void* impl) {
+    return qwen4_get_seq_pos((Qwen4Engine*)impl);
+}
+static int qwen4_be_get_max_seq(const void* impl) {
+    return qwen4_get_max_seq((Qwen4Engine*)impl);
+}
+static uint64_t qwen4_be_get_gpu_allocated_bytes(const void* impl) {
+    return qwen4_get_gpu_allocated_bytes((Qwen4Engine*)impl);
+}
+static uint64_t qwen4_be_get_gpu_recommended_max_bytes(const void* impl) {
+    return qwen4_get_gpu_recommended_max_bytes((Qwen4Engine*)impl);
+}
+static void qwen4_be_get_device_name(const void* impl, char* out_buf, int buf_size) {
+    qwen4_get_device_name((Qwen4Engine*)impl, out_buf, buf_size);
+}
+
+static void qwen4_be_run_quick_bench(void* impl, int n_warmup, int n_iters, LomBenchResult* out_res) {
+    if (!out_res) return;
+    Qwen4BenchResult qr{};
+    qwen4_run_quick_bench((Qwen4Engine*)impl, n_warmup, n_iters, &qr);
+    out_res->wall_ms_per_tok    = qr.wall_ms_per_tok;
+    out_res->gpu_ms_per_tok     = qr.gpu_ms_per_tok;
+    out_res->wall_tps           = qr.wall_tps;
+    out_res->gpu_tps            = qr.gpu_tps;
+    out_res->eff_bw_gbs         = qr.eff_bw_gbs;
+    out_res->pct_of_ceiling     = qr.pct_of_ceiling;
+    out_res->pipelined_wall_tps = qr.pipelined_wall_tps;
+    out_res->pipelined_gpu_tps  = qr.pipelined_gpu_tps;
+    out_res->pipelined_bw_gbs   = qr.pipelined_bw_gbs;
+}
+
+const LomBackendOps* lom_qwen4_backend(void) {
+    static const LomBackendOps kOps = {
+        /* arch */                         "qwen4",
+        /* default_shader */               "qwen4_kernels.metal",
+        /* probe_model_dir */              qwen4_be_probe_model_dir,
+        /* probe_vision_available */       qwen4_be_probe_vision_available,
+        /* get_default_info */             qwen4_be_get_default_info,
+        /* vision_calc_grid */             qwen4_vision_calc_grid,
+        /* create */                       qwen4_be_create,
+        /* destroy */                      qwen4_be_destroy,
+        /* reset */                        qwen4_be_reset,
+        /* get_info */                     qwen4_be_get_info,
+        /* prefill */                      qwen4_be_prefill,
+        /* decode_one */                   qwen4_be_decode_one,
+        /* generate_stream_mm */           qwen4_be_generate_stream_mm,
+        /* save_state */                   qwen4_be_save_state,
+        /* restore_state */                qwen4_be_restore_state,
+        /* clear_state_slot */             qwen4_be_clear_state_slot,
+        /* request_cancel */               qwen4_be_request_cancel,
+        /* clear_cancel */                 qwen4_be_clear_cancel,
+        /* load_vision */                  qwen4_be_load_vision,
+        /* has_vision */                   qwen4_be_has_vision,
+        /* encode_image */                 qwen4_be_encode_image,
+        /* get_seq_pos */                  qwen4_be_get_seq_pos,
+        /* get_max_seq */                  qwen4_be_get_max_seq,
+        /* get_gpu_allocated_bytes */      qwen4_be_get_gpu_allocated_bytes,
+        /* get_gpu_recommended_max_bytes */qwen4_be_get_gpu_recommended_max_bytes,
+        /* get_device_name */              qwen4_be_get_device_name,
+        /* run_quick_bench */              qwen4_be_run_quick_bench,
+    };
+    return &kOps;
 }
 
 } // extern "C"

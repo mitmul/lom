@@ -34,8 +34,9 @@ import mlx.core as mx
 import mlx.optimizers as optim
 import numpy as np
 
-sys.path.insert(0, "/Users/shunta/Codes/kuroko/qwen4-metal")
-sys.path.insert(0, "/tmp/pfgen-bench")
+ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ENGINE_DIR)
+sys.path.insert(0, os.environ.get("PFGEN_BENCH_DIR", "/tmp/pfgen-bench"))
 
 import pfgen
 from qwen4_tokenizer import Qwen4FastTokenizer
@@ -43,8 +44,8 @@ from qwen4_tokenizer import Qwen4FastTokenizer
 BASE_MODEL_DIR = "/Users/shunta/Models/Qwen4-35B-A3B-metal"
 TUNED_MODEL_DIR = "/Users/shunta/Models/Qwen4-35B-A3B-metal-tuned"
 RAW_MODEL_DIR = "/Users/shunta/Models/Qwen--Qwen4-35B-A3B"
-LIB_PATH = "/Users/shunta/Codes/kuroko/qwen4-metal/libqwen4_metal.dylib"
-SHADER_PATH = "/Users/shunta/Codes/kuroko/qwen4-metal/qwen4_kernels.metal"
+LIB_PATH = os.path.join(ENGINE_DIR, "libqwen4_metal.dylib")
+SHADER_PATH = os.path.join(ENGINE_DIR, "qwen4_kernels.metal")
 CACHE_PATH = "/tmp/pfgen_l39_cache.npz"
 
 # Diverse general Japanese & English prompts to anchor KL divergence and preserve

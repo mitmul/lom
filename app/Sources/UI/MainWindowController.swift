@@ -1,10 +1,10 @@
 import AppKit
 
 private extension NSToolbarItem.Identifier {
-    static let modelPicker    = NSToolbarItem.Identifier("Qwen4.ModelPicker")
-    static let effortControl  = NSToolbarItem.Identifier("Qwen4.EffortControl")
-    static let telemetryPill  = NSToolbarItem.Identifier("Qwen4.TelemetryPill")
-    static let settingsButton = NSToolbarItem.Identifier("Qwen4.SettingsButton")
+    static let modelPicker    = NSToolbarItem.Identifier("LOM.ModelPicker")
+    static let effortControl  = NSToolbarItem.Identifier("LOM.EffortControl")
+    static let telemetryPill  = NSToolbarItem.Identifier("LOM.TelemetryPill")
+    static let settingsButton = NSToolbarItem.Identifier("LOM.SettingsButton")
 }
 
 final class MainWindowController: NSWindowController, NSToolbarDelegate {
@@ -12,6 +12,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private let store = SessionStore()
     private var settings: AppSettings
     private var discoveredModels: [DiscoveredModel] = []
+    private var activeModelArch: String = "qwen4"
+    private var activeModelCapabilities: UInt32 = 0
     private var sessions: [ChatSession] = []
     private var currentSessionId: UUID
 
@@ -60,7 +62,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         self.selfTestMode = selfTest
         self.selfTestScreenshotPath = screenshotPath
         self.selfTestAttachPath = selfTestAttachPath
-        self.runner = qwen4_runner_create()
+        self.runner = lom_runner_create()
         var loadedSettings = AppSettings.load()
         if let eff = overrideEffort {
             loadedSettings.reasoningEffort = eff
@@ -89,7 +91,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             defer: false
         )
         win.minSize = NSSize(width: 860, height: 540)
-        win.title = "Qwen4 Metal"
+        win.title = "LOM — LLMs Optimized for Metal"
         win.titleVisibility = .hidden
         win.toolbarStyle = .unified
         win.isMovableByWindowBackground = false
@@ -120,7 +122,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         }
         if let r = runner {
             runner = nil
-            qwen4_runner_destroy(r)
+            lom_runner_destroy(r)
         }
     }
 
@@ -151,7 +153,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func setupToolbar() {
-        let tb = NSToolbar(identifier: "Qwen4MainToolbar")
+        let tb = NSToolbar(identifier: "LOMMainToolbar")
         tb.delegate = self
         tb.displayMode = .iconOnly
         tb.allowsUserCustomization = false
@@ -173,7 +175,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         effortSeg.selectedSegment = settings.reasoningEffort.segmentIndex
         effortSeg.target = self
         effortSeg.action = #selector(effortChanged(_:))
-        effortSeg.toolTip = "Qwen4 Reasoning Effort (Off / Low / High / XHigh)"
+        effortSeg.toolTip = "Reasoning Effort (Off / Low / High / XHigh)"
 
         telemetryBtn.bezelStyle = .rounded
         telemetryBtn.controlSize = .regular
@@ -201,7 +203,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         modelPopup.removeAllItems()
         for m in discoveredModels {
             modelPopup.addItem(withTitle: m.name)
-            modelPopup.lastItem?.toolTip = "\(m.path) (\(m.sizeDescription))"
+            modelPopup.lastItem?.toolTip = "[\(m.arch)] \(m.path) (\(m.sizeDescription))"
         }
         if !discoveredModels.contains(where: { $0.path == settings.selectedModelPath }) {
             let folderName = (settings.selectedModelPath as NSString).lastPathComponent
@@ -235,24 +237,29 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     func startModelLoad() {
         stopGeneration()
-        let shader = ModelDiscovery.shaderPath()
+        let arch = ModelDiscovery.detectArch(at: settings.selectedModelPath) ?? "qwen4"
+        activeModelArch = arch
+        chatVC.currentModelArch = arch
+        let shader = ModelDiscovery.shaderPath(forArch: arch)
         let cache = ModelDiscovery.shaderCacheDir()
-        let tokDir = ModelDiscovery.discoverTokenizerDir(preferredModelDir: settings.selectedModelPath) ?? settings.tokenizerPath
+        let tokDir = ModelDiscovery.discoverTokenizerDir(forArch: arch, preferredModelDir: settings.selectedModelPath) ?? settings.tokenizerPath
         settings.tokenizerPath = tokDir
 
-        chatVC.setEngineReady(false, hardwareLine: "Loading \( (settings.selectedModelPath as NSString).lastPathComponent )...")
-        chatVC.updateLoadingState(visible: true, progress: 0.02, stage: "Initializing Metal engine...")
+        chatVC.setEngineReady(false, hardwareLine: "Loading \((settings.selectedModelPath as NSString).lastPathComponent)...")
+        chatVC.updateLoadingState(visible: true, progress: 0.02, stage: "Initializing LOM Metal engine...")
         telemetryBtn.title = " Loading..."
 
-        settings.selectedModelPath.withCString { mPtr in
-            tokDir.withCString { tPtr in
-                shader.withCString { sPtr in
-                    cache.withCString { cPtr in
-                        qwen4_runner_load_async(
-                            runner, mPtr, tPtr, sPtr, cPtr,
-                            settings.contextLength,
-                            settings.warmWeightsOnLaunch ? 1 : 0
-                        )
+        arch.withCString { aPtr in
+            settings.selectedModelPath.withCString { mPtr in
+                tokDir.withCString { tPtr in
+                    shader.withCString { sPtr in
+                        cache.withCString { cPtr in
+                            lom_runner_load_async(
+                                runner, aPtr, mPtr, tPtr, sPtr, cPtr,
+                                settings.contextLength,
+                                settings.warmWeightsOnLaunch ? 1 : 0
+                            )
+                        }
                     }
                 }
             }
@@ -262,7 +269,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     func runHardwareBenchmark() {
         guard activeGenId == 0 else { return }
-        qwen4_runner_benchmark_async(runner, 10, 100)
+        lom_runner_benchmark_async(runner, 10, 100)
         telemetryBtn.title = " Benchmarking..."
         startStatusPolling()
     }
@@ -281,7 +288,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         store.save(sessions)
         refreshSidebar()
         chatVC.loadSession(fresh)
-        qwen4_runner_reset_async(runner)
+        lom_runner_reset_async(runner)
         chatVC.focusComposer()
     }
 
@@ -294,7 +301,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         store.save(sessions)
         refreshSidebar()
         chatVC.loadSession(sessions[idx])
-        qwen4_runner_reset_async(runner)
+        lom_runner_reset_async(runner)
         chatVC.focusComposer()
     }
 
@@ -317,7 +324,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             sessions = [fresh]
             currentSessionId = fresh.id
             chatVC.loadSession(fresh)
-            qwen4_runner_reset_async(runner)
+            lom_runner_reset_async(runner)
         } else if id == currentSessionId {
             currentSessionId = sessions[0].id
             chatVC.loadSession(sessions[0])
@@ -402,7 +409,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
         // Rasterize PDF pages & images off the main thread so the macOS UI stays 60fps responsive!
         isPreparingAttachments = true
-        let visionAvail = qwen4_runner_vision_available(runner) != 0
+        let visionAvail = lom_runner_vision_available(runner) != 0
+        let arch = activeModelArch
         chatVC.setGenerating(true, kvHint: "Preparing images / PDF pages for Metal Vision...")
         telemetryBtn.title = " Vision..."
 
@@ -412,6 +420,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             for (idx, m) in promptMessages.enumerated() where !m.attachments.isEmpty {
                 let media = AttachmentProcessor.shared.preparePayload(
                     for: m.attachments,
+                    arch: arch,
                     visionAvailable: visionAvail
                 )
                 for img in media.images {
@@ -441,7 +450,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         extraTexts: [Int: String]
     ) {
         // Prepare C structs safely
-        var genParams = Qwen4GenParams()
+        var genParams = LomGenParams()
         genParams.max_new_tokens    = settings.maxNewTokens
         genParams.temperature       = settings.temperature
         genParams.top_p             = settings.topP
@@ -460,7 +469,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         var contentPtrs: [UnsafeMutablePointer<CChar>] = []
         var reasonPtrs: [UnsafeMutablePointer<CChar>?] = []
         var tokPtrs: [UnsafeMutablePointer<Int32>?] = []
-        var cMsgs: [Qwen4ChatMessageC] = []
+        var cMsgs: [LomChatMessageC] = []
         cMsgs.reserveCapacity(promptMessages.count)
 
         for (idx, m) in promptMessages.enumerated() {
@@ -487,7 +496,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             contentPtrs.append(cPtr)
             reasonPtrs.append(rsPtr)
             tokPtrs.append(tPtr)
-            cMsgs.append(Qwen4ChatMessageC(
+            cMsgs.append(LomChatMessageC(
                 role: rPtr,
                 content: cPtr,
                 reasoning_content: rsPtr,
@@ -499,7 +508,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
         var imgDataPtrs: [UnsafeMutablePointer<UInt8>] = []
         var imgKeyPtrs: [UnsafeMutablePointer<CChar>] = []
-        var cImgs: [Qwen4AttachImageC] = []
+        var cImgs: [LomAttachImageC] = []
         cImgs.reserveCapacity(preparedImages.count)
         for (msgIdx, im) in preparedImages {
             let nBytes = im.rgbBytes.count
@@ -508,7 +517,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             let kPtr = strdup(im.cacheKey)!
             imgDataPtrs.append(dPtr)
             imgKeyPtrs.append(kPtr)
-            cImgs.append(Qwen4AttachImageC(
+            cImgs.append(LomAttachImageC(
                 message_index: msgIdx,
                 rgb_data: dPtr,
                 width: im.width,
@@ -521,10 +530,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         let gid: Int32 = cMsgs.withUnsafeBufferPointer { mBuf in
             withUnsafePointer(to: &genParams) { pPtr in
                 if cImgs.isEmpty {
-                    return qwen4_runner_generate_async(runner, mBuf.baseAddress, Int32(mBuf.count), pPtr)
+                    return lom_runner_generate_async(runner, mBuf.baseAddress, Int32(mBuf.count), pPtr)
                 } else {
                     return cImgs.withUnsafeBufferPointer { iBuf in
-                        qwen4_runner_generate_async_mm(
+                        lom_runner_generate_async_mm(
                             runner, mBuf.baseAddress, Int32(mBuf.count),
                             iBuf.baseAddress, Int32(iBuf.count), pPtr
                         )
@@ -562,7 +571,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     @objc func stopGeneration() {
         guard activeGenId != 0 else { return }
-        qwen4_runner_cancel(runner)
+        lom_runner_cancel(runner)
     }
 
     // MARK: - Zero-Overhead Timers
@@ -582,28 +591,25 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func pollStatus() {
-        var tel = Qwen4LiveTelemetry()
-        qwen4_runner_get_telemetry(runner, &tel)
+        var tel = LomLiveTelemetry()
+        lom_runner_get_telemetry(runner, &tel)
 
-        var bench = Qwen4BenchResult()
-        let hasBench = qwen4_runner_get_last_bench(runner, &bench) != 0
+        var bench = LomBenchResult()
+        let hasBench = lom_runner_get_last_bench(runner, &bench) != 0
 
-        let stage = withUnsafePointer(to: tel.load_stage) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 128) { String(cString: $0) }
-        }
-        let devName = withUnsafePointer(to: tel.device_name) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 128) { String(cString: $0) }
-        }
+        let stage      = lomCString(tel.load_stage)
+        let devName    = lomCString(tel.device_name)
+        let modelName  = lomCString(tel.model_display_name)
+        let quantDesc  = lomCString(tel.quant_desc)
+        let modelArch  = lomCString(tel.model_arch)
 
         switch tel.state {
-        case Int32(QWEN4_RUNNER_LOADING.rawValue):
+        case Int32(LOM_RUNNER_LOADING.rawValue):
             let pct = Int((tel.load_progress * 100.0).rounded())
             chatVC.updateLoadingState(visible: true, progress: tel.load_progress, stage: "\(stage) (\(pct)%)")
             telemetryBtn.title = " Loading \(pct)%..."
-        case Int32(QWEN4_RUNNER_ERROR.rawValue):
-            let errStr = withUnsafePointer(to: tel.error_msg) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
-            }
+        case Int32(LOM_RUNNER_ERROR.rawValue):
+            let errStr = lomCString(tel.error_msg)
             chatVC.updateLoadingState(visible: true, progress: 0, stage: "Error: \(errStr)", isError: true)
             telemetryBtn.title = " Engine Error"
             statusTimer?.cancel(); statusTimer = nil
@@ -612,15 +618,29 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
                 fflush(stderr)
                 exit(1)
             }
-        case Int32(QWEN4_RUNNER_BENCH.rawValue):
+        case Int32(LOM_RUNNER_BENCH.rawValue):
             telemetryBtn.title = " Benchmarking..."
-        case Int32(QWEN4_RUNNER_READY.rawValue):
+        case Int32(LOM_RUNNER_READY.rawValue):
             chatVC.updateLoadingState(visible: false, progress: 1.0, stage: "Ready")
+            if !modelArch.isEmpty {
+                activeModelArch = modelArch
+                chatVC.currentModelArch = modelArch
+            }
+            activeModelCapabilities = tel.capabilities
+            effortSeg.isEnabled = (tel.capabilities & LOM_CAP_REASONING_EFFORT.rawValue) != 0
+
             let visTag = (tel.vision_available != 0) ? " · Native Vision" : ""
-            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · Q4_g64 Metal%@ · %dK Ctx",
+            let qTag = quantDesc.isEmpty ? "Metal" : quantDesc
+            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · %@%@ · %dK Ctx",
                                 devName.isEmpty ? "Apple Silicon" : devName,
-                                tel.gpu_alloc_gb, tel.gpu_max_gb, visTag, Int(tel.max_seq / 1024))
-            chatVC.setEngineReady(true, hardwareLine: hwLine)
+                                tel.gpu_alloc_gb, tel.gpu_max_gb, qTag, visTag, Int(tel.max_seq / 1024))
+            let subtitle: String
+            if !modelName.isEmpty {
+                subtitle = "LLMs Optimized for Metal · \(modelName)\(tel.vision_available != 0 ? " · Images & PDFs Ready" : "")"
+            } else {
+                subtitle = "LLMs Optimized for Metal · Zero-Overhead Native Apple Silicon Engine"
+            }
+            chatVC.setEngineReady(true, hardwareLine: hwLine, modelSubtitle: subtitle)
             sidebarVC.updateHardwareCaption("\(devName.isEmpty ? "Apple Silicon" : devName) · \(String(format: "%.1f GB", tel.gpu_alloc_gb))")
             updateTelemetryPill(tel)
             chatVC.updateFooterHint("KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens · Ready")
@@ -653,9 +673,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func drainStreamTick() {
-        var batch = Qwen4DrainBatch()
-        qwen4_runner_drain(runner, &batch)
-        defer { qwen4_runner_free_drain(&batch) }
+        var batch = LomDrainBatch()
+        lom_runner_drain(runner, &batch)
+        defer { lom_runner_free_drain(&batch) }
 
         guard batch.generation_id == activeGenId else { return }
 
@@ -678,10 +698,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         }
 
         uiTicksCount += 1
-        var tel = Qwen4LiveTelemetry()
+        var tel = LomLiveTelemetry()
         let wantTelUpdate = (batch.finished != 0) || (uiTicksCount - lastTelemetryUpdateTick >= 6)
         if wantTelUpdate || !thinkDelta.isEmpty {
-            qwen4_runner_get_telemetry(runner, &tel)
+            lom_runner_get_telemetry(runner, &tel)
         }
 
         if !thinkDelta.isEmpty || !contentDelta.isEmpty {
@@ -700,8 +720,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             lastTelemetryUpdateTick = uiTicksCount
             updateTelemetryPill(tel)
             if telemetryPopover?.isShown == true {
-                var bench = Qwen4BenchResult()
-                let hasB = qwen4_runner_get_last_bench(runner, &bench) != 0
+                var bench = LomBenchResult()
+                let hasB = lom_runner_get_last_bench(runner, &bench) != 0
                 telemetryVC.update(telemetry: tel, benchResult: hasB ? bench : nil)
             }
         }
@@ -712,7 +732,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         }
     }
 
-    private func finishActiveGeneration(tel: Qwen4LiveTelemetry, cancelled: Bool) {
+    private func finishActiveGeneration(tel: LomLiveTelemetry, cancelled: Bool) {
         let metrics = MessageMetrics(
             wallTps: tel.decode_wall_tps,
             gpuTps: tel.decode_gpu_tps,
@@ -771,7 +791,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private func runNextSelfTestStep() {
         if selfTestStage == 1 {
             if let path = selfTestAttachPath,
-               let att = AttachmentProcessor.shared.importFile(url: URL(fileURLWithPath: path)) {
+               let att = AttachmentProcessor.shared.importFile(url: URL(fileURLWithPath: path), arch: activeModelArch) {
                 sendUserMessage(
                     "この添付資料に書かれているタイトル、主な数値・金額、および含まれている図や項目の内容を簡潔に教えてください。",
                     attachments: [att]
@@ -816,7 +836,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         }
     }
 
-    private func updateTelemetryPill(_ t: Qwen4LiveTelemetry) {
+    private func updateTelemetryPill(_ t: LomLiveTelemetry) {
         if t.encoding_images > 0 {
             telemetryBtn.title = " Vision (\(t.encoding_images))..."
         } else if t.decode_wall_tps > 0 {
@@ -842,7 +862,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
             panel.allowsMultipleSelection = false
-            panel.message = "Select a converted qwen4-metal model directory containing manifest.json"
+            panel.message = "Select a converted LOM model directory containing manifest.json"
             panel.directoryURL = URL(fileURLWithPath: ModelDiscovery.defaultModelsRoot)
             if panel.runModal() == .OK, let url = panel.url {
                 settings.selectedModelPath = url.path
@@ -871,10 +891,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         pop.behavior = .transient
         telemetryPopover = pop
 
-        var tel = Qwen4LiveTelemetry()
-        qwen4_runner_get_telemetry(runner, &tel)
-        var bench = Qwen4BenchResult()
-        let hasB = qwen4_runner_get_last_bench(runner, &bench) != 0
+        var tel = LomLiveTelemetry()
+        lom_runner_get_telemetry(runner, &tel)
+        var bench = LomBenchResult()
+        let hasB = lom_runner_get_last_bench(runner, &bench) != 0
         telemetryVC.update(telemetry: tel, benchResult: hasB ? bench : nil)
 
         pop.show(relativeTo: telemetryBtn.bounds, of: telemetryBtn, preferredEdge: .minY)

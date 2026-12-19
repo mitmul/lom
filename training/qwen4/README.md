@@ -1,6 +1,6 @@
-# Reproducible 40-Layer MLX QLoRA & Orthogonal Model Soup Pipeline
+# LOM (`qwen4`) — Reproducible 40-Layer MLX QLoRA & Orthogonal Model Soup Pipeline
 
-This directory contains the complete, reproducible training, zero-overhead BF16→Q4 merging, and evaluation pipeline used to produce **[`mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen`](https://huggingface.co/mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen)** (v4) from `Qwen/Qwen4-35B-A3B`.
+This directory (`training/qwen4/`) contains the complete, reproducible training, zero-overhead BF16→Q4 merging, and evaluation pipeline used to produce **[`mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen`](https://huggingface.co/mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen)** (v4) from `Qwen/Qwen4-35B-A3B` for LOM's `qwen4` Metal backend.
 
 - **Trained Model (Hugging Face)**: [`mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen`](https://huggingface.co/mitmul/Qwen4-35B-A3B-Metal-Q4-pfgen)
 - **Verified Zero-Leakage SFT Dataset (Hugging Face)**: [`mitmul/Qwen4-35B-A3B-JFBench-SFT`](https://huggingface.co/datasets/mitmul/Qwen4-35B-A3B-JFBench-SFT)
@@ -21,7 +21,7 @@ This directory contains the complete, reproducible training, zero-overhead BF16�
 ## Directory Layout
 
 ```text
-training/
+training/qwen4/
 ├── README.md                       # This guide
 ├── reproduce_v4_soup.sh            # End-to-end reproduction script (train -> soup merge -> eval)
 ├── fast_gdn_autograd.py            # 3.8x faster 8-simdgroup GatedDeltaNet Metal VJP kernel for MLX
@@ -43,10 +43,10 @@ training/
 ## Prerequisites
 
 1. **Hardware**: Apple Silicon Mac with 64 GB Unified Memory (tested on Apple M1 Max 32-core GPU).
-2. **Built Metal Engine**: Run `make engine` (or `make all`) in the repo root so `engine/libqwen4_metal.dylib` is up to date.
+2. **Built Metal Engine**: Run `make engine` (or `make all`) in the repo root so `engine/qwen4/libqwen4_metal.dylib` is up to date.
 3. **Base Models**:
    - BF16 base weights & tokenizer: `Qwen/Qwen4-35B-A3B` (`QWEN4_RAW_MODEL_DIR`)
-   - Converted base Metal Q4 weights: `Qwen4-35B-A3B-metal` (`QWEN4_BASE_METAL_DIR`, generated via `engine/convert_weights.py`)
+   - Converted base Metal Q4 weights: `Qwen4-35B-A3B-metal` (`QWEN4_BASE_METAL_DIR`, generated via `engine/qwen4/convert_weights.py`)
    - 4-bit MLX model for QLoRA training (`QWEN4_MLX_MODEL_DIR`):
      ```bash
      mlx_lm.convert --hf-path "${QWEN4_RAW_MODEL_DIR}" \
@@ -68,7 +68,7 @@ export PFGEN_BENCH_DIR=/path/to/pfgen-bench
 export OUT_METAL_DIR=/path/to/Qwen4-35B-A3B-metal-tuned-v4
 export OPENROUTER_API_KEY="<your-openrouter-api-key>"   # optional; omit for deterministic Rule-135 only
 
-bash training/reproduce_v4_soup.sh
+bash training/qwen4/reproduce_v4_soup.sh
 ```
 
 ### Step-by-Step Overview
@@ -93,4 +93,4 @@ bash training/reproduce_v4_soup.sh
 
 ## Optional: Regenerating the SFT Dataset From Scratch
 
-If you prefer regenerating the zero-leakage SFT trajectories yourself rather than downloading `mitmul/Qwen4-35B-A3B-JFBench-SFT`, run the scripts under `training/data_generation/` inside the `jfbench` environment with `OPENROUTER_API_KEY` set. Every script strictly samples from `ja_stackoverflow_train` and asserts zero overlap against `pfnet/jfbench-verified`.
+If you prefer regenerating the zero-leakage SFT trajectories yourself rather than downloading `mitmul/Qwen4-35B-A3B-JFBench-SFT`, run the scripts under `training/qwen4/data_generation/` inside the `jfbench` environment with `OPENROUTER_API_KEY` set. Every script strictly samples from `ja_stackoverflow_train` and asserts zero overlap against `pfnet/jfbench-verified`.

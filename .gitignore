@@ -2,8 +2,8 @@
 build/
 *.o
 *.dylib
-engine/bench_bw
-engine/tune_kernels
+engine/common/bench_bw
+engine/common/tune_kernels
 app/Resources/AppIcon.icns
 
 # Local caches, weights, and Python environments

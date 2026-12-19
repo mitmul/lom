@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Official pfnet/jfbench-verified runner & diagnostic analyzer for qwen4-metal.
-Uses this repo's engine/libqwen4_metal.dylib + engine/qwen4_kernels.metal (qwen4_generate_stream),
+Official pfnet/jfbench-verified runner & diagnostic analyzer for LOM (engine/qwen4).
+Uses this repo's engine/qwen4/libqwen4_metal.dylib + engine/qwen4/qwen4_kernels.metal (qwen4_generate_stream),
 evaluates Rule-based constraints locally and LLM-based constraints via OpenRouter (google/gemma-4-31b-it).
 """
 import argparse
@@ -18,8 +18,8 @@ from pathlib import Path
 import numpy as np
 
 THIS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = THIS_DIR.parent
-DEFAULT_ENGINE_DIR = str(REPO_ROOT / "engine")
+REPO_ROOT = THIS_DIR.parents[1]
+DEFAULT_ENGINE_DIR = str(REPO_ROOT / "engine" / "qwen4")
 
 
 def sha256_short(path: str) -> str:
@@ -270,14 +270,14 @@ def print_summary(records: list[dict], rows_by_idx: dict, tag: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Official pfnet/jfbench-verified evaluator for qwen4-metal")
+    parser = argparse.ArgumentParser(description="Official pfnet/jfbench-verified evaluator for LOM (Qwen4)")
     parser.add_argument("--dataset-path", default="pfnet/jfbench-verified",
                         help="Local save_to_disk path or Hugging Face Hub dataset id (default: pfnet/jfbench-verified)")
     parser.add_argument("--model-dir", default=os.environ.get("QWEN4_METAL_DIR", "./Qwen4-35B-A3B-metal-tuned-v4"),
                         help="Metal model directory containing qwen4_core.bin, qwen4_ple_q4.bin, manifest.json")
     parser.add_argument("--raw-model-dir", default=os.environ.get("QWEN4_RAW_MODEL_DIR", ""),
                         help="Tokenizer directory (defaults to --model-dir if tokenizer files are present there)")
-    parser.add_argument("--engine-dir", default=DEFAULT_ENGINE_DIR, help="Path to qwen4-metal/engine")
+    parser.add_argument("--engine-dir", default=DEFAULT_ENGINE_DIR, help="Path to lom/engine/qwen4")
     parser.add_argument("--output-jsonl", required=True)
     parser.add_argument("--n-constraints", type=int, default=1)
     parser.add_argument("--limit", type=int, default=None)

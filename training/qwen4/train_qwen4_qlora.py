@@ -34,8 +34,8 @@ from mlx_lm.tuner.trainer import TrainingArgs, train
 from mlx_lm.tuner.utils import build_schedule, linear_to_lora_layers
 
 THIS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = THIS_DIR.parent
-DEFAULT_ENGINE_DIR = str(REPO_ROOT / "engine")
+REPO_ROOT = THIS_DIR.parents[1]
+DEFAULT_ENGINE_DIR = str(REPO_ROOT / "engine" / "qwen4")
 
 sys.path.insert(0, str(THIS_DIR))
 from fast_gdn_autograd import patch_mlx_lm_recurrent
@@ -218,7 +218,7 @@ def main():
                     help="Directory containing Qwen4 tokenizer files (tiktoken.model, tokenizer_config.json)")
     ap.add_argument("--pfgen-dir", default=os.environ.get("PFGEN_BENCH_DIR", "./pfgen-bench"),
                     help="Checkout directory of pfnet-research/pfgen-bench (optional if --pfgen-repeats 0)")
-    ap.add_argument("--engine-dir", default=DEFAULT_ENGINE_DIR, help="Path to qwen4-metal/engine")
+    ap.add_argument("--engine-dir", default=DEFAULT_ENGINE_DIR, help="Path to lom/engine/qwen4")
     ap.add_argument("--sft-jsonl", action="append", required=True, help="1x-weighted SFT JSONL file(s)")
     ap.add_argument("--boost-jsonl", action="append", default=[], help="2x train-only boosted SFT JSONL file(s)")
     ap.add_argument("--adapter-dir", required=True, help="Output directory for LoRA adapters")

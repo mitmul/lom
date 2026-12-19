@@ -13,7 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-ENGINE_DIR = str(Path(__file__).resolve().parents[2] / "engine")
+ENGINE_DIR = str(Path(__file__).resolve().parents[3] / "engine" / "qwen4")
 sys.path.insert(0, ENGINE_DIR)
 
 def _load_jfbench_verified():

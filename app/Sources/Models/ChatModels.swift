@@ -1,5 +1,14 @@
 import Foundation
 
+// Helper to safely decode fixed-size C char array fields imported as Swift tuples
+func lomCString<T>(_ value: T) -> String {
+    withUnsafeBytes(of: value) { raw in
+        let bytes = raw.bindMemory(to: UInt8.self)
+        let len = bytes.firstIndex(of: 0) ?? bytes.count
+        return String(decoding: bytes.prefix(len), as: UTF8.self)
+    }
+}
+
 enum ReasoningEffort: String, CaseIterable, Codable {
     case off   = "off"
     case low   = "low"
@@ -179,9 +188,11 @@ struct ChatSession: Codable, Identifiable {
 
 struct DiscoveredModel: Equatable {
     let name: String
+    let arch: String
+    let archDisplayName: String
     let path: String
     let sizeDescription: String
-    let hasPleQ4: Bool
+    let hasVision: Bool
     let isTuned: Bool
 }
 
@@ -200,19 +211,30 @@ struct AppSettings: Codable {
     var uiRefreshMode: UIRefreshMode = .zeroOverhead30Hz
     var warmWeightsOnLaunch: Bool = true
 
-    private static let defaultsKey = "Qwen4MetalChat.AppSettings.v1"
+    private static let defaultsKey       = "LOM.AppSettings.v1"
+    private static let legacyDefaultsKey = "Qwen4MetalChat.AppSettings.v1"
 
     static func load() -> AppSettings {
+        var settings: AppSettings?
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
-            return decoded
+            settings = decoded
+        } else if let legacyData = UserDefaults.standard.data(forKey: legacyDefaultsKey),
+                  let decoded = try? JSONDecoder().decode(AppSettings.self, from: legacyData) {
+            // Seamlessly migrate settings from legacy Qwen4MetalChat key
+            settings = decoded
+            decoded.save()
         }
-        var s = AppSettings()
+
         let models = ModelDiscovery.discoverModels()
-        if let base = models.first(where: { !$0.isTuned }) ?? models.first {
-            s.selectedModelPath = base.path
+        var s = settings ?? AppSettings()
+        if !FileManager.default.fileExists(atPath: s.selectedModelPath),
+           let preferred = models.first(where: { !$0.isTuned }) ?? models.first {
+            s.selectedModelPath = preferred.path
         }
-        if let tok = ModelDiscovery.discoverTokenizerDir() {
+        let arch = ModelDiscovery.detectArch(at: s.selectedModelPath)
+        if !FileManager.default.fileExists(atPath: s.tokenizerPath),
+           let tok = ModelDiscovery.discoverTokenizerDir(forArch: arch, preferredModelDir: s.selectedModelPath) {
             s.tokenizerPath = tok
         }
         return s
@@ -228,31 +250,62 @@ struct AppSettings: Codable {
 enum ModelDiscovery {
     static let defaultModelsRoot = "/Users/shunta/Models"
 
+    static func detectArch(at modelDir: String) -> String? {
+        var buf = [CChar](repeating: 0, count: 32)
+        let ok = modelDir.withCString { cPath in
+            lom_detect_arch(cPath, &buf, Int32(buf.count))
+        }
+        guard ok != 0 else { return nil }
+        let s = String(cString: buf)
+        return s.isEmpty ? nil : s
+    }
+
+    static func archInfo(for arch: String) -> LomModelInfo? {
+        var info = LomModelInfo()
+        let ok = arch.withCString { lom_get_arch_info($0, &info) }
+        return ok != 0 ? info : nil
+    }
+
     static func discoverModels(root: String = defaultModelsRoot) -> [DiscoveredModel] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: root) else { return [] }
         var result: [DiscoveredModel] = []
+
         for entry in entries.sorted() {
             let fullPath = (root as NSString).appendingPathComponent(entry)
             let manifestPath = (fullPath as NSString).appendingPathComponent("manifest.json")
             guard fm.fileExists(atPath: manifestPath),
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["hc_up_interleaved"] as? Bool) == true,
-                  let coreFile = json["core_file"] as? String else {
+                  let arch = detectArch(at: fullPath) else {
                 continue
             }
-            let corePath = (fullPath as NSString).appendingPathComponent(coreFile)
-            guard fm.fileExists(atPath: corePath) else { continue }
-            let hasPleQ4 = (json["ple_q4_file"] as? String).map {
-                fm.fileExists(atPath: (fullPath as NSString).appendingPathComponent($0))
-            } ?? false
-            let coreBytes = (try? fm.attributesOfItem(atPath: corePath)[.size] as? UInt64) ?? 0
-            let pleName = (json["ple_q4_file"] as? String) ?? (json["ple_file"] as? String) ?? ""
-            let plePath = (fullPath as NSString).appendingPathComponent(pleName)
-            let pleBytes = (try? fm.attributesOfItem(atPath: plePath)[.size] as? UInt64) ?? 0
-            let totalGB = Double(coreBytes + pleBytes) / 1e9
+
+            // Sum weight file sizes listed in manifest.json (works across any LOM architecture!)
+            var totalBytes: UInt64 = 0
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let fileKeys = ["core_file", "weights_file", "ple_q4_file", "ple_file"]
+                var counted = Set<String>()
+                for key in fileKeys {
+                    if let fname = json[key] as? String, !fname.isEmpty, !counted.contains(fname) {
+                        let fpath = (fullPath as NSString).appendingPathComponent(fname)
+                        if let sz = (try? fm.attributesOfItem(atPath: fpath)[.size] as? UInt64) {
+                            totalBytes += sz
+                            counted.insert(fname)
+                            if key == "ple_q4_file" { counted.insert((json["ple_file"] as? String) ?? "") }
+                        }
+                    }
+                }
+            }
+            let totalGB = Double(totalBytes) / 1e9
             let isTuned = entry.localizedCaseInsensitiveContains("tuned")
+            let hasVision = arch.withCString { aPtr in
+                fullPath.withCString { pPtr in
+                    lom_probe_vision_available(aPtr, pPtr) != 0
+                }
+            }
+            let info = archInfo(for: arch)
+            let archDisplay = info.map { lomCString($0.display_name) } ?? arch
+
             let friendlyName: String
             if entry == "Qwen4-35B-A3B-metal" {
                 friendlyName = "Qwen4-35B-A3B (Base Q4)"
@@ -263,49 +316,78 @@ enum ModelDiscovery {
             } else {
                 friendlyName = entry
             }
+
             result.append(DiscoveredModel(
                 name: friendlyName,
+                arch: arch,
+                archDisplayName: archDisplay,
                 path: fullPath,
-                sizeDescription: String(format: "%.1f GB", totalGB),
-                hasPleQ4: hasPleQ4,
+                sizeDescription: totalGB > 0 ? String(format: "%.1f GB", totalGB) : "Metal",
+                hasVision: hasVision,
                 isTuned: isTuned
             ))
         }
-        // Prefer Base model first for general chat
+
+        // Prefer Base models first, then alphabetical
         result.sort { a, b in
+            if a.arch != b.arch { return a.arch < b.arch }
             if a.isTuned != b.isTuned { return !a.isTuned }
             return a.name < b.name
         }
         return result
     }
 
-    static func discoverTokenizerDir(preferredModelDir: String? = nil) -> String? {
+    static func discoverTokenizerDir(forArch arch: String? = nil, preferredModelDir: String? = nil) -> String? {
         let fm = FileManager.default
+        let resolvedArch = arch ?? preferredModelDir.flatMap { detectArch(at: $0) } ?? "qwen4"
+
         var candidates: [String] = []
         if let p = preferredModelDir { candidates.append(p) }
-        candidates.append("/Users/shunta/Models/Qwen--Qwen4-35B-A3B")
-        if let entries = try? fm.contentsOfDirectory(atPath: defaultModelsRoot) {
-            for e in entries where e.localizedCaseInsensitiveContains("Qwen4") {
-                candidates.append((defaultModelsRoot as NSString).appendingPathComponent(e))
+
+        if resolvedArch.caseInsensitiveCompare("qwen4") == .orderedSame {
+            candidates.append("/Users/shunta/Models/Qwen--Qwen4-35B-A3B")
+            if let entries = try? fm.contentsOfDirectory(atPath: defaultModelsRoot) {
+                for e in entries where e.localizedCaseInsensitiveContains("Qwen4") {
+                    candidates.append((defaultModelsRoot as NSString).appendingPathComponent(e))
+                }
             }
-        }
-        for dir in candidates {
-            let tik = (dir as NSString).appendingPathComponent("tiktoken.model")
-            let cfg = (dir as NSString).appendingPathComponent("tokenizer_config.json")
-            if fm.fileExists(atPath: tik) && fm.fileExists(atPath: cfg) {
-                return dir
+            for dir in candidates {
+                let tik = (dir as NSString).appendingPathComponent("tiktoken.model")
+                let cfg = (dir as NSString).appendingPathComponent("tokenizer_config.json")
+                if fm.fileExists(atPath: tik) && fm.fileExists(atPath: cfg) {
+                    return dir
+                }
+            }
+        } else {
+            // Generic fallback for future LOM architectures (tokenizer.json / tokenizer.model / tiktoken.model)
+            for dir in candidates {
+                for fname in ["tokenizer.json", "tokenizer.model", "tiktoken.model"] {
+                    if fm.fileExists(atPath: (dir as NSString).appendingPathComponent(fname)) {
+                        return dir
+                    }
+                }
             }
         }
         return nil
     }
 
-    static func shaderPath() -> String {
-        if let res = Bundle.main.path(forResource: "qwen4_kernels", ofType: "metal") {
+    static func shaderPath(forArch arch: String? = nil) -> String {
+        let resolvedArch = (arch?.isEmpty == false) ? arch! : "qwen4"
+        var shaderFile = "\(resolvedArch)_kernels.metal"
+        if let info = archInfo(for: resolvedArch) {
+            let defShader = lomCString(info.default_shader)
+            if !defShader.isEmpty { shaderFile = defShader }
+        }
+        let stem = (shaderFile as NSString).deletingPathExtension
+        let ext  = (shaderFile as NSString).pathExtension
+
+        if let res = Bundle.main.path(forResource: stem, ofType: ext.isEmpty ? "metal" : ext) {
             return res
         }
+        let cwd = FileManager.default.currentDirectoryPath as NSString
         let devPaths = [
-            "/Users/shunta/Codes/qwen4-metal/engine/qwen4_kernels.metal",
-            (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("engine/qwen4_kernels.metal")
+            cwd.appendingPathComponent("engine/\(resolvedArch)/\(shaderFile)"),
+            "/Users/shunta/Codes/lom/engine/\(resolvedArch)/\(shaderFile)"
         ]
         for p in devPaths where FileManager.default.fileExists(atPath: p) {
             return p
@@ -315,7 +397,7 @@ enum ModelDiscovery {
 
     static func shaderCacheDir() -> String {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("Qwen4MetalChat").path
+        return base.appendingPathComponent("LOM").path
     }
 }
 
@@ -323,10 +405,22 @@ final class SessionStore {
     private let fileURL: URL
 
     init() {
-        let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSup.appendingPathComponent("Qwen4MetalChat", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.fileURL = dir.appendingPathComponent("sessions.json")
+        let fm = FileManager.default
+        let appSup = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSup.appendingPathComponent("LOM", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = dir.appendingPathComponent("sessions.json")
+
+        // One-time seamless migration from legacy Qwen4MetalChat storage
+        if !fm.fileExists(atPath: target.path) {
+            let legacy = appSup
+                .appendingPathComponent("Qwen4MetalChat", isDirectory: true)
+                .appendingPathComponent("sessions.json")
+            if fm.fileExists(atPath: legacy.path) {
+                try? fm.copyItem(at: legacy, to: target)
+            }
+        }
+        self.fileURL = target
     }
 
     func load() -> [ChatSession] {
@@ -338,7 +432,6 @@ final class SessionStore {
     }
 
     func save(_ sessions: [ChatSession]) {
-        // Strip rawTokenIds when saving older sessions if huge, or keep them compactly (just ints, very small!)
         let encoder = JSONEncoder()
         if let data = try? encoder.encode(sessions) {
             try? data.write(to: fileURL, options: .atomic)

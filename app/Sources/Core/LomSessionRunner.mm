@@ -1,5 +1,5 @@
 #import <Foundation/Foundation.h>
-#include "Qwen4SessionRunner.h"
+#include "LomSessionRunner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,9 +18,10 @@
 
 namespace {
 
-static constexpr size_t kRingCap  = 16384; // power of 2
-static constexpr size_t kRingMask = kRingCap - 1;
+static constexpr size_t kRingCap            = 16384; // power of 2
+static constexpr size_t kRingMask           = kRingCap - 1;
 static constexpr size_t kMaxVisCacheEntries = 24;
+static constexpr double kRefDramCeilingGBs  = 356.23; // Apple M1 Max raw DRAM read ceiling reference
 
 struct RingEntry {
     int32_t token_id;
@@ -71,6 +72,7 @@ enum class CmdType {
 struct RunnerCmd {
     CmdType type = CmdType::None;
     // Load
+    std::string arch;
     std::string model_dir;
     std::string tokenizer_dir;
     std::string shader_path;
@@ -81,7 +83,7 @@ struct RunnerCmd {
     int32_t gen_id = 0;
     std::vector<OwnedChatMessage> messages;
     std::vector<OwnedAttachImage> images;
-    Qwen4GenParams params{};
+    LomGenParams params{};
     // Benchmark
     int32_t bench_warmup = 10;
     int32_t bench_iters  = 100;
@@ -114,27 +116,12 @@ static bool multimodal_prefix_matches(
     return cached_imgs == tgt_prefix;
 }
 
-static bool probe_vision_binary(const std::string& model_dir) {
-    if (model_dir.empty()) return false;
-    std::vector<std::string> cands;
-    cands.push_back(model_dir + "/qwen4_vision.bin");
-    size_t slash = model_dir.find_last_of('/');
-    if (slash != std::string::npos) {
-        std::string parent = model_dir.substr(0, slash);
-        cands.push_back(parent + "/Qwen4-35B-A3B-metal/qwen4_vision.bin");
-        cands.push_back(parent + "/qwen4_vision.bin");
-    }
-    for (const auto& p : cands) {
-        if (access(p.c_str(), R_OK) == 0) return true;
-    }
-    return false;
-}
-
 } // namespace
 
-struct Qwen4SessionRunner {
-    Qwen4Engine*    eng = nullptr;
-    Qwen4Tokenizer* tok = nullptr;
+struct LomSessionRunner {
+    LomEngine*    eng = nullptr;
+    LomTokenizer* tok = nullptr;
+    LomModelInfo  eng_info{};
 
     // Dedicated P-core worker thread
     pthread_t               worker{};
@@ -152,11 +139,11 @@ struct Qwen4SessionRunner {
     std::atomic<int32_t>  done_gen_id{0};
     std::atomic<int32_t>  done_cancelled{0};
 
-    // UI-thread-only UTF-8 incremental decoders (touched exclusively inside qwen4_runner_drain!)
-    Qwen4UTF8Stream* think_utf8 = nullptr;
-    Qwen4UTF8Stream* content_utf8 = nullptr;
-    int32_t          drain_gen_id = 0;
-    bool             drain_in_thinking = false;
+    // UI-thread-only UTF-8 incremental decoders (touched exclusively inside lom_runner_drain!)
+    LomUTF8Stream* think_utf8 = nullptr;
+    LomUTF8Stream* content_utf8 = nullptr;
+    int32_t        drain_gen_id = 0;
+    bool           drain_in_thinking = false;
     std::atomic<int32_t> gen_starts_thinking{0};
 
     // Prefix cache state (touched only on worker thread)
@@ -175,9 +162,9 @@ struct Qwen4SessionRunner {
     alignas(64) volatile uint32_t cancel_flag = 0;
 
     // Telemetry (protected by lightweight mutex for string/struct reads; hot counters mirrored atomically)
-    std::mutex         tel_mtx;
-    Qwen4LiveTelemetry tel{};
-    std::atomic<int32_t>  hot_state{QWEN4_RUNNER_UNLOADED};
+    std::mutex            tel_mtx;
+    LomLiveTelemetry      tel{};
+    std::atomic<int32_t>  hot_state{LOM_RUNNER_UNLOADED};
     std::atomic<int32_t>  hot_gen_tokens{0};
     std::atomic<int32_t>  hot_think_tokens{0};
     std::atomic<int32_t>  hot_is_thinking{0};
@@ -187,9 +174,9 @@ struct Qwen4SessionRunner {
     std::atomic<int32_t>  hot_seq_pos{0};
 
     // Last hardware benchmark result
-    std::mutex       bench_mtx;
-    bool             has_bench = false;
-    Qwen4BenchResult last_bench{};
+    std::mutex     bench_mtx;
+    bool           has_bench = false;
+    LomBenchResult last_bench{};
 
     static uint64_t f64_to_bits(double v) {
         uint64_t u; memcpy(&u, &v, sizeof(u)); return u;
@@ -198,7 +185,7 @@ struct Qwen4SessionRunner {
         double v; memcpy(&v, &u, sizeof(v)); return v;
     }
 
-    void set_state(Qwen4RunnerState s) {
+    void set_state(LomRunnerState s) {
         hot_state.store((int32_t)s, std::memory_order_release);
         std::lock_guard<std::mutex> lk(tel_mtx);
         tel.state = (int32_t)s;
@@ -211,9 +198,9 @@ struct Qwen4SessionRunner {
     }
 
     void set_error(const char* msg) {
-        hot_state.store(QWEN4_RUNNER_ERROR, std::memory_order_release);
+        hot_state.store(LOM_RUNNER_ERROR, std::memory_order_release);
         std::lock_guard<std::mutex> lk(tel_mtx);
-        tel.state = QWEN4_RUNNER_ERROR;
+        tel.state = LOM_RUNNER_ERROR;
         snprintf(tel.error_msg, sizeof(tel.error_msg), "%s", msg ? msg : "Unknown error");
     }
 
@@ -224,7 +211,7 @@ struct Qwen4SessionRunner {
             snap_tokens[s].clear();
             snap_img_keys[s].clear();
             snap_valid[s] = false;
-            if (eng) qwen4_clear_state_slot(eng, s);
+            if (eng) lom_clear_state_slot(eng, s);
         }
     }
 
@@ -232,31 +219,41 @@ struct Qwen4SessionRunner {
         @autoreleasepool {
             id<NSObject> activity = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
-                                  reason:@"Qwen4 Metal Model Loading"];
-            set_state(QWEN4_RUNNER_LOADING);
-            set_load_progress(0.01f, "Loading native Qwen4 BPE tokenizer...");
+                                  reason:@"LOM Metal Model Loading"];
+            set_state(LOM_RUNNER_LOADING);
+            set_load_progress(0.01f, "Detecting model architecture & loading tokenizer...");
 
             // Destroy old instances cleanly
             clear_snapshots();
             vis_cache.clear();
             vis_cache_order.clear();
             vision_avail.store(0, std::memory_order_release);
-            if (eng) { qwen4_destroy(eng); eng = nullptr; }
-            if (tok) { qwen4_tok_destroy(tok); tok = nullptr; }
+            if (eng) { lom_destroy(eng); eng = nullptr; }
+            if (tok) { lom_tok_destroy(tok); tok = nullptr; }
+            memset(&eng_info, 0, sizeof(eng_info));
 
-            tok = qwen4_tok_create(cmd.tokenizer_dir.c_str());
+            std::string arch = cmd.arch;
+            if (arch.empty()) {
+                char detected[32] = {0};
+                if (lom_detect_arch(cmd.model_dir.c_str(), detected, (int)sizeof(detected))) {
+                    arch = detected;
+                }
+            }
+
+            tok = lom_tok_create(arch.empty() ? nullptr : arch.c_str(), cmd.tokenizer_dir.c_str());
             if (!tok) {
-                set_error("Failed to load Qwen4 tokenizer (tiktoken.model / tokenizer_config.json)");
+                set_error("Failed to load native tokenizer (check tokenizer directory)");
                 [[NSProcessInfo processInfo] endActivity:activity];
                 return;
             }
 
             auto prog_cb = [](float p, const char* stage, void* ctx) {
-                auto* self = (Qwen4SessionRunner*)ctx;
+                auto* self = (LomSessionRunner*)ctx;
                 self->set_load_progress(p, stage);
             };
 
-            eng = qwen4_create_ex(
+            eng = lom_create_ex(
+                arch.empty() ? nullptr : arch.c_str(),
                 cmd.model_dir.c_str(),
                 cmd.shader_path.c_str(),
                 cmd.max_seq_len,
@@ -266,12 +263,13 @@ struct Qwen4SessionRunner {
                 this
             );
             if (!eng) {
-                set_error("Failed to initialize Metal inference engine (check manifest.json & weights)");
+                set_error("Failed to initialize LOM Metal engine (check manifest.json & weights)");
                 [[NSProcessInfo processInfo] endActivity:activity];
                 return;
             }
 
-            bool vis_ok = probe_vision_binary(cmd.model_dir);
+            lom_get_model_info(eng, &eng_info);
+            bool vis_ok = lom_probe_vision_available(eng_info.arch, cmd.model_dir.c_str()) != 0;
             vision_avail.store(vis_ok ? 1 : 0, std::memory_order_release);
 
             {
@@ -279,32 +277,37 @@ struct Qwen4SessionRunner {
                 tel.error_msg[0] = '\0';
                 tel.load_progress = 1.0f;
                 snprintf(tel.load_stage, sizeof(tel.load_stage), "Ready");
-                qwen4_get_device_name(eng, tel.device_name, (int)sizeof(tel.device_name));
+                lom_get_device_name(eng, tel.device_name, (int)sizeof(tel.device_name));
                 snprintf(tel.model_dir, sizeof(tel.model_dir), "%s", cmd.model_dir.c_str());
-                tel.max_seq = qwen4_get_max_seq(eng);
-                tel.seq_pos = 0;
-                tel.gpu_alloc_gb = (double)qwen4_get_gpu_allocated_bytes(eng) / 1e9;
-                tel.gpu_max_gb   = (double)qwen4_get_gpu_recommended_max_bytes(eng) / 1e9;
-                tel.vision_available = vis_ok ? 1 : 0;
-                tel.encoding_images  = 0;
-                tel.vision_encode_ms = 0.0;
+                snprintf(tel.model_arch, sizeof(tel.model_arch), "%s", eng_info.arch);
+                snprintf(tel.model_display_name, sizeof(tel.model_display_name), "%s", eng_info.display_name);
+                snprintf(tel.quant_desc, sizeof(tel.quant_desc), "%s", eng_info.quant_desc);
+                tel.capabilities            = eng_info.capabilities;
+                tel.active_bytes_per_tok_gb = eng_info.active_bytes_per_tok_gb;
+                tel.max_seq                 = lom_get_max_seq(eng);
+                tel.seq_pos                 = 0;
+                tel.gpu_alloc_gb            = (double)lom_get_gpu_allocated_bytes(eng) / 1e9;
+                tel.gpu_max_gb              = (double)lom_get_gpu_recommended_max_bytes(eng) / 1e9;
+                tel.vision_available        = vis_ok ? 1 : 0;
+                tel.encoding_images         = 0;
+                tel.vision_encode_ms        = 0.0;
             }
             hot_seq_pos.store(0, std::memory_order_release);
-            set_state(QWEN4_RUNNER_READY);
+            set_state(LOM_RUNNER_READY);
             [[NSProcessInfo processInfo] endActivity:activity];
         }
     }
 
     void handle_reset() {
         if (!eng) return;
-        qwen4_reset(eng);
+        lom_reset(eng);
         live_tokens.clear();
         live_img_keys.clear();
         // Keep slot 0 (system prompt cache) valid; clear turn slot 1
         snap_tokens[1].clear();
         snap_img_keys[1].clear();
         snap_valid[1] = false;
-        qwen4_clear_state_slot(eng, 1);
+        lom_clear_state_slot(eng, 1);
         hot_seq_pos.store(0, std::memory_order_release);
         std::lock_guard<std::mutex> lk(tel_mtx);
         tel.seq_pos = 0;
@@ -316,25 +319,26 @@ struct Qwen4SessionRunner {
         @autoreleasepool {
             id<NSObject> activity = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
-                                  reason:@"Qwen4 Metal Hardware Benchmark"];
-            set_state(QWEN4_RUNNER_BENCH);
+                                  reason:@"LOM Hardware Benchmark"];
+            set_state(LOM_RUNNER_BENCH);
             // Save current conversation state into slot 3 so benchmark does not lose chat cache!
             bool saved_live = false;
             std::vector<int32_t> saved_live_toks;
             std::vector<ImgKeySpan> saved_live_imgs;
-            if (!live_tokens.empty()) {
-                qwen4_save_state(eng, 3);
-                saved_live_toks = live_tokens;
-                saved_live_imgs = live_img_keys;
-                saved_live = true;
+            if (!live_tokens.empty() && (eng_info.capabilities & LOM_CAP_STATE_SNAPSHOT)) {
+                if (lom_save_state(eng, 3) == 0) {
+                    saved_live_toks = live_tokens;
+                    saved_live_imgs = live_img_keys;
+                    saved_live = true;
+                }
             }
 
-            Qwen4BenchResult res{};
-            qwen4_run_quick_bench(eng, cmd.bench_warmup, cmd.bench_iters, &res);
+            LomBenchResult res{};
+            lom_run_quick_bench(eng, cmd.bench_warmup, cmd.bench_iters, &res);
 
             if (saved_live) {
-                qwen4_restore_state(eng, 3);
-                qwen4_clear_state_slot(eng, 3);
+                lom_restore_state(eng, 3);
+                lom_clear_state_slot(eng, 3);
                 live_tokens   = std::move(saved_live_toks);
                 live_img_keys = std::move(saved_live_imgs);
             } else {
@@ -347,8 +351,8 @@ struct Qwen4SessionRunner {
                 last_bench = res;
                 has_bench = true;
             }
-            hot_seq_pos.store(qwen4_get_seq_pos(eng), std::memory_order_release);
-            set_state(QWEN4_RUNNER_READY);
+            hot_seq_pos.store(lom_get_seq_pos(eng), std::memory_order_release);
+            set_state(LOM_RUNNER_READY);
             [[NSProcessInfo processInfo] endActivity:activity];
         }
     }
@@ -362,14 +366,19 @@ struct Qwen4SessionRunner {
         @autoreleasepool {
             id<NSObject> activity = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
-                                  reason:@"Qwen4 Metal Token Generation"];
+                                  reason:@"LOM Metal Token Generation"];
 
             __atomic_store_n(&cancel_flag, 0u, __ATOMIC_RELEASE);
-            qwen4_clear_cancel(eng);
+            lom_clear_cancel(eng);
+
+            const char* arch = eng_info.arch[0] ? eng_info.arch : nullptr;
+            const bool can_snapshot = (eng_info.capabilities & LOM_CAP_STATE_SNAPSHOT) != 0;
+            const bool can_mtp      = (eng_info.capabilities & LOM_CAP_MTP) != 0;
+            const int32_t eff_mtp_k = can_mtp ? cmd.params.mtp_k : 0;
 
             // 1. Organize per-message images & compute exact visual token grids (instant CPU math)
             const int32_t n_msgs = (int32_t)cmd.messages.size();
-            const bool has_any_images = !cmd.images.empty();
+            const bool has_any_images = !cmd.images.empty() && ((eng_info.capabilities & LOM_CAP_VISION) != 0);
             std::vector<std::vector<int32_t>> msg_img_indices((size_t)n_msgs);
             std::vector<std::vector<int32_t>> msg_img_counts((size_t)n_msgs);
             std::vector<int32_t> img_grid_h(cmd.images.size(), 0);
@@ -383,7 +392,7 @@ struct Qwen4SessionRunner {
                     const auto& im = cmd.images[k];
                     if (im.message_index < 0 || im.message_index >= n_msgs) continue;
                     int gh = 0, gw = 0, nt = 0;
-                    qwen4_vision_calc_grid(im.width, im.height, im.max_pixels, &gh, &gw, &nt);
+                    lom_vision_calc_grid(arch, im.width, im.height, im.max_pixels, &gh, &gw, &nt);
                     if (nt <= 0) continue;
                     img_grid_h[k] = gh;
                     img_grid_w[k] = gw;
@@ -400,14 +409,14 @@ struct Qwen4SessionRunner {
                 }
             }
 
-            // Encode full chat prompt using exact native Qwen4ChatEncoder
-            std::vector<Qwen4ChatMessageC> cmsgs;
+            // Encode full chat prompt using native architecture-matched chat template
+            std::vector<LomChatMessageC> cmsgs;
             cmsgs.reserve(cmd.messages.size());
             std::vector<const int32_t*> c_img_counts_ptrs(cmd.messages.size(), nullptr);
             std::vector<int32_t> c_img_n(cmd.messages.size(), 0);
             for (size_t i = 0; i < cmd.messages.size(); i++) {
                 const auto& m = cmd.messages[i];
-                Qwen4ChatMessageC cm{};
+                LomChatMessageC cm{};
                 cm.role = m.role.c_str();
                 cm.content = m.content.c_str();
                 cm.reasoning_content = m.reasoning.empty() ? nullptr : m.reasoning.c_str();
@@ -423,7 +432,7 @@ struct Qwen4SessionRunner {
 
             int32_t* raw_ids = nullptr;
             std::vector<int32_t> img_offsets(ordered_img_indices.size(), -1);
-            int32_t n_target = qwen4_tok_apply_chat_template_mm(
+            int32_t n_target = lom_tok_apply_chat_template_mm(
                 tok, cmsgs.data(), (int32_t)cmsgs.size(),
                 ordered_img_indices.empty() ? nullptr : c_img_counts_ptrs.data(),
                 ordered_img_indices.empty() ? nullptr : c_img_n.data(),
@@ -432,15 +441,15 @@ struct Qwen4SessionRunner {
                 ordered_img_indices.empty() ? nullptr : img_offsets.data()
             );
             if (n_target <= 0 || !raw_ids) {
-                if (raw_ids) qwen4_tok_free_ids(raw_ids);
+                if (raw_ids) lom_tok_free_ids(raw_ids);
                 done_cancelled.store(0, std::memory_order_release);
                 done_gen_id.store(cmd.gen_id, std::memory_order_release);
-                set_state(QWEN4_RUNNER_READY);
+                set_state(LOM_RUNNER_READY);
                 [[NSProcessInfo processInfo] endActivity:activity];
                 return;
             }
             std::vector<int32_t> target(raw_ids, raw_ids + n_target);
-            qwen4_tok_free_ids(raw_ids);
+            lom_tok_free_ids(raw_ids);
 
             std::vector<ImgKeySpan> target_img_keys;
             target_img_keys.reserve(ordered_img_indices.size());
@@ -452,11 +461,10 @@ struct Qwen4SessionRunner {
             }
 
             // Context window guard: keep room for generation (never slice mid-image!)
-            int32_t max_seq = qwen4_get_max_seq(eng);
+            int32_t max_seq = lom_get_max_seq(eng);
             if ((int32_t)target.size() >= max_seq - 16) {
                 size_t keep = (size_t)std::max(64, max_seq - 256);
                 size_t trim = target.size() - keep;
-                // Advance trim past any image span it would split
                 for (const auto& sp : target_img_keys) {
                     if ((size_t)sp.token_offset < trim && (size_t)(sp.token_offset + sp.n_tokens) > trim) {
                         trim = (size_t)(sp.token_offset + sp.n_tokens);
@@ -483,82 +491,86 @@ struct Qwen4SessionRunner {
             }
 
             // 2. Smart Multimodal Prefix Cache Selection (Zero Re-Prefill & Zero Re-Encode on Multi-Turn & Regenerate!)
-            set_state(QWEN4_RUNNER_PREFILL);
+            set_state(LOM_RUNNER_PREFILL);
             size_t cache_hit = 0;
 
-            if (cmd.params.mtp_k == 0) {
-                // Check live state first (0 ms cost!)
+            if (eff_mtp_k == 0) {
                 bool live_matches = multimodal_prefix_matches(live_tokens, live_img_keys, target, target_img_keys);
                 if (live_matches) {
                     cache_hit = live_tokens.size();
                 } else {
-                    // Check saved snapshots (slot 1 = pre-last-turn, slot 0 = system prompt prefix)
                     int best_slot = -1;
                     size_t best_len = 0;
-                    for (int s = 0; s < 2; s++) {
-                        if (snap_valid[s] &&
-                            multimodal_prefix_matches(snap_tokens[s], snap_img_keys[s], target, target_img_keys)) {
-                            if (snap_tokens[s].size() > best_len) {
-                                best_len = snap_tokens[s].size();
-                                best_slot = s;
+                    if (can_snapshot) {
+                        for (int s = 0; s < 2; s++) {
+                            if (snap_valid[s] &&
+                                multimodal_prefix_matches(snap_tokens[s], snap_img_keys[s], target, target_img_keys)) {
+                                if (snap_tokens[s].size() > best_len) {
+                                    best_len = snap_tokens[s].size();
+                                    best_slot = s;
+                                }
                             }
                         }
                     }
                     if (best_slot >= 0) {
-                        qwen4_restore_state(eng, best_slot);
+                        lom_restore_state(eng, best_slot);
                         live_tokens   = snap_tokens[best_slot];
                         live_img_keys = snap_img_keys[best_slot];
                         cache_hit = best_len;
                     } else {
-                        qwen4_reset(eng);
+                        lom_reset(eng);
                         live_tokens.clear();
                         live_img_keys.clear();
                         cache_hit = 0;
                     }
                 }
 
-                // If starting fresh (cache_hit == 0) and we have system header tokens, cache system prefix into slot 0!
-                if (cache_hit == 0 && target.size() > 24) {
-                    int32_t im_end   = qwen4_tok_eos_id(tok);
-                    int32_t im_start = qwen4_tok_im_start_id(tok);
-                    size_t sys_end = 0;
-                    int n_sys_turns = 1;
-                    for (const auto& m : cmd.messages) {
-                        if (m.role == "system" || m.role == "developer") n_sys_turns++;
-                        else break;
-                    }
-                    int seen_ends = 0;
-                    for (size_t i = 0; i + 2 < target.size(); i++) {
-                        if (target[i] == im_end && target[i + 2] == im_start) {
-                            seen_ends++;
-                            if (seen_ends == n_sys_turns) {
-                                sys_end = i + 2;
-                                break;
+                // Cache system prefix into slot 0 when starting fresh
+                if (can_snapshot && cache_hit == 0 && target.size() > 24) {
+                    int32_t im_end   = lom_tok_eos_id(tok);
+                    int32_t im_start = lom_tok_im_start_id(tok);
+                    if (im_end >= 0 && im_start >= 0) {
+                        size_t sys_end = 0;
+                        int n_sys_turns = 1;
+                        for (const auto& m : cmd.messages) {
+                            if (m.role == "system" || m.role == "developer") n_sys_turns++;
+                            else break;
+                        }
+                        int seen_ends = 0;
+                        for (size_t i = 0; i + 2 < target.size(); i++) {
+                            if (target[i] == im_end && target[i + 2] == im_start) {
+                                seen_ends++;
+                                if (seen_ends == n_sys_turns) {
+                                    sys_end = i + 2;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (sys_end >= 8 && sys_end + 4 < target.size()) {
-                        qwen4_prefill(eng, target.data(), (int)sys_end);
-                        live_tokens.assign(target.begin(), target.begin() + (ptrdiff_t)sys_end);
-                        live_img_keys.clear();
-                        qwen4_save_state(eng, 0);
-                        snap_tokens[0]   = live_tokens;
-                        snap_img_keys[0].clear();
-                        snap_valid[0]    = true;
-                        cache_hit = 0;
+                        if (sys_end >= 8 && sys_end + 4 < target.size()) {
+                            lom_prefill(eng, target.data(), (int)sys_end);
+                            live_tokens.assign(target.begin(), target.begin() + (ptrdiff_t)sys_end);
+                            live_img_keys.clear();
+                            if (lom_save_state(eng, 0) == 0) {
+                                snap_tokens[0] = live_tokens;
+                                snap_img_keys[0].clear();
+                                snap_valid[0]  = true;
+                            }
+                            cache_hit = 0;
+                        }
                     }
                 }
 
                 // Save pre-delta state into slot 1 for instant Regenerate / Edit-last-message!
-                if (!live_tokens.empty() && live_tokens.size() < target.size()) {
-                    qwen4_save_state(eng, 1);
-                    snap_tokens[1]   = live_tokens;
-                    snap_img_keys[1] = live_img_keys;
-                    snap_valid[1]    = true;
+                if (can_snapshot && !live_tokens.empty() && live_tokens.size() < target.size()) {
+                    if (lom_save_state(eng, 1) == 0) {
+                        snap_tokens[1]   = live_tokens;
+                        snap_img_keys[1] = live_img_keys;
+                        snap_valid[1]    = true;
+                    }
                 }
             } else {
-                // MTP speculative decode requires full prompt H history
-                qwen4_reset(eng);
+                // MTP speculative decode requires full prompt hidden-state history
+                lom_reset(eng);
                 live_tokens.clear();
                 live_img_keys.clear();
                 cache_hit = 0;
@@ -569,9 +581,10 @@ struct Qwen4SessionRunner {
             int n_delta = (int)(target.size() - delta_start);
 
             // 2b. Encode ONLY uncached delta images on Metal Vision Encoder (with worker embedding cache!)
-            std::vector<Qwen4VisionSpan> delta_spans;
+            std::vector<LomVisionSpan> delta_spans;
             std::vector<ImgKeySpan> delta_img_keys;
             double vis_ms_total = 0.0;
+            const size_t vis_hidden = (size_t)std::max<int32_t>(1, eng_info.hidden_size);
 
             if (!ordered_img_indices.empty()) {
                 std::vector<size_t> delta_j;
@@ -604,29 +617,28 @@ struct Qwen4SessionRunner {
                         const auto& im = cmd.images[(size_t)k];
                         auto it = vis_cache.find(im.cache_key);
                         if (it == vis_cache.end()) {
-                            if (!qwen4_has_vision(eng)) {
-                                if (qwen4_load_vision(eng, nullptr) != 0) {
+                            if (!lom_has_vision(eng)) {
+                                if (lom_load_vision(eng, nullptr) != 0) {
                                     vision_ok = false;
                                     break;
                                 }
                                 vision_avail.store(1, std::memory_order_release);
                             }
-                            Qwen4ImageInput qin{};
-                            qin.rgb_data   = im.rgb.data();
-                            qin.width      = im.width;
-                            qin.height     = im.height;
-                            qin.max_pixels = im.max_pixels;
+                            LomImageInput lin{};
+                            lin.rgb_data   = im.rgb.data();
+                            lin.width      = im.width;
+                            lin.height     = im.height;
+                            lin.max_pixels = im.max_pixels;
                             CachedVisEmbed entry{};
                             int gh = 0, gw = 0;
-                            entry.embeds.resize((size_t)img_n_toks[(size_t)k] * 2048u);
-                            int got = qwen4_encode_image(eng, &qin, &gh, &gw, entry.embeds.data(), img_n_toks[(size_t)k]);
+                            entry.embeds.resize((size_t)img_n_toks[(size_t)k] * vis_hidden);
+                            int got = lom_encode_image(eng, &lin, &gh, &gw, entry.embeds.data(), img_n_toks[(size_t)k]);
                             if (got != img_n_toks[(size_t)k]) {
                                 vision_ok = false;
                                 break;
                             }
                             entry.grid_h = gh;
                             entry.grid_w = gw;
-                            // Evict oldest cache entry if full
                             if (vis_cache.size() >= kMaxVisCacheEntries && !vis_cache_order.empty()) {
                                 vis_cache.erase(vis_cache_order.front());
                                 vis_cache_order.pop_front();
@@ -635,7 +647,7 @@ struct Qwen4SessionRunner {
                             vis_cache_order.push_back(im.cache_key);
                             it = ins.first;
                         }
-                        Qwen4VisionSpan sp{};
+                        LomVisionSpan sp{};
                         sp.token_offset = img_offsets[j] - (int32_t)delta_start;
                         sp.grid_h       = it->second.grid_h;
                         sp.grid_w       = it->second.grid_w;
@@ -654,14 +666,15 @@ struct Qwen4SessionRunner {
                     if (!vision_ok) {
                         done_cancelled.store(__atomic_load_n(&cancel_flag, __ATOMIC_ACQUIRE) ? 1 : 0, std::memory_order_release);
                         done_gen_id.store(cmd.gen_id, std::memory_order_release);
-                        set_state(QWEN4_RUNNER_READY);
+                        set_state(LOM_RUNNER_READY);
                         [[NSProcessInfo processInfo] endActivity:activity];
                         return;
                     }
                 }
             }
 
-            bool starts_thinking = (strcmp(cmd.params.reasoning_effort, "off") != 0);
+            const bool supports_reasoning = (eng_info.capabilities & LOM_CAP_REASONING_EFFORT) != 0;
+            bool starts_thinking = supports_reasoning && (strcmp(cmd.params.reasoning_effort, "off") != 0);
             gen_starts_thinking.store(starts_thinking ? 1 : 0, std::memory_order_release);
 
             hot_gen_tokens.store(0, std::memory_order_release);
@@ -672,7 +685,7 @@ struct Qwen4SessionRunner {
             hot_think_sec_bits.store(f64_to_bits(0.0), std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(tel_mtx);
-                tel.generation_id = cmd.gen_id;
+                tel.generation_id    = cmd.gen_id;
                 tel.cache_hit_tokens = (int32_t)cache_hit;
                 tel.prefilled_tokens = n_delta;
                 tel.generated_tokens = 0;
@@ -684,12 +697,13 @@ struct Qwen4SessionRunner {
 
             // 3. Zero-overhead streaming generation on dedicated P-core!
             struct StreamCtx {
-                Qwen4SessionRunner* self;
+                LomSessionRunner* self;
                 int32_t  gen_id;
                 int32_t  think_start_id;
                 int32_t  think_end_id;
                 int32_t  eos_id;
                 int32_t  eot_id;
+                double   active_bytes_per_tok_gb;
                 bool     in_thinking;
                 double   t_decode_start;
                 double   t_think_start;
@@ -697,13 +711,14 @@ struct Qwen4SessionRunner {
                 int32_t  n_think;
                 std::vector<int32_t> emitted;
             } sctx{};
-            sctx.self           = this;
-            sctx.gen_id         = cmd.gen_id;
-            sctx.think_start_id = qwen4_tok_think_start_id(tok);
-            sctx.think_end_id   = qwen4_tok_think_end_id(tok);
-            sctx.eos_id         = qwen4_tok_eos_id(tok);
-            sctx.eot_id         = qwen4_tok_eot_id(tok);
-            sctx.in_thinking    = starts_thinking;
+            sctx.self                    = this;
+            sctx.gen_id                  = cmd.gen_id;
+            sctx.think_start_id          = lom_tok_think_start_id(tok);
+            sctx.think_end_id            = lom_tok_think_end_id(tok);
+            sctx.eos_id                  = lom_tok_eos_id(tok);
+            sctx.eot_id                  = lom_tok_eot_id(tok);
+            sctx.active_bytes_per_tok_gb = eng_info.active_bytes_per_tok_gb;
+            sctx.in_thinking             = starts_thinking;
             sctx.emitted.reserve((size_t)std::max(64, cmd.params.max_new_tokens));
 
             auto tok_cb = [](int token_id, double elapsed_sec, int is_first, void* vctx) {
@@ -715,15 +730,15 @@ struct Qwen4SessionRunner {
                 if (is_first) {
                     c->t_decode_start = elapsed_sec;
                     c->t_think_start  = elapsed_sec;
-                    s->hot_state.store(QWEN4_RUNNER_DECODING, std::memory_order_release);
+                    s->hot_state.store(LOM_RUNNER_DECODING, std::memory_order_release);
                 }
 
                 // Track thinking state with zero allocations
-                if (token_id == c->think_start_id) {
+                if (c->think_start_id >= 0 && token_id == c->think_start_id) {
                     c->in_thinking = true;
                     c->t_think_start = elapsed_sec;
                     s->hot_is_thinking.store(1, std::memory_order_release);
-                } else if (token_id == c->think_end_id) {
+                } else if (c->think_end_id >= 0 && token_id == c->think_end_id) {
                     c->in_thinking = false;
                     s->hot_is_thinking.store(0, std::memory_order_release);
                     s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
@@ -748,30 +763,34 @@ struct Qwen4SessionRunner {
                     if (dec_dt > 1e-4) {
                         double tps = (double)(c->n_emitted - 1) / dec_dt;
                         s->hot_wall_tps_bits.store(f64_to_bits(tps), std::memory_order_release);
-                        s->hot_bw_bits.store(f64_to_bits(2.031 * tps), std::memory_order_release);
+                        s->hot_bw_bits.store(f64_to_bits(c->active_bytes_per_tok_gb * tps), std::memory_order_release);
                     }
                 }
             };
 
-            int stop_ids[2] = { qwen4_tok_eos_id(tok), qwen4_tok_eot_id(tok) };
-            int pos_before = qwen4_get_seq_pos(eng);
-            Qwen4StreamStats st{};
+            int stop_ids[2];
+            int n_stop = 0;
+            if (sctx.eos_id >= 0) stop_ids[n_stop++] = sctx.eos_id;
+            if (sctx.eot_id >= 0 && sctx.eot_id != sctx.eos_id) stop_ids[n_stop++] = sctx.eot_id;
 
-            qwen4_generate_stream_mm(
+            int pos_before = lom_get_seq_pos(eng);
+            LomStreamStats st{};
+
+            lom_generate_stream_mm(
                 eng, delta_ptr, n_delta,
                 delta_spans.empty() ? nullptr : delta_spans.data(),
                 (int)delta_spans.size(),
                 cmd.params.max_new_tokens,
                 cmd.params.temperature, cmd.params.top_p, cmd.params.top_k, cmd.params.seed,
-                cmd.params.mtp_k,
-                stop_ids, 2,
+                eff_mtp_k,
+                stop_ids, n_stop,
                 &cancel_flag,
                 tok_cb, &sctx,
                 &st
             );
 
             // 4. Sync exact live_tokens & live_img_keys to GPU seq_pos (for 100% cache hit on Turn N+1!)
-            int pos_after = qwen4_get_seq_pos(eng);
+            int pos_after = lom_get_seq_pos(eng);
             int actual_pre = st.prefill_tokens;
             if (actual_pre > 0) {
                 live_tokens.insert(live_tokens.end(), delta_ptr, delta_ptr + actual_pre);
@@ -787,7 +806,6 @@ struct Qwen4SessionRunner {
                 live_tokens.insert(live_tokens.end(), sctx.emitted.begin(), sctx.emitted.begin() + n_dec_in_kv);
             }
             if ((int)live_tokens.size() != pos_after) {
-                // Safety fallback: never allow live_tokens drift
                 live_tokens.clear();
                 live_img_keys.clear();
             }
@@ -798,7 +816,7 @@ struct Qwen4SessionRunner {
             double gpu_tps  = (st.decode_gpu_sec > 1e-6 && st.decode_tokens > 1) ? ((double)(st.decode_tokens - 1) / st.decode_gpu_sec) : wall_tps;
             double overhead = (st.decode_gpu_sec > 1e-6 && st.decode_sec > 1e-6)
                 ? (100.0 * (st.decode_sec - st.decode_gpu_sec) / st.decode_gpu_sec) : 0.0;
-            double bw_gbs   = 2.031 * wall_tps;
+            double bw_gbs   = eng_info.active_bytes_per_tok_gb * wall_tps;
 
             hot_wall_tps_bits.store(f64_to_bits(wall_tps), std::memory_order_release);
             hot_bw_bits.store(f64_to_bits(bw_gbs), std::memory_order_release);
@@ -813,17 +831,17 @@ struct Qwen4SessionRunner {
                 tel.decode_gpu_tps    = gpu_tps;
                 tel.host_overhead_pct = overhead;
                 tel.eff_bw_gbs        = bw_gbs;
-                tel.pct_hw_ceiling    = 100.0 * bw_gbs / 356.23;
+                tel.pct_hw_ceiling    = 100.0 * bw_gbs / kRefDramCeilingGBs;
                 tel.cache_hit_tokens  = (int32_t)cache_hit;
                 tel.prefilled_tokens  = st.prefill_tokens;
                 tel.generated_tokens  = st.decode_tokens;
                 tel.seq_pos           = pos_after;
-                tel.max_seq           = qwen4_get_max_seq(eng);
+                tel.max_seq           = lom_get_max_seq(eng);
                 tel.cpu_fallbacks     = st.cpu_fallbacks;
                 tel.mtp_accepted      = st.mtp_accepted;
                 tel.mtp_drafted       = st.mtp_drafted;
-                tel.gpu_alloc_gb      = (double)qwen4_get_gpu_allocated_bytes(eng) / 1e9;
-                tel.gpu_max_gb        = (double)qwen4_get_gpu_recommended_max_bytes(eng) / 1e9;
+                tel.gpu_alloc_gb      = (double)lom_get_gpu_allocated_bytes(eng) / 1e9;
+                tel.gpu_max_gb        = (double)lom_get_gpu_recommended_max_bytes(eng) / 1e9;
                 tel.is_thinking       = 0;
                 tel.thinking_tokens   = sctx.n_think;
                 tel.thinking_sec      = bits_to_f64(hot_think_sec_bits.load(std::memory_order_acquire));
@@ -831,16 +849,16 @@ struct Qwen4SessionRunner {
 
             done_cancelled.store(st.stopped_by_cancel, std::memory_order_release);
             done_gen_id.store(cmd.gen_id, std::memory_order_release);
-            set_state(QWEN4_RUNNER_READY);
+            set_state(LOM_RUNNER_READY);
             [[NSProcessInfo processInfo] endActivity:activity];
         }
     }
 
     static void* worker_main(void* arg) {
-        auto* self = (Qwen4SessionRunner*)arg;
-        // Pin scheduling priority to Apple Silicon Firestorm P-cores!
+        auto* self = (LomSessionRunner*)arg;
+        // Pin scheduling priority to Apple Silicon P-cores!
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        pthread_setname_np("qwen4.metal.inference");
+        pthread_setname_np("lom.metal.inference");
 
         while (true) {
             RunnerCmd cmd;
@@ -862,23 +880,23 @@ struct Qwen4SessionRunner {
 
 extern "C" {
 
-Qwen4SessionRunner* qwen4_runner_create(void) {
-    auto* r = new Qwen4SessionRunner();
-    r->think_utf8   = qwen4_utf8_stream_create();
-    r->content_utf8 = qwen4_utf8_stream_create();
+LomSessionRunner* lom_runner_create(void) {
+    auto* r = new LomSessionRunner();
+    r->think_utf8   = lom_utf8_stream_create();
+    r->content_utf8 = lom_utf8_stream_create();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
-    if (pthread_create(&r->worker, &attr, &Qwen4SessionRunner::worker_main, r) == 0) {
+    if (pthread_create(&r->worker, &attr, &LomSessionRunner::worker_main, r) == 0) {
         r->worker_started = true;
     }
     pthread_attr_destroy(&attr);
     return r;
 }
 
-void qwen4_runner_destroy(Qwen4SessionRunner* r) {
+void lom_runner_destroy(LomSessionRunner* r) {
     if (!r) return;
-    qwen4_runner_cancel(r);
+    lom_runner_cancel(r);
     if (r->worker_started) {
         {
             std::lock_guard<std::mutex> lk(r->cmd_mtx);
@@ -889,15 +907,16 @@ void qwen4_runner_destroy(Qwen4SessionRunner* r) {
         r->cmd_cv.notify_one();
         pthread_join(r->worker, nullptr);
     }
-    if (r->eng) qwen4_destroy(r->eng);
-    if (r->tok) qwen4_tok_destroy(r->tok);
-    qwen4_utf8_stream_destroy(r->think_utf8);
-    qwen4_utf8_stream_destroy(r->content_utf8);
+    if (r->eng) lom_destroy(r->eng);
+    if (r->tok) lom_tok_destroy(r->tok);
+    lom_utf8_stream_destroy(r->think_utf8);
+    lom_utf8_stream_destroy(r->content_utf8);
     delete r;
 }
 
-void qwen4_runner_load_async(
-    Qwen4SessionRunner* r,
+void lom_runner_load_async(
+    LomSessionRunner* r,
+    const char* arch,
     const char* model_dir,
     const char* tokenizer_dir,
     const char* shader_path,
@@ -906,11 +925,12 @@ void qwen4_runner_load_async(
     int32_t warm_weights
 ) {
     if (!r) return;
-    qwen4_runner_cancel(r);
+    lom_runner_cancel(r);
     {
         std::lock_guard<std::mutex> lk(r->cmd_mtx);
         RunnerCmd cmd{};
         cmd.type          = CmdType::Load;
+        cmd.arch          = arch ? arch : "";
         cmd.model_dir     = model_dir ? model_dir : "";
         cmd.tokenizer_dir = tokenizer_dir ? tokenizer_dir : "";
         cmd.shader_path   = shader_path ? shader_path : "";
@@ -923,17 +943,17 @@ void qwen4_runner_load_async(
     r->cmd_cv.notify_one();
 }
 
-int32_t qwen4_runner_generate_async_mm(
-    Qwen4SessionRunner* r,
-    const Qwen4ChatMessageC* messages,
+int32_t lom_runner_generate_async_mm(
+    LomSessionRunner* r,
+    const LomChatMessageC* messages,
     int32_t n_messages,
-    const Qwen4AttachImageC* images,
+    const LomAttachImageC* images,
     int32_t n_images,
-    const Qwen4GenParams* params
+    const LomGenParams* params
 ) {
     if (!r || !messages || n_messages <= 0 || !params) return -1;
     int32_t st = r->hot_state.load(std::memory_order_acquire);
-    if (st != QWEN4_RUNNER_READY) return -1;
+    if (st != LOM_RUNNER_READY) return -1;
 
     int32_t gid = r->active_gen_id.fetch_add(1, std::memory_order_acq_rel) + 1;
     {
@@ -979,26 +999,26 @@ int32_t qwen4_runner_generate_async_mm(
     return gid;
 }
 
-int32_t qwen4_runner_generate_async(
-    Qwen4SessionRunner* r,
-    const Qwen4ChatMessageC* messages,
+int32_t lom_runner_generate_async(
+    LomSessionRunner* r,
+    const LomChatMessageC* messages,
     int32_t n_messages,
-    const Qwen4GenParams* params
+    const LomGenParams* params
 ) {
-    return qwen4_runner_generate_async_mm(r, messages, n_messages, nullptr, 0, params);
+    return lom_runner_generate_async_mm(r, messages, n_messages, nullptr, 0, params);
 }
 
-int qwen4_runner_vision_available(Qwen4SessionRunner* r) {
+int lom_runner_vision_available(LomSessionRunner* r) {
     return r ? r->vision_avail.load(std::memory_order_acquire) : 0;
 }
 
-void qwen4_runner_cancel(Qwen4SessionRunner* r) {
+void lom_runner_cancel(LomSessionRunner* r) {
     if (!r) return;
     __atomic_store_n(&r->cancel_flag, 1u, __ATOMIC_RELEASE);
-    if (r->eng) qwen4_request_cancel(r->eng);
+    if (r->eng) lom_request_cancel(r->eng);
 }
 
-void qwen4_runner_reset_async(Qwen4SessionRunner* r) {
+void lom_runner_reset_async(LomSessionRunner* r) {
     if (!r) return;
     {
         std::lock_guard<std::mutex> lk(r->cmd_mtx);
@@ -1010,9 +1030,9 @@ void qwen4_runner_reset_async(Qwen4SessionRunner* r) {
     r->cmd_cv.notify_one();
 }
 
-void qwen4_runner_benchmark_async(Qwen4SessionRunner* r, int32_t n_warmup, int32_t n_iters) {
+void lom_runner_benchmark_async(LomSessionRunner* r, int32_t n_warmup, int32_t n_iters) {
     if (!r) return;
-    if (r->hot_state.load(std::memory_order_acquire) != QWEN4_RUNNER_READY) return;
+    if (r->hot_state.load(std::memory_order_acquire) != LOM_RUNNER_READY) return;
     {
         std::lock_guard<std::mutex> lk(r->cmd_mtx);
         RunnerCmd cmd{};
@@ -1025,7 +1045,7 @@ void qwen4_runner_benchmark_async(Qwen4SessionRunner* r, int32_t n_warmup, int32
     r->cmd_cv.notify_one();
 }
 
-int qwen4_runner_get_last_bench(Qwen4SessionRunner* r, Qwen4BenchResult* out_bench) {
+int lom_runner_get_last_bench(LomSessionRunner* r, LomBenchResult* out_bench) {
     if (!r || !out_bench) return 0;
     std::lock_guard<std::mutex> lk(r->bench_mtx);
     if (!r->has_bench) return 0;
@@ -1033,7 +1053,7 @@ int qwen4_runner_get_last_bench(Qwen4SessionRunner* r, Qwen4BenchResult* out_ben
     return 1;
 }
 
-void qwen4_runner_drain(Qwen4SessionRunner* r, Qwen4DrainBatch* out) {
+void lom_runner_drain(LomSessionRunner* r, LomDrainBatch* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!r || !r->tok) return;
@@ -1045,8 +1065,8 @@ void qwen4_runner_drain(Qwen4SessionRunner* r, Qwen4DrainBatch* out) {
     if (r->drain_gen_id != cur_gid) {
         r->drain_gen_id = cur_gid;
         r->drain_in_thinking = (r->gen_starts_thinking.load(std::memory_order_acquire) != 0);
-        qwen4_utf8_stream_reset(r->think_utf8);
-        qwen4_utf8_stream_reset(r->content_utf8);
+        lom_utf8_stream_reset(r->think_utf8);
+        lom_utf8_stream_reset(r->content_utf8);
     }
 
     uint64_t rd = r->ring_read.load(std::memory_order_relaxed);
@@ -1057,10 +1077,10 @@ void qwen4_runner_drain(Qwen4SessionRunner* r, Qwen4DrainBatch* out) {
     std::vector<int32_t> raw_toks;
     char tmp[256];
 
-    int32_t think_o = qwen4_tok_think_start_id(r->tok);
-    int32_t think_c = qwen4_tok_think_end_id(r->tok);
-    int32_t eos_id  = qwen4_tok_eos_id(r->tok);
-    int32_t eot_id  = qwen4_tok_eot_id(r->tok);
+    int32_t think_o = lom_tok_think_start_id(r->tok);
+    int32_t think_c = lom_tok_think_end_id(r->tok);
+    int32_t eos_id  = lom_tok_eos_id(r->tok);
+    int32_t eot_id  = lom_tok_eot_id(r->tok);
 
     int32_t drained = 0;
     while (rd < wr) {
@@ -1070,24 +1090,24 @@ void qwen4_runner_drain(Qwen4SessionRunner* r, Qwen4DrainBatch* out) {
         drained++;
 
         int32_t tid = e.token_id;
-        if (tid == eos_id || tid == eot_id) continue;
+        if ((eos_id >= 0 && tid == eos_id) || (eot_id >= 0 && tid == eot_id)) continue;
         raw_toks.push_back(tid);
 
-        if (tid == think_o) {
+        if (think_o >= 0 && tid == think_o) {
             r->drain_in_thinking = true;
             continue;
         }
-        if (tid == think_c) {
-            size_t fl = qwen4_utf8_stream_flush(r->think_utf8, tmp, sizeof(tmp));
+        if (think_c >= 0 && tid == think_c) {
+            size_t fl = lom_utf8_stream_flush(r->think_utf8, tmp, sizeof(tmp));
             if (fl) think_acc.append(tmp, fl);
             r->drain_in_thinking = false;
             continue;
         }
         if (r->drain_in_thinking) {
-            size_t got = qwen4_utf8_stream_push(r->think_utf8, r->tok, tid, 1, tmp, sizeof(tmp));
+            size_t got = lom_utf8_stream_push(r->think_utf8, r->tok, tid, 1, tmp, sizeof(tmp));
             if (got) think_acc.append(tmp, got);
         } else {
-            size_t got = qwen4_utf8_stream_push(r->content_utf8, r->tok, tid, 1, tmp, sizeof(tmp));
+            size_t got = lom_utf8_stream_push(r->content_utf8, r->tok, tid, 1, tmp, sizeof(tmp));
             if (got) content_acc.append(tmp, got);
         }
     }
@@ -1095,9 +1115,9 @@ void qwen4_runner_drain(Qwen4SessionRunner* r, Qwen4DrainBatch* out) {
 
     if (r->done_gen_id.load(std::memory_order_acquire) == cur_gid &&
         r->ring_write.load(std::memory_order_acquire) == rd) {
-        size_t fl1 = qwen4_utf8_stream_flush(r->think_utf8, tmp, sizeof(tmp));
+        size_t fl1 = lom_utf8_stream_flush(r->think_utf8, tmp, sizeof(tmp));
         if (fl1) think_acc.append(tmp, fl1);
-        size_t fl2 = qwen4_utf8_stream_flush(r->content_utf8, tmp, sizeof(tmp));
+        size_t fl2 = lom_utf8_stream_flush(r->content_utf8, tmp, sizeof(tmp));
         if (fl2) content_acc.append(tmp, fl2);
         out->finished  = 1;
         out->cancelled = r->done_cancelled.load(std::memory_order_acquire);
@@ -1121,7 +1141,7 @@ void qwen4_runner_drain(Qwen4SessionRunner* r, Qwen4DrainBatch* out) {
     }
 }
 
-void qwen4_runner_free_drain(Qwen4DrainBatch* b) {
+void lom_runner_free_drain(LomDrainBatch* b) {
     if (!b) return;
     free(b->thinking_utf8);
     free(b->content_utf8);
@@ -1129,7 +1149,7 @@ void qwen4_runner_free_drain(Qwen4DrainBatch* b) {
     memset(b, 0, sizeof(*b));
 }
 
-void qwen4_runner_get_telemetry(Qwen4SessionRunner* r, Qwen4LiveTelemetry* out) {
+void lom_runner_get_telemetry(LomSessionRunner* r, LomLiveTelemetry* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!r) return;
@@ -1139,16 +1159,16 @@ void qwen4_runner_get_telemetry(Qwen4SessionRunner* r, Qwen4LiveTelemetry* out) 
     }
     int32_t st = r->hot_state.load(std::memory_order_acquire);
     out->state = st;
-    if (st == QWEN4_RUNNER_DECODING || st == QWEN4_RUNNER_PREFILL) {
+    if (st == LOM_RUNNER_DECODING || st == LOM_RUNNER_PREFILL) {
         out->generated_tokens = r->hot_gen_tokens.load(std::memory_order_acquire);
         out->thinking_tokens  = r->hot_think_tokens.load(std::memory_order_acquire);
         out->is_thinking      = r->hot_is_thinking.load(std::memory_order_acquire);
-        out->thinking_sec     = Qwen4SessionRunner::bits_to_f64(r->hot_think_sec_bits.load(std::memory_order_acquire));
-        double wtps = Qwen4SessionRunner::bits_to_f64(r->hot_wall_tps_bits.load(std::memory_order_acquire));
+        out->thinking_sec     = LomSessionRunner::bits_to_f64(r->hot_think_sec_bits.load(std::memory_order_acquire));
+        double wtps = LomSessionRunner::bits_to_f64(r->hot_wall_tps_bits.load(std::memory_order_acquire));
         if (wtps > 0.0) {
             out->decode_wall_tps = wtps;
-            out->eff_bw_gbs      = Qwen4SessionRunner::bits_to_f64(r->hot_bw_bits.load(std::memory_order_acquire));
-            out->pct_hw_ceiling  = 100.0 * out->eff_bw_gbs / 356.23;
+            out->eff_bw_gbs      = LomSessionRunner::bits_to_f64(r->hot_bw_bits.load(std::memory_order_acquire));
+            out->pct_hw_ceiling  = 100.0 * out->eff_bw_gbs / kRefDramCeilingGBs;
         }
     } else {
         out->seq_pos = r->hot_seq_pos.load(std::memory_order_acquire);

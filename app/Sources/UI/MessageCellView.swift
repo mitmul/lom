@@ -442,7 +442,7 @@ final class MessageRowView: NSView {
     }
 
     private func setupAssistantView(message: ChatMessage, isStreaming: Bool, showRegenerate: Bool) {
-        // Subtle Qwen4 badge icon + column
+        // Subtle LOM badge icon + column
         let avatar = NSView()
         avatar.translatesAutoresizingMaskIntoConstraints = false
         avatar.wantsLayer = true
@@ -451,7 +451,7 @@ final class MessageRowView: NSView {
 
         let avatarImg = NSImageView()
         avatarImg.translatesAutoresizingMaskIntoConstraints = false
-        avatarImg.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "Qwen4")
+        avatarImg.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "LOM")
         avatarImg.contentTintColor = .controlAccentColor
         avatar.addSubview(avatarImg)
 
