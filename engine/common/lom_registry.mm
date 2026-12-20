@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include "lom_api.h"
 #include "../qwen4/qwen4_api.h"
+#include "../muse_glimmer/muse_glimmer_api.h"
 
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,9 @@ std::vector<const LomBackendOps*>& registry_list() {
         // Built-in LOM model backends (add new optimized model backends here!)
         if (const LomBackendOps* q4 = lom_qwen4_backend()) {
             backends.push_back(q4);
+        }
+        if (const LomBackendOps* mg = lom_muse_glimmer_backend()) {
+            backends.push_back(mg);
         }
     }
     return backends;

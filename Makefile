@@ -3,7 +3,7 @@
 CXX      := clang++
 SWIFTC   := swiftc
 CXXFLAGS := -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
-            -Iengine/common -Iengine/qwen4 -Iapp/Sources/Core
+            -Iengine/common -Iengine/qwen4 -Iengine/muse_glimmer -Iapp/Sources/Core
 
 BUILD_DIR := build
 OBJ_DIR   := $(BUILD_DIR)/obj
@@ -20,11 +20,14 @@ APP_RES   := $(APP_DIR)/Contents/Resources
 ENGINE_OBJ_FILES := \
 	$(OBJ_DIR)/lom_registry.o \
 	$(OBJ_DIR)/qwen4_engine.o \
-	$(OBJ_DIR)/qwen4_vision.o
+	$(OBJ_DIR)/qwen4_vision.o \
+	$(OBJ_DIR)/muse_glimmer_engine.o \
+	$(OBJ_DIR)/muse_glimmer_vision.o
 
 # Model Metal shaders bundled into LOM.app/Contents/Resources/
 SHADER_FILES := \
-	engine/qwen4/qwen4_kernels.metal
+	engine/qwen4/qwen4_kernels.metal \
+	engine/muse_glimmer/muse_glimmer_kernels.metal
 
 APP_CORE_OBJ_FILES := \
 	$(OBJ_DIR)/LomTokenizer.o \
@@ -60,13 +63,19 @@ app/Resources/AppIcon.icns: app/Resources/generate_icon.swift
 $(OBJ_DIR):
 	@mkdir -p $(OBJ_DIR)
 
-$(OBJ_DIR)/lom_registry.o: engine/common/lom_registry.mm engine/common/lom_api.h engine/qwen4/qwen4_api.h | $(OBJ_DIR)
+$(OBJ_DIR)/lom_registry.o: engine/common/lom_registry.mm engine/common/lom_api.h engine/qwen4/qwen4_api.h engine/muse_glimmer/muse_glimmer_api.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/qwen4_engine.o: engine/qwen4/qwen4_engine.mm engine/qwen4/qwen4_api.h engine/qwen4/qwen4_vision.h engine/common/lom_api.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/qwen4_vision.o: engine/qwen4/qwen4_vision.mm engine/qwen4/qwen4_vision.h engine/qwen4/qwen4_api.h | $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/muse_glimmer_engine.o: engine/muse_glimmer/muse_glimmer_engine.mm engine/muse_glimmer/muse_glimmer_api.h engine/muse_glimmer/muse_glimmer_vision.h engine/common/lom_api.h | $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/muse_glimmer_vision.o: engine/muse_glimmer/muse_glimmer_vision.mm engine/muse_glimmer/muse_glimmer_vision.h engine/muse_glimmer/muse_glimmer_api.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/LomTokenizer.o: app/Sources/Core/LomTokenizer.mm app/Sources/Core/LomTokenizer.h | $(OBJ_DIR)

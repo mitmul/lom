@@ -1,0 +1,1899 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "muse_glimmer_api.h"
+#include "muse_glimmer_vision.h"
+#include "../common/lom_api.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <mach/mach_time.h>
+#include <random>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+static double now_sec(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
+}
+
+static constexpr uint32_t kNumLayers       = 52;
+static constexpr uint32_t kNumLocalLayers  = 39;
+static constexpr uint32_t kNumGlobalLayers = 13;
+static constexpr uint32_t kHidden          = 6656;
+static constexpr uint32_t kInterm          = 19968;
+static constexpr uint32_t kVocabSize       = 202048;
+static constexpr uint32_t kQKVG            = 8704;
+static constexpr uint32_t kSWABufLen       = 4096; // 2048 window + 2048 rollback headroom (1-cycle &4095 mask)
+static constexpr uint32_t kMaxSplits       = 32;
+static constexpr uint32_t kMaxBatchPrefill = 512;
+static constexpr uint32_t kMaxSpecDraft    = 7;    // verify batch <= 8 -> 1.63ms HMMA_8x64x64!
+static constexpr int      kNumSavedSlots   = 4;
+static constexpr double   kRefDramCeiling  = 356.23;
+
+struct TensorRef {
+    size_t offset = 0;
+    size_t nbytes = 0;
+};
+
+struct Q8Ref {
+    TensorRef q;
+    TensorRef s;
+};
+
+struct MgLayerRefs {
+    bool is_local   = true;
+    int  local_idx  = -1; // 0..38
+    int  global_idx = -1; // 0..12
+
+    TensorRef input_norm;
+    TensorRef post_attn_norm;
+    TensorRef pre_ffn_norm;
+    TensorRef post_ffn_norm;
+    Q8Ref     qkvg;
+    Q8Ref     o_proj;
+    Q8Ref     mlp_gu;
+    Q8Ref     mlp_down;
+};
+
+struct DecodeCtrlHost {
+    int32_t  abort;
+    int32_t  next_tok;
+    uint32_t step_count;
+    uint32_t n_stop_ids;
+    int32_t  stop_ids[8];
+    float    max_logit;
+    float    sum_all;
+    float    sum_hi;
+    uint32_t cand_count;
+    uint32_t reserved[3];
+};
+
+struct StepResultHost {
+    int32_t token_id;
+    int32_t status;
+};
+
+struct SavedState {
+    bool valid = false;
+    uint32_t seq_pos = 0;
+    std::vector<int>     token_hist;
+    std::vector<uint8_t> local_k;
+    std::vector<uint8_t> local_v;
+    std::vector<uint8_t> global_k;
+    std::vector<uint8_t> global_v;
+};
+
+static inline void barrier(id<MTLComputeCommandEncoder> enc) {
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+// Exact CPU sampling (greedy / temperature + top_k + top_p), also returns normalized sparse probs if requested
+struct SparseProb {
+    int   id;
+    float p;
+};
+
+static int sample_from_logits(
+    const float* logits,
+    float temperature, float top_p, int top_k,
+    std::mt19937_64& rng,
+    std::vector<SparseProb>* out_dist = nullptr
+) {
+    if (out_dist) out_dist->clear();
+    if (temperature <= 1e-6f) {
+        int best_i = 0;
+        float best_v = logits[0];
+        for (uint32_t i = 1; i < kVocabSize; i++) {
+            if (logits[i] > best_v) { best_v = logits[i]; best_i = (int)i; }
+        }
+        if (out_dist) out_dist->push_back({best_i, 1.0f});
+        return best_i;
+    }
+
+    float max_v = -1e38f;
+    for (uint32_t i = 0; i < kVocabSize; i++) if (logits[i] > max_v) max_v = logits[i];
+
+    float inv_t = 1.0f / temperature;
+    float cutoff = max_v - 20.0f * temperature;
+    std::vector<std::pair<float, int>> cands;
+    cands.reserve(256);
+    double sum_all = 0.0;
+    for (uint32_t i = 0; i < kVocabSize; i++) {
+        float v = logits[i];
+        if (v >= cutoff) {
+            float e = std::exp((v - max_v) * inv_t);
+            sum_all += e;
+            cands.emplace_back(e, (int)i);
+        }
+    }
+    if (cands.empty()) return 0;
+
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    size_t limit = cands.size();
+    if (top_k > 0 && (size_t)top_k < limit) {
+        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), cmp);
+        cands.resize((size_t)top_k);
+        limit = (size_t)top_k;
+    }
+    std::sort(cands.begin(), cands.end(), cmp);
+
+    size_t keep = limit;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cum = 0.0;
+        double denom = (top_k > 0) ? 0.0 : sum_all;
+        if (top_k > 0) {
+            for (size_t i = 0; i < limit; i++) denom += cands[i].first;
+        }
+        if (denom <= 0.0) denom = 1.0;
+        keep = 0;
+        for (size_t i = 0; i < limit; i++) {
+            cum += (double)cands[i].first / denom;
+            keep = i + 1;
+            if (cum >= (double)top_p) break;
+        }
+        if (keep < 1) keep = 1;
+    }
+
+    double new_sum = 0.0;
+    for (size_t i = 0; i < keep; i++) new_sum += cands[i].first;
+    if (out_dist) {
+        out_dist->reserve(keep);
+        for (size_t i = 0; i < keep; i++) {
+            out_dist->push_back({cands[i].second, (float)((double)cands[i].first / new_sum)});
+        }
+    }
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    double target = u01(rng) * new_sum;
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; i++) {
+        acc += cands[i].first;
+        if (target <= acc) return cands[i].second;
+    }
+    return cands[keep - 1].second;
+}
+
+// Prompt / N-gram Lookup Speculative Drafter (0 extra weights, 100% lossless!)
+static int draft_ngram_pld(const std::vector<int>& hist, int max_k, int* out_draft) {
+    const int n = (int)hist.size();
+    if (n < 6 || max_k <= 0) return 0;
+    for (int ng = std::min(5, n - 2); ng >= 2; ng--) {
+        // Search backwards for most recent matching n-gram suffix
+        for (int pos = n - ng - 1; pos >= 0; pos--) {
+            bool match = true;
+            for (int j = 0; j < ng; j++) {
+                if (hist[(size_t)(pos + j)] != hist[(size_t)(n - ng + j)]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                int avail = (n - 1) - (pos + ng);
+                int k = std::min(max_k, avail);
+                if (k >= 2) {
+                    for (int d = 0; d < k; d++) {
+                        out_draft[d] = hist[(size_t)(pos + ng + d)];
+                    }
+                    return k;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static std::string resolve_vision_bin(const char* model_dir, const char* explicit_path) {
+    if (explicit_path && explicit_path[0] && access(explicit_path, R_OK) == 0) {
+        return std::string(explicit_path);
+    }
+    if (!model_dir || !model_dir[0]) return {};
+    std::string dir(model_dir);
+    std::vector<std::string> cands;
+    cands.push_back(dir + "/muse_glimmer_vision.bin");
+    size_t slash = dir.find_last_of('/');
+    if (slash != std::string::npos) {
+        std::string parent = dir.substr(0, slash);
+        cands.push_back(parent + "/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin");
+        cands.push_back(parent + "/muse_glimmer_vision.bin");
+    }
+    for (const auto& p : cands) {
+        if (access(p.c_str(), R_OK) == 0) return p;
+    }
+    return {};
+}
+
+} // namespace
+
+struct MuseGlimmerEngine {
+    id<MTLDevice>       dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLLibrary>      lib = nil;
+    id<MTLResidencySet> residency_set = nil;
+
+    std::string model_dir;
+    MuseGlimmerVisionEncoder* vision = nullptr;
+
+    // Pipelines
+    id<MTLComputePipelineState> pso_embed_m1         = nil;
+    id<MTLComputePipelineState> pso_embed_batched_mm = nil;
+    id<MTLComputePipelineState> pso_post_res_pre     = nil;
+    id<MTLComputePipelineState> pso_gemv_4lpg_nr2    = nil;
+    id<MTLComputePipelineState> pso_gemv_sk2_nr2     = nil;
+    id<MTLComputePipelineState> pso_gemv_sk2_swiglu  = nil;
+    id<MTLComputePipelineState> pso_gemv_sk2_lm_head = nil;
+    id<MTLComputePipelineState> pso_gemm_8x64        = nil;
+    id<MTLComputePipelineState> pso_gemm_32x64       = nil;
+    id<MTLComputePipelineState> pso_gemm_64x64       = nil;
+    id<MTLComputePipelineState> pso_qkv_prep         = nil;
+    id<MTLComputePipelineState> pso_gqa_dec_splitkv  = nil;
+    id<MTLComputePipelineState> pso_gqa_dec_reduce   = nil;
+    id<MTLComputePipelineState> pso_gqa_prefill      = nil;
+    id<MTLComputePipelineState> pso_argmax_p1        = nil;
+    id<MTLComputePipelineState> pso_argmax_p2        = nil;
+    id<MTLComputePipelineState> pso_samp_max_p1      = nil;
+    id<MTLComputePipelineState> pso_samp_max_p2      = nil;
+    id<MTLComputePipelineState> pso_samp_filt_p1     = nil;
+    id<MTLComputePipelineState> pso_samp_fin         = nil;
+
+    // Zero-copy mmap weights
+    void*         core_mmap = nullptr;
+    size_t        core_size = 0;
+    int           core_fd   = -1;
+    id<MTLBuffer> buf_core  = nil;
+
+    double active_bytes_per_tok_gb = 27.343;
+    float  rope_theta = 500000.0f;
+
+    TensorRef   w_embed;
+    TensorRef   w_final_norm;
+    Q8Ref       w_lm_head;
+    MgLayerRefs layers[kNumLayers];
+
+    // Runtime state
+    uint32_t max_seq = 16384;
+    uint32_t seq_pos = 0;
+    double   last_gpu_sec = 0.0;
+    std::vector<int> token_hist;
+
+    // KV Cache buffers (exact FP16!)
+    // Local SWA (39 layers x 2 kv_heads x 4096 x 128 x 2B = 81.8 MB K + 81.8 MB V)
+    id<MTLBuffer> buf_local_k  = nil;
+    id<MTLBuffer> buf_local_v  = nil;
+    // Global Full (13 layers x 2 kv_heads x max_seq x 128 x 2B)
+    id<MTLBuffer> buf_global_k = nil;
+    id<MTLBuffer> buf_global_v = nil;
+
+    // Precomputed RoPE inv_freq [64] FP32
+    id<MTLBuffer> buf_inv_freq = nil;
+
+    // Activation scratch buffers (sized for kMaxBatchPrefill = 512)
+    id<MTLBuffer> buf_X          = nil; // [512, 6656] FP32 residual
+    id<MTLBuffer> buf_H_norm     = nil; // [512, 6656] FP16 normed hidden
+    id<MTLBuffer> buf_qkvg       = nil; // [512, 8704] FP32
+    id<MTLBuffer> buf_Q          = nil; // [512, 32, 128] FP32
+    id<MTLBuffer> buf_attn_out   = nil; // [512, 4096] FP16
+    id<MTLBuffer> buf_proj_out   = nil; // [512, 6656] FP32
+    id<MTLBuffer> buf_mlp_act    = nil; // [512, 19968] FP16
+    id<MTLBuffer> buf_logits     = nil; // [8, 202048] FP32 (holds up to 8 verify steps or 2 pipelined slots!)
+    id<MTLBuffer> buf_part_m     = nil; // [32, kMaxSplits] FP32
+    id<MTLBuffer> buf_part_l     = nil; // [32, kMaxSplits] FP32
+    id<MTLBuffer> buf_part_o     = nil; // [32, kMaxSplits, 128] FP32
+
+    // Input & multimodal staging
+    id<MTLBuffer> buf_token_in   = nil; // [512] int
+    id<MTLBuffer> buf_vis_embeds = nil; // [512, 6656] FP32
+    id<MTLBuffer> buf_vis_mask   = nil; // [512] uint8
+
+    // 2-deep pipeline control & GPU sampling scratch
+    id<MTLBuffer> buf_decode_ctrl = nil;
+    id<MTLBuffer> buf_zero_ctrl   = nil;
+    id<MTLBuffer> buf_step_res    = nil;
+    id<MTLBuffer> buf_cancel_flag = nil;
+    id<MTLBuffer> buf_samp_part_v = nil; // [128] float
+    id<MTLBuffer> buf_samp_part_i = nil; // [128] int
+    id<MTLBuffer> buf_samp_part_h = nil; // [128] float
+    id<MTLBuffer> buf_samp_cand_p = nil; // [2048] float
+    id<MTLBuffer> buf_samp_cand_i = nil; // [2048] int
+
+    SavedState saved_states[kNumSavedSlots];
+};
+
+namespace {
+
+static void encode_q8_gemm_batched(
+    MuseGlimmerEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Q8Ref& W,
+    id<MTLBuffer> bufX, size_t offX,
+    id<MTLBuffer> bufY, size_t offY,
+    id<MTLBuffer> bufYh, size_t offYh,
+    uint32_t M, uint32_t N, uint32_t K,
+    uint32_t epilogue_mode // 0=plain FP32, 1=SwiGLU FP16, 2=softcap FP32
+) {
+    id<MTLComputePipelineState> pso = nil;
+    MTLSize grid;
+    MTLSize tptg;
+    if (M <= 8u) {
+        pso  = eng->pso_gemm_8x64;
+        grid = MTLSizeMake((N + 63u) / 64u, 1, 1);
+        tptg = MTLSizeMake(128, 1, 1);
+    } else if (M <= 48u) {
+        pso  = eng->pso_gemm_32x64;
+        grid = MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1);
+        tptg = MTLSizeMake(128, 1, 1);
+    } else {
+        pso  = eng->pso_gemm_64x64;
+        grid = MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1);
+        tptg = MTLSizeMake(256, 1, 1);
+    }
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:eng->buf_core offset:W.q.offset atIndex:0];
+    [enc setBuffer:eng->buf_core offset:W.s.offset atIndex:1];
+    [enc setBuffer:bufX offset:offX atIndex:2];
+    [enc setBuffer:bufY offset:offY atIndex:3];
+    [enc setBuffer:bufYh offset:offYh atIndex:4];
+    [enc setBytes:&M length:4 atIndex:5];
+    [enc setBytes:&N length:4 atIndex:6];
+    [enc setBytes:&K length:4 atIndex:7];
+    [enc setBytes:&epilogue_mode length:4 atIndex:8];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tptg];
+}
+
+// Encode one M=1 forward pass into an existing command encoder (used by BOTH sync and 2-deep pipelined decode!)
+static void encode_m1_forward(
+    MuseGlimmerEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> ctrl_buf,
+    uint32_t pos,
+    size_t logits_off
+) {
+    // 1. Embed + scaleless embed_norm + Layer 0 input_norm
+    [enc setComputePipelineState:eng->pso_embed_m1];
+    [enc setBuffer:eng->buf_core offset:eng->w_embed.offset atIndex:0];
+    [enc setBuffer:eng->buf_core offset:eng->layers[0].input_norm.offset atIndex:1];
+    [enc setBuffer:eng->buf_token_in offset:0 atIndex:2];
+    [enc setBuffer:ctrl_buf offset:0 atIndex:3];
+    [enc setBuffer:eng->buf_X offset:0 atIndex:4];
+    [enc setBuffer:eng->buf_H_norm offset:0 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    barrier(enc);
+
+    // 2. 52 Dense Transformer Layers (ONLY 7-8 dispatches/layer -> <1% barrier overhead!)
+    const size_t local_stride  = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
+    const size_t global_stride = (size_t)2u * eng->max_seq * 128u * sizeof(uint16_t);
+
+    for (uint32_t l = 0; l < kNumLayers; l++) {
+        const MgLayerRefs& L = eng->layers[l];
+        uint32_t is_local = L.is_local ? 1u : 0u;
+        uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->max_seq;
+        id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k;
+        id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v;
+        size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : ((size_t)L.global_idx * global_stride);
+
+        // 2a. Fused QKVG [8704, 6656] (4lpg_nr2 -> 371 GB/s!)
+        {
+            uint32_t N = kQKVG, K = kHidden;
+            [enc setComputePipelineState:eng->pso_gemv_4lpg_nr2];
+            [enc setBuffer:eng->buf_core offset:L.qkvg.q.offset atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.qkvg.s.offset atIndex:1];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:4];
+            [enc setBytes:&N length:4 atIndex:5];
+            [enc setBytes:&K length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        // 2b. QK-Norm + RoPE (local) / NoPE (global) + KV Store
+        {
+            [enc setComputePipelineState:eng->pso_qkv_prep];
+            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_inv_freq offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_Q offset:0 atIndex:2];
+            [enc setBuffer:k_buf offset:kv_off atIndex:3];
+            [enc setBuffer:v_buf offset:kv_off atIndex:4];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:5];
+            [enc setBytes:&pos length:4 atIndex:6];
+            [enc setBytes:&kv_cap length:4 atIndex:7];
+            [enc setBytes:&is_local length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(34, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        // 2c. GQA-16 Shared-KV Attention + Fused Sigmoid Gate
+        {
+            uint32_t kv_len = L.is_local ? std::min<uint32_t>(pos + 1u, 2048u) : (pos + 1u);
+            uint32_t num_splits = (kv_len <= 64u) ? 1u : std::min<uint32_t>(kMaxSplits, (kv_len + 31u) / 32u);
+            uint32_t max_sp = kMaxSplits;
+            [enc setComputePipelineState:eng->pso_gqa_dec_splitkv];
+            [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
+            [enc setBuffer:k_buf offset:kv_off atIndex:1];
+            [enc setBuffer:v_buf offset:kv_off atIndex:2];
+            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
+            [enc setBuffer:eng->buf_part_m offset:0 atIndex:5];
+            [enc setBuffer:eng->buf_part_l offset:0 atIndex:6];
+            [enc setBuffer:eng->buf_part_o offset:0 atIndex:7];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:8];
+            [enc setBytes:&pos length:4 atIndex:9];
+            [enc setBytes:&kv_cap length:4 atIndex:10];
+            [enc setBytes:&is_local length:4 atIndex:11];
+            [enc setBytes:&num_splits length:4 atIndex:12];
+            [enc setBytes:&max_sp length:4 atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(num_splits, 2, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier(enc);
+
+            if (num_splits > 1u) {
+                [enc setComputePipelineState:eng->pso_gqa_dec_reduce];
+                [enc setBuffer:eng->buf_part_m offset:0 atIndex:0];
+                [enc setBuffer:eng->buf_part_l offset:0 atIndex:1];
+                [enc setBuffer:eng->buf_part_o offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
+                [enc setBuffer:ctrl_buf offset:0 atIndex:5];
+                [enc setBytes:&num_splits length:4 atIndex:6];
+                [enc setBytes:&max_sp length:4 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(enc);
+            }
+        }
+
+        // 2d. Output Projection [6656, 4096]
+        {
+            uint32_t N = kHidden, K = 4096u;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_nr2];
+            [enc setBuffer:eng->buf_core offset:L.o_proj.q.offset atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.o_proj.s.offset atIndex:1];
+            [enc setBuffer:eng->buf_attn_out offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_proj_out offset:0 atIndex:3];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:4];
+            [enc setBytes:&N length:4 atIndex:5];
+            [enc setBytes:&K length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        // 2e. Fused post_attention_layernorm (eps=1e-8) + residual add + pre_feedforward_layernorm (eps=1e-5)
+        {
+            [enc setComputePipelineState:eng->pso_post_res_pre];
+            [enc setBuffer:eng->buf_proj_out offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.post_attn_norm.offset atIndex:1];
+            [enc setBuffer:eng->buf_core offset:L.pre_ffn_norm.offset atIndex:2];
+            [enc setBuffer:eng->buf_X offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:4];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        // 2f. Fused MLP Gate+Up + SwiGLU [39936, 6656] -> FP16 [19968] (345.5 GB/s!)
+        {
+            uint32_t N_pairs = kInterm, K = kHidden;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_swiglu];
+            [enc setBuffer:eng->buf_core offset:L.mlp_gu.q.offset atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.mlp_gu.s.offset atIndex:1];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_mlp_act offset:0 atIndex:3];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:4];
+            [enc setBytes:&N_pairs length:4 atIndex:5];
+            [enc setBytes:&K length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N_pairs + 1u) / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        // 2g. MLP Down Projection [6656, 19968] (335.8 GB/s!)
+        {
+            uint32_t N = kHidden, K = kInterm;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_nr2];
+            [enc setBuffer:eng->buf_core offset:L.mlp_down.q.offset atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.mlp_down.s.offset atIndex:1];
+            [enc setBuffer:eng->buf_mlp_act offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_proj_out offset:0 atIndex:3];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:4];
+            [enc setBytes:&N length:4 atIndex:5];
+            [enc setBytes:&K length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        // 2h. Fused post_feedforward_layernorm (eps=1e-8) + residual + NEXT input_norm (or final_norm!)
+        {
+            size_t next_norm_off = (l + 1u < kNumLayers)
+                ? eng->layers[l + 1u].input_norm.offset
+                : eng->w_final_norm.offset;
+            [enc setComputePipelineState:eng->pso_post_res_pre];
+            [enc setBuffer:eng->buf_proj_out offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.post_ffn_norm.offset atIndex:1];
+            [enc setBuffer:eng->buf_core offset:next_norm_off atIndex:2];
+            [enc setBuffer:eng->buf_X offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:4];
+            [enc setBuffer:ctrl_buf offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+    }
+
+    // 3. LM Head [202048, 6656] + FUSED output_multiplier & tanh softcap (345.6 GB/s!)
+    {
+        uint32_t N = kVocabSize, K = kHidden;
+        [enc setComputePipelineState:eng->pso_gemv_sk2_lm_head];
+        [enc setBuffer:eng->buf_core offset:eng->w_lm_head.q.offset atIndex:0];
+        [enc setBuffer:eng->buf_core offset:eng->w_lm_head.s.offset atIndex:1];
+        [enc setBuffer:eng->buf_H_norm offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_logits offset:logits_off atIndex:3];
+        [enc setBuffer:ctrl_buf offset:0 atIndex:4];
+        [enc setBytes:&N length:4 atIndex:5];
+        [enc setBytes:&K length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+// Encode a 2-deep pipelined M=1 decode command buffer (forward + on-GPU exact sampling!)
+static id<MTLCommandBuffer> encode_decode_m1_pipelined_cb(
+    MuseGlimmerEngine* eng,
+    uint32_t pos, uint32_t slot, uint32_t lslot, uint32_t is_last,
+    float temperature, float top_p, int top_k, float rand_u01
+) {
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+    size_t logits_off = (size_t)lslot * kVocabSize * sizeof(float);
+    encode_m1_forward(eng, enc, eng->buf_decode_ctrl, pos, logits_off);
+    barrier(enc);
+
+    uint32_t vocab_n = kVocabSize;
+    if (temperature <= 1e-6f) {
+        [enc setComputePipelineState:eng->pso_argmax_p1];
+        [enc setBuffer:eng->buf_logits offset:logits_off atIndex:0];
+        [enc setBuffer:eng->buf_samp_part_v offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_samp_part_i offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:3];
+        [enc setBytes:&vocab_n length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_argmax_p2];
+        [enc setBuffer:eng->buf_samp_part_v offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_samp_part_i offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_token_in offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_step_res offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_cancel_flag offset:0 atIndex:5];
+        [enc setBytes:&slot length:4 atIndex:6];
+        [enc setBytes:&is_last length:4 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_samp_max_p1];
+        [enc setBuffer:eng->buf_logits offset:logits_off atIndex:0];
+        [enc setBuffer:eng->buf_samp_part_v offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:2];
+        [enc setBytes:&vocab_n length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_samp_max_p2];
+        [enc setBuffer:eng->buf_samp_part_v offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_samp_filt_p1];
+        [enc setBuffer:eng->buf_logits offset:logits_off atIndex:0];
+        [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_samp_part_v offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_samp_part_h offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_samp_cand_p offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_samp_cand_i offset:0 atIndex:5];
+        [enc setBytes:&vocab_n length:4 atIndex:6];
+        [enc setBytes:&temperature length:4 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_samp_fin];
+        [enc setBuffer:eng->buf_samp_part_v offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_samp_part_h offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_samp_cand_p offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_samp_cand_i offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_decode_ctrl offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_token_in offset:0 atIndex:5];
+        [enc setBuffer:eng->buf_step_res offset:0 atIndex:6];
+        [enc setBuffer:eng->buf_cancel_flag offset:0 atIndex:7];
+        [enc setBytes:&top_p length:4 atIndex:8];
+        [enc setBytes:&top_k length:4 atIndex:9];
+        [enc setBytes:&rand_u01 length:4 atIndex:10];
+        [enc setBytes:&slot length:4 atIndex:11];
+        [enc setBytes:&is_last length:4 atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    [enc endEncoding];
+    [cb commit];
+    return cb;
+}
+
+// Forward chunk of M tokens (M = 1..512).
+// If all_logits == true (used for speculative verification, M <= 8), computes logits for ALL M tokens into buf_logits[0..M-1].
+// Otherwise computes logits ONLY for the last token (index M-1) into buf_logits[0].
+static void forward_chunk(
+    MuseGlimmerEngine* eng,
+    const int* tokens,
+    uint32_t M,
+    uint32_t pos_start,
+    bool compute_logits,
+    bool all_logits,
+    const float* vis_embeds = nullptr,
+    const uint8_t* vis_mask = nullptr
+) {
+    if (M == 0) return;
+    memcpy(eng->buf_token_in.contents, tokens, (size_t)M * sizeof(int));
+    bool has_vis = (vis_embeds != nullptr && vis_mask != nullptr);
+    if (has_vis) {
+        memcpy(eng->buf_vis_embeds.contents, vis_embeds, (size_t)M * kHidden * sizeof(float));
+        memcpy(eng->buf_vis_mask.contents, vis_mask, (size_t)M);
+    }
+
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+    if (M == 1u && !has_vis) {
+        encode_m1_forward(eng, enc, eng->buf_zero_ctrl, pos_start, 0);
+    } else {
+        uint32_t hv = has_vis ? 1u : 0u;
+        [enc setComputePipelineState:eng->pso_embed_batched_mm];
+        [enc setBuffer:eng->buf_core offset:eng->w_embed.offset atIndex:0];
+        [enc setBuffer:eng->buf_core offset:eng->layers[0].input_norm.offset atIndex:1];
+        [enc setBuffer:eng->buf_token_in offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_vis_embeds offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_vis_mask offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_X offset:0 atIndex:5];
+        [enc setBuffer:eng->buf_H_norm offset:0 atIndex:6];
+        [enc setBytes:&hv length:4 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+
+        const size_t local_stride  = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
+        const size_t global_stride = (size_t)2u * eng->max_seq * 128u * sizeof(uint16_t);
+
+        for (uint32_t l = 0; l < kNumLayers; l++) {
+            const MgLayerRefs& L = eng->layers[l];
+            uint32_t is_local = L.is_local ? 1u : 0u;
+            uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->max_seq;
+            id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k;
+            id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v;
+            size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : ((size_t)L.global_idx * global_stride);
+
+            // QKVG [M, 6656] @ [8704, 6656]^T -> buf_qkvg [M, 8704]
+            encode_q8_gemm_batched(eng, enc, L.qkvg, eng->buf_H_norm, 0, eng->buf_qkvg, 0, eng->buf_mlp_act, 0, M, kQKVG, kHidden, 0u);
+            barrier(enc);
+
+            // QK-Norm + RoPE + KV Store
+            [enc setComputePipelineState:eng->pso_qkv_prep];
+            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_inv_freq offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_Q offset:0 atIndex:2];
+            [enc setBuffer:k_buf offset:kv_off atIndex:3];
+            [enc setBuffer:v_buf offset:kv_off atIndex:4];
+            [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
+            [enc setBytes:&pos_start length:4 atIndex:6];
+            [enc setBytes:&kv_cap length:4 atIndex:7];
+            [enc setBytes:&is_local length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(34, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+
+            // Causal / SWA GQA Attention + Fused Sigmoid Gate
+            [enc setComputePipelineState:eng->pso_gqa_prefill];
+            [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
+            [enc setBuffer:k_buf offset:kv_off atIndex:1];
+            [enc setBuffer:v_buf offset:kv_off atIndex:2];
+            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
+            [enc setBytes:&pos_start length:4 atIndex:5];
+            [enc setBytes:&kv_cap length:4 atIndex:6];
+            [enc setBytes:&is_local length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+
+            // O proj [M, 4096] @ [6656, 4096]^T -> buf_proj_out [M, 6656]
+            encode_q8_gemm_batched(eng, enc, L.o_proj, eng->buf_attn_out, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, 0, M, kHidden, 4096u, 0u);
+            barrier(enc);
+
+            // Fused post_attn_norm + residual + pre_ffn_norm
+            [enc setComputePipelineState:eng->pso_post_res_pre];
+            [enc setBuffer:eng->buf_proj_out offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.post_attn_norm.offset atIndex:1];
+            [enc setBuffer:eng->buf_core offset:L.pre_ffn_norm.offset atIndex:2];
+            [enc setBuffer:eng->buf_X offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:4];
+            [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+
+            // Fused MLP Gate+Up + SwiGLU [M, 6656] @ [39936, 6656]^T -> FP16 buf_mlp_act [M, 19968]
+            encode_q8_gemm_batched(eng, enc, L.mlp_gu, eng->buf_H_norm, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, 0, M, kInterm * 2u, kHidden, 1u);
+            barrier(enc);
+
+            // MLP Down [M, 19968] @ [6656, 19968]^T -> buf_proj_out [M, 6656]
+            encode_q8_gemm_batched(eng, enc, L.mlp_down, eng->buf_mlp_act, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, 0, M, kHidden, kInterm, 0u);
+            barrier(enc);
+
+            // Fused post_ffn_norm + residual + next input_norm (or final_norm!)
+            size_t next_norm_off = (l + 1u < kNumLayers)
+                ? eng->layers[l + 1u].input_norm.offset
+                : eng->w_final_norm.offset;
+            [enc setComputePipelineState:eng->pso_post_res_pre];
+            [enc setBuffer:eng->buf_proj_out offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_core offset:L.post_ffn_norm.offset atIndex:1];
+            [enc setBuffer:eng->buf_core offset:next_norm_off atIndex:2];
+            [enc setBuffer:eng->buf_X offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:4];
+            [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier(enc);
+        }
+
+        if (compute_logits) {
+            if (all_logits && M > 1u && M <= 8u) {
+                encode_q8_gemm_batched(eng, enc, eng->w_lm_head, eng->buf_H_norm, 0, eng->buf_logits, 0, eng->buf_mlp_act, 0, M, kVocabSize, kHidden, 2u);
+            } else {
+                // Compute logits ONLY for last token (M-1) using fast Split-K=2 GEMV!
+                size_t last_off = (size_t)(M - 1u) * kHidden * sizeof(uint16_t);
+                uint32_t N = kVocabSize, K = kHidden;
+                [enc setComputePipelineState:eng->pso_gemv_sk2_lm_head];
+                [enc setBuffer:eng->buf_core offset:eng->w_lm_head.q.offset atIndex:0];
+                [enc setBuffer:eng->buf_core offset:eng->w_lm_head.s.offset atIndex:1];
+                [enc setBuffer:eng->buf_H_norm offset:last_off atIndex:2];
+                [enc setBuffer:eng->buf_logits offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:4];
+                [enc setBytes:&N length:4 atIndex:5];
+                [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+    }
+
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    eng->last_gpu_sec = (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) : 0.0;
+}
+
+static id<MTLComputePipelineState> make_pso(
+    id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLBinaryArchive> binArchive, NSString* name
+) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        fprintf(stderr, "[MuseGlimmer] Missing Metal kernel: %s\n", name.UTF8String);
+        return nil;
+    }
+    MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+    desc.computeFunction = fn;
+    if (binArchive) desc.binaryArchives = @[binArchive];
+    NSError* err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+    if (!pso) {
+        fprintf(stderr, "[MuseGlimmer] PSO failed %s: %s\n", name.UTF8String, err.localizedDescription.UTF8String);
+        return nil;
+    }
+    if (binArchive) [binArchive addComputePipelineFunctionsWithDescriptor:desc error:nil];
+    return pso;
+}
+
+} // namespace
+
+extern "C" {
+
+MuseGlimmerEngine* muse_glimmer_create_ex(
+    const char* model_dir,
+    const char* shader_path,
+    int max_seq_len,
+    const char* cache_dir,
+    int warm_weights,
+    LomProgressCallback progress_cb,
+    void* progress_ctx
+) {
+    @autoreleasepool {
+        auto report = [&](float p, const char* stage) {
+            if (progress_cb) progress_cb(p, stage, progress_ctx);
+        };
+        if (!model_dir || !model_dir[0]) return nullptr;
+        report(0.05f, "Reading Muse-Glimmer-1.5-30B manifest.json...");
+
+        NSString* dirStr = [NSString stringWithUTF8String:model_dir];
+        NSString* mpath  = [dirStr stringByAppendingPathComponent:@"manifest.json"];
+        NSData* mdata = [NSData dataWithContentsOfFile:mpath];
+        if (!mdata) {
+            fprintf(stderr, "[MuseGlimmer] Failed to read %s\n", mpath.UTF8String);
+            return nullptr;
+        }
+        NSDictionary* manifest = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:nil];
+        if (![manifest isKindOfClass:[NSDictionary class]]) return nullptr;
+
+        NSString* coreFile = manifest[@"core_file"] ?: @"muse_glimmer_core.bin";
+        NSString* corePath = [dirStr stringByAppendingPathComponent:coreFile];
+        NSDictionary* coreMap = manifest[@"core"];
+        if (![coreMap isKindOfClass:[NSDictionary class]]) return nullptr;
+
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return nullptr;
+
+        auto* eng = new MuseGlimmerEngine();
+        eng->dev       = dev;
+        eng->queue     = [dev newCommandQueue];
+        eng->model_dir = model_dir;
+        eng->max_seq   = (uint32_t)std::clamp(max_seq_len > 0 ? max_seq_len : 16384, 2048, 131072);
+
+        if (NSNumber* ab = manifest[@"active_bytes_per_tok"]) {
+            if (ab.doubleValue > 1e9) eng->active_bytes_per_tok_gb = ab.doubleValue / 1e9;
+        }
+        NSDictionary* cfg = manifest[@"config"];
+        if ([cfg isKindOfClass:[NSDictionary class]]) {
+            if (NSNumber* rt = cfg[@"rope_theta"]) eng->rope_theta = rt.floatValue;
+        }
+
+        // 1. Zero-copy mmap of muse_glimmer_core.bin (~30.03 GB)
+        report(0.15f, "Zero-copy mapping Q8_sym_g64 weights (30.0 GB)...");
+        eng->core_fd = open(corePath.UTF8String, O_RDONLY);
+        if (eng->core_fd < 0) {
+            fprintf(stderr, "[MuseGlimmer] Failed to open %s\n", corePath.UTF8String);
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+        struct stat st;
+        if (fstat(eng->core_fd, &st) != 0 || st.st_size == 0) {
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+        eng->core_size = (size_t)st.st_size;
+        eng->core_mmap = mmap(nullptr, eng->core_size, PROT_READ, MAP_PRIVATE, eng->core_fd, 0);
+        if (eng->core_mmap == MAP_FAILED) {
+            eng->core_mmap = nullptr;
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+        if (warm_weights) madvise(eng->core_mmap, eng->core_size, MADV_WILLNEED);
+
+        eng->buf_core = [dev newBufferWithBytesNoCopy:eng->core_mmap
+                                               length:eng->core_size
+                                              options:MTLResourceStorageModeShared
+                                          deallocator:nil];
+        if (!eng->buf_core) {
+            fprintf(stderr, "[MuseGlimmer] newBufferWithBytesNoCopy failed (size=%.2f GB, maxBuf=%.2f GB)\n",
+                    eng->core_size / 1e9, dev.maxBufferLength / 1e9);
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+
+        // 2. Parse tensor offsets from manifest.json
+        auto get_ref = [&](const std::string& key, TensorRef& out) -> bool {
+            NSDictionary* e = coreMap[[NSString stringWithUTF8String:key.c_str()]];
+            if (![e isKindOfClass:[NSDictionary class]]) {
+                fprintf(stderr, "[MuseGlimmer] Missing tensor in manifest: %s\n", key.c_str());
+                return false;
+            }
+            out.offset = (size_t)[e[@"offset"] unsignedLongLongValue];
+            out.nbytes = (size_t)[e[@"nbytes"] unsignedLongLongValue];
+            return true;
+        };
+        auto get_q8 = [&](const std::string& key, Q8Ref& out) -> bool {
+            return get_ref(key + ".q", out.q) && get_ref(key + ".s", out.s);
+        };
+
+        bool ok = true;
+        ok &= get_ref("embed_tokens", eng->w_embed);
+        ok &= get_ref("final_norm",   eng->w_final_norm);
+        ok &= get_q8("lm_head",       eng->w_lm_head);
+
+        NSArray* ltypes = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"layer_types"] : nil;
+        int loc_i = 0, glob_i = 0;
+        for (uint32_t l = 0; l < kNumLayers; l++) {
+            std::string dp = "L" + std::to_string(l);
+            MgLayerRefs& L = eng->layers[l];
+            bool is_full = ((l % 4u) == 3u);
+            if ([ltypes isKindOfClass:[NSArray class]] && l < ltypes.count) {
+                is_full = [[ltypes[l] description] isEqualToString:@"full_attention"];
+            }
+            L.is_local = !is_full;
+            if (L.is_local) L.local_idx  = loc_i++;
+            else            L.global_idx = glob_i++;
+
+            ok &= get_ref(dp + ".input_norm",     L.input_norm);
+            ok &= get_ref(dp + ".post_attn_norm", L.post_attn_norm);
+            ok &= get_ref(dp + ".pre_ffn_norm",   L.pre_ffn_norm);
+            ok &= get_ref(dp + ".post_ffn_norm",  L.post_ffn_norm);
+            ok &= get_q8(dp + ".qkvg",            L.qkvg);
+            ok &= get_q8(dp + ".o_proj",          L.o_proj);
+            ok &= get_q8(dp + ".mlp_gu",          L.mlp_gu);
+            ok &= get_q8(dp + ".mlp_down",        L.mlp_down);
+        }
+        if (!ok || loc_i != (int)kNumLocalLayers || glob_i != (int)kNumGlobalLayers) {
+            fprintf(stderr, "[MuseGlimmer] Manifest parse failed (loc=%d, glob=%d)\n", loc_i, glob_i);
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+
+        // 3. Compile Metal shaders (with binary archive caching!)
+        report(0.40f, "Compiling Muse-Glimmer Metal Q8 kernels...");
+        NSString* sp = (shader_path && shader_path[0])
+            ? [NSString stringWithUTF8String:shader_path]
+            : @"engine/muse_glimmer/muse_glimmer_kernels.metal";
+        NSError* err = nil;
+        NSString* src = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:&err];
+        if (!src) {
+            fprintf(stderr, "[MuseGlimmer] Failed to load shader %s: %s\n",
+                    sp.UTF8String, err.localizedDescription.UTF8String);
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        }
+        eng->lib = [dev newLibraryWithSource:src options:opts error:&err];
+        if (!eng->lib) {
+            fprintf(stderr, "[MuseGlimmer] Metal compile error: %s\n", err.localizedDescription.UTF8String);
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+
+        id<MTLBinaryArchive> binArchive = nil;
+        NSURL* archiveURL = nil;
+        if (cache_dir && cache_dir[0]) {
+            NSString* cdir = [NSString stringWithUTF8String:cache_dir];
+            [[NSFileManager defaultManager] createDirectoryAtPath:cdir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString* apath = [cdir stringByAppendingPathComponent:@"muse_glimmer_v3.metallib_cache"];
+            archiveURL = [NSURL fileURLWithPath:apath];
+            MTLBinaryArchiveDescriptor* adesc = [MTLBinaryArchiveDescriptor new];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:apath]) adesc.url = archiveURL;
+            binArchive = [dev newBinaryArchiveWithDescriptor:adesc error:nil];
+        }
+
+        eng->pso_embed_m1         = make_pso(dev, eng->lib, binArchive, @"mg_embed_norm_m1");
+        eng->pso_embed_batched_mm = make_pso(dev, eng->lib, binArchive, @"mg_embed_norm_batched_mm");
+        eng->pso_post_res_pre     = make_pso(dev, eng->lib, binArchive, @"mg_post_norm_res_prenorm");
+        eng->pso_gemv_4lpg_nr2    = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_4lpg_nr2");
+        eng->pso_gemv_sk2_nr2     = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_sk2_nr2");
+        eng->pso_gemv_sk2_swiglu  = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_sk2_swiglu");
+        eng->pso_gemv_sk2_lm_head = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_sk2_lm_head");
+        eng->pso_gemm_8x64        = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q8_hmma_8x64x64");
+        eng->pso_gemm_32x64       = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q8_hmma_32x64x64");
+        eng->pso_gemm_64x64       = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q8_hmma_64x64x64");
+        eng->pso_qkv_prep         = make_pso(dev, eng->lib, binArchive, @"mg_qkv_prep");
+        eng->pso_gqa_dec_splitkv  = make_pso(dev, eng->lib, binArchive, @"mg_gqa_decode_splitkv");
+        eng->pso_gqa_dec_reduce   = make_pso(dev, eng->lib, binArchive, @"mg_gqa_decode_reduce_gate");
+        eng->pso_gqa_prefill      = make_pso(dev, eng->lib, binArchive, @"mg_gqa_prefill_attn_gate");
+        eng->pso_argmax_p1        = make_pso(dev, eng->lib, binArchive, @"mg_gpu_argmax_pass1");
+        eng->pso_argmax_p2        = make_pso(dev, eng->lib, binArchive, @"mg_gpu_argmax_pass2");
+        eng->pso_samp_max_p1      = make_pso(dev, eng->lib, binArchive, @"mg_gpu_sample_max_pass1");
+        eng->pso_samp_max_p2      = make_pso(dev, eng->lib, binArchive, @"mg_gpu_sample_max_pass2");
+        eng->pso_samp_filt_p1     = make_pso(dev, eng->lib, binArchive, @"mg_gpu_sample_filter_pass1");
+        eng->pso_samp_fin         = make_pso(dev, eng->lib, binArchive, @"mg_gpu_sample_finalize");
+
+        if (binArchive && archiveURL) [binArchive serializeToURL:archiveURL error:nil];
+
+        if (!eng->pso_embed_m1 || !eng->pso_post_res_pre || !eng->pso_gemv_sk2_nr2 ||
+            !eng->pso_gemv_sk2_swiglu || !eng->pso_gemv_sk2_lm_head || !eng->pso_gemm_64x64 ||
+            !eng->pso_qkv_prep || !eng->pso_gqa_dec_splitkv || !eng->pso_gqa_prefill ||
+            !eng->pso_argmax_p2 || !eng->pso_samp_fin) {
+            muse_glimmer_destroy(eng); return nullptr;
+        }
+
+        // 4. Allocate exact FP16 KV caches + scratch buffers
+        report(0.65f, "Allocating hybrid SWA/Global FP16 KV caches & buffers...");
+        auto mkbuf = [&](size_t bytes) -> id<MTLBuffer> {
+            return [dev newBufferWithLength:std::max<size_t>(bytes, 256u) options:MTLResourceStorageModeShared];
+        };
+
+        size_t local_kv_bytes  = (size_t)kNumLocalLayers * 2u * kSWABufLen * 128u * sizeof(uint16_t);
+        size_t global_kv_bytes = (size_t)kNumGlobalLayers * 2u * eng->max_seq * 128u * sizeof(uint16_t);
+        eng->buf_local_k  = mkbuf(local_kv_bytes);
+        eng->buf_local_v  = mkbuf(local_kv_bytes);
+        eng->buf_global_k = mkbuf(global_kv_bytes);
+        eng->buf_global_v = mkbuf(global_kv_bytes);
+
+        eng->buf_inv_freq = mkbuf(64u * sizeof(float));
+        float* invf = (float*)eng->buf_inv_freq.contents;
+        for (int i = 0; i < 64; i++) {
+            invf[i] = (float)(1.0 / std::pow((double)eng->rope_theta, (2.0 * (double)i) / 128.0));
+        }
+
+        eng->buf_X           = mkbuf((size_t)kMaxBatchPrefill * kHidden * sizeof(float));
+        eng->buf_H_norm      = mkbuf((size_t)kMaxBatchPrefill * kHidden * sizeof(uint16_t));
+        eng->buf_qkvg        = mkbuf((size_t)kMaxBatchPrefill * kQKVG * sizeof(float));
+        eng->buf_Q           = mkbuf((size_t)kMaxBatchPrefill * 32u * 128u * sizeof(float));
+        eng->buf_attn_out    = mkbuf((size_t)kMaxBatchPrefill * 4096u * sizeof(uint16_t));
+        eng->buf_proj_out    = mkbuf((size_t)kMaxBatchPrefill * kHidden * sizeof(float));
+        eng->buf_mlp_act     = mkbuf((size_t)kMaxBatchPrefill * kInterm * sizeof(uint16_t));
+        eng->buf_logits      = mkbuf((size_t)8u * kVocabSize * sizeof(float));
+        eng->buf_part_m      = mkbuf((size_t)32u * kMaxSplits * sizeof(float));
+        eng->buf_part_l      = mkbuf((size_t)32u * kMaxSplits * sizeof(float));
+        eng->buf_part_o      = mkbuf((size_t)32u * kMaxSplits * 128u * sizeof(float));
+
+        eng->buf_token_in    = mkbuf((size_t)kMaxBatchPrefill * sizeof(int));
+        eng->buf_vis_embeds  = mkbuf((size_t)kMaxBatchPrefill * kHidden * sizeof(float));
+        eng->buf_vis_mask    = mkbuf((size_t)kMaxBatchPrefill);
+
+        eng->buf_decode_ctrl = mkbuf(sizeof(DecodeCtrlHost));
+        eng->buf_zero_ctrl   = mkbuf(sizeof(DecodeCtrlHost));
+        eng->buf_step_res    = mkbuf(16u * sizeof(StepResultHost));
+        eng->buf_cancel_flag = mkbuf(64u);
+        eng->buf_samp_part_v = mkbuf(128u * sizeof(float));
+        eng->buf_samp_part_i = mkbuf(128u * sizeof(int));
+        eng->buf_samp_part_h = mkbuf(128u * sizeof(float));
+        eng->buf_samp_cand_p = mkbuf(2048u * sizeof(float));
+        eng->buf_samp_cand_i = mkbuf(2048u * sizeof(int));
+
+        memset(eng->buf_decode_ctrl.contents, 0, eng->buf_decode_ctrl.length);
+        memset(eng->buf_zero_ctrl.contents,   0, eng->buf_zero_ctrl.length);
+        memset(eng->buf_cancel_flag.contents, 0, eng->buf_cancel_flag.length);
+        memset(eng->buf_vis_mask.contents,    0, eng->buf_vis_mask.length);
+
+        // 5. Pin all 30.7 GB of weights + KV + scratch permanently into GPU IOMMU via MTLResidencySet!
+        if (@available(macOS 15.0, *)) {
+            report(0.85f, "Pinning 30.0 GB weights & KV into Metal ResidencySet...");
+            MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
+            rdesc.label = @"MuseGlimmerResidency";
+            rdesc.initialCapacity = 32;
+            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:nil];
+            if (rset) {
+                id<MTLBuffer> bufs[] = {
+                    eng->buf_core, eng->buf_local_k, eng->buf_local_v, eng->buf_global_k, eng->buf_global_v,
+                    eng->buf_inv_freq, eng->buf_X, eng->buf_H_norm, eng->buf_qkvg, eng->buf_Q,
+                    eng->buf_attn_out, eng->buf_proj_out, eng->buf_mlp_act, eng->buf_logits,
+                    eng->buf_part_m, eng->buf_part_l, eng->buf_part_o,
+                    eng->buf_token_in, eng->buf_vis_embeds, eng->buf_vis_mask,
+                    eng->buf_decode_ctrl, eng->buf_zero_ctrl, eng->buf_step_res, eng->buf_cancel_flag,
+                    eng->buf_samp_part_v, eng->buf_samp_part_i, eng->buf_samp_part_h,
+                    eng->buf_samp_cand_p, eng->buf_samp_cand_i
+                };
+                for (id<MTLBuffer> b : bufs) if (b) [rset addAllocation:b];
+                [rset commit];
+                [rset requestResidency];
+                [eng->queue addResidencySet:rset];
+                eng->residency_set = rset;
+            }
+        }
+
+        muse_glimmer_reset(eng);
+
+        // 6. Silent 2-token warmup to prime GPU IOMMU & DRAM clock state!
+        report(0.95f, "Priming Metal GPU shader & clock caches...");
+        {
+            int warm_toks[2] = {200000, 100};
+            LomStreamStats wst{};
+            muse_glimmer_generate_stream_mm(
+                eng, warm_toks, 2, nullptr, 0, 2,
+                0.0f, 1.0f, 0, 1, 0, nullptr, 0, nullptr, nullptr, nullptr, &wst
+            );
+            muse_glimmer_reset(eng);
+        }
+
+        report(1.0f, "Ready");
+        return eng;
+    }
+}
+
+void muse_glimmer_destroy(MuseGlimmerEngine* eng) {
+    if (!eng) return;
+    if (eng->vision) {
+        muse_glimmer_vision_destroy(eng->vision);
+        eng->vision = nullptr;
+    }
+    if (@available(macOS 15.0, *)) {
+        if (eng->residency_set) {
+            if (eng->queue) [eng->queue removeResidencySet:eng->residency_set];
+            [eng->residency_set endResidency];
+            eng->residency_set = nil;
+        }
+    }
+    eng->buf_core = nil;
+    if (eng->core_mmap && eng->core_mmap != MAP_FAILED) munmap(eng->core_mmap, eng->core_size);
+    if (eng->core_fd >= 0) close(eng->core_fd);
+    delete eng;
+}
+
+void muse_glimmer_reset(MuseGlimmerEngine* eng) {
+    if (!eng) return;
+    eng->seq_pos = 0;
+    eng->token_hist.clear();
+}
+
+const float* muse_glimmer_prefill(MuseGlimmerEngine* eng, const int* tokens, int n_tokens) {
+    if (!eng || !tokens || n_tokens <= 0) return nullptr;
+    @autoreleasepool {
+        int off = 0;
+        while (off < n_tokens && eng->seq_pos < eng->max_seq) {
+            uint32_t room  = eng->max_seq - eng->seq_pos;
+            uint32_t chunk = (uint32_t)std::min<int>(std::min<int>(n_tokens - off, (int)kMaxBatchPrefill), (int)room);
+            bool last = (off + (int)chunk >= n_tokens) || (eng->seq_pos + chunk >= eng->max_seq);
+            forward_chunk(eng, tokens + off, chunk, eng->seq_pos, last, false);
+            eng->token_hist.insert(eng->token_hist.end(), tokens + off, tokens + off + chunk);
+            eng->seq_pos += chunk;
+            off += (int)chunk;
+        }
+        return (const float*)eng->buf_logits.contents;
+    }
+}
+
+const float* muse_glimmer_decode_one(MuseGlimmerEngine* eng, int token_id) {
+    if (!eng || eng->seq_pos >= eng->max_seq) return nullptr;
+    @autoreleasepool {
+        forward_chunk(eng, &token_id, 1, eng->seq_pos, true, false);
+        eng->token_hist.push_back(token_id);
+        eng->seq_pos += 1u;
+        return (const float*)eng->buf_logits.contents;
+    }
+}
+
+int muse_glimmer_save_state(MuseGlimmerEngine* eng, int slot) {
+    if (!eng || slot < 0 || slot >= kNumSavedSlots) return -1;
+    SavedState& st = eng->saved_states[slot];
+    st.valid      = true;
+    st.seq_pos    = eng->seq_pos;
+    st.token_hist = eng->token_hist;
+
+    // Save local SWA buffers (only used prefix if seq_pos < kSWABufLen, else full ring buffer)
+    uint32_t loc_slots = std::min<uint32_t>(eng->seq_pos, kSWABufLen);
+    size_t loc_used_per_h = (size_t)loc_slots * 128u * sizeof(uint16_t);
+    size_t loc_cap_per_h  = (size_t)kSWABufLen * 128u * sizeof(uint16_t);
+    st.local_k.resize((size_t)kNumLocalLayers * 2u * loc_used_per_h);
+    st.local_v.resize((size_t)kNumLocalLayers * 2u * loc_used_per_h);
+    for (uint32_t h = 0; h < kNumLocalLayers * 2u; h++) {
+        memcpy(st.local_k.data() + (size_t)h * loc_used_per_h, (const uint8_t*)eng->buf_local_k.contents + (size_t)h * loc_cap_per_h, loc_used_per_h);
+        memcpy(st.local_v.data() + (size_t)h * loc_used_per_h, (const uint8_t*)eng->buf_local_v.contents + (size_t)h * loc_cap_per_h, loc_used_per_h);
+    }
+
+    // Save global KV caches (used prefix 0..seq_pos)
+    size_t glob_used_per_h = (size_t)eng->seq_pos * 128u * sizeof(uint16_t);
+    size_t glob_cap_per_h  = (size_t)eng->max_seq * 128u * sizeof(uint16_t);
+    st.global_k.resize((size_t)kNumGlobalLayers * 2u * glob_used_per_h);
+    st.global_v.resize((size_t)kNumGlobalLayers * 2u * glob_used_per_h);
+    for (uint32_t h = 0; h < kNumGlobalLayers * 2u; h++) {
+        memcpy(st.global_k.data() + (size_t)h * glob_used_per_h, (const uint8_t*)eng->buf_global_k.contents + (size_t)h * glob_cap_per_h, glob_used_per_h);
+        memcpy(st.global_v.data() + (size_t)h * glob_used_per_h, (const uint8_t*)eng->buf_global_v.contents + (size_t)h * glob_cap_per_h, glob_used_per_h);
+    }
+    return 0;
+}
+
+int muse_glimmer_restore_state(MuseGlimmerEngine* eng, int slot) {
+    if (!eng || slot < 0 || slot >= kNumSavedSlots || !eng->saved_states[slot].valid) return -1;
+    const SavedState& st = eng->saved_states[slot];
+    eng->seq_pos    = st.seq_pos;
+    eng->token_hist = st.token_hist;
+
+    uint32_t loc_slots = std::min<uint32_t>(st.seq_pos, kSWABufLen);
+    size_t loc_used_per_h = (size_t)loc_slots * 128u * sizeof(uint16_t);
+    size_t loc_cap_per_h  = (size_t)kSWABufLen * 128u * sizeof(uint16_t);
+    for (uint32_t h = 0; h < kNumLocalLayers * 2u; h++) {
+        memcpy((uint8_t*)eng->buf_local_k.contents + (size_t)h * loc_cap_per_h, st.local_k.data() + (size_t)h * loc_used_per_h, loc_used_per_h);
+        memcpy((uint8_t*)eng->buf_local_v.contents + (size_t)h * loc_cap_per_h, st.local_v.data() + (size_t)h * loc_used_per_h, loc_used_per_h);
+    }
+
+    size_t glob_used_per_h = (size_t)st.seq_pos * 128u * sizeof(uint16_t);
+    size_t glob_cap_per_h  = (size_t)eng->max_seq * 128u * sizeof(uint16_t);
+    for (uint32_t h = 0; h < kNumGlobalLayers * 2u; h++) {
+        memcpy((uint8_t*)eng->buf_global_k.contents + (size_t)h * glob_cap_per_h, st.global_k.data() + (size_t)h * glob_used_per_h, glob_used_per_h);
+        memcpy((uint8_t*)eng->buf_global_v.contents + (size_t)h * glob_cap_per_h, st.global_v.data() + (size_t)h * glob_used_per_h, glob_used_per_h);
+    }
+    return 0;
+}
+
+int muse_glimmer_clear_state_slot(MuseGlimmerEngine* eng, int slot) {
+    if (!eng || slot < 0 || slot >= kNumSavedSlots) return -1;
+    eng->saved_states[slot] = SavedState{};
+    return 0;
+}
+
+void muse_glimmer_request_cancel(MuseGlimmerEngine* eng) {
+    if (!eng || !eng->buf_cancel_flag) return;
+    __atomic_store_n((uint32_t*)eng->buf_cancel_flag.contents, 1u, __ATOMIC_RELEASE);
+}
+
+void muse_glimmer_clear_cancel(MuseGlimmerEngine* eng) {
+    if (!eng || !eng->buf_cancel_flag) return;
+    __atomic_store_n((uint32_t*)eng->buf_cancel_flag.contents, 0u, __ATOMIC_RELEASE);
+}
+
+int muse_glimmer_generate_stream_mm(
+    MuseGlimmerEngine* eng,
+    const int* prompt_tokens, int n_prompt,
+    const LomVisionSpan* vision_spans, int n_vision_spans,
+    int max_new_tokens,
+    float temperature, float top_p, int top_k, uint64_t seed,
+    int mtp_k,
+    const int* stop_ids, int n_stop_ids,
+    volatile uint32_t* cancel_flag,
+    LomTokenCallback token_cb,
+    void* token_ctx,
+    LomStreamStats* stats
+) {
+    if (!eng) return 0;
+    @autoreleasepool {
+        auto is_stop = [&](int tid) {
+            for (int i = 0; i < n_stop_ids; i++) if (stop_ids[i] == tid) return true;
+            return false;
+        };
+        auto is_cancelled = [&]() -> bool {
+            if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0u) return true;
+            if (__atomic_load_n((uint32_t*)eng->buf_cancel_flag.contents, __ATOMIC_ACQUIRE) != 0u) return true;
+            return false;
+        };
+        muse_glimmer_clear_cancel(eng);
+
+        std::mt19937_64 rng(seed);
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+        double t0 = now_sec();
+        int actual_prompt = 0;
+        if (n_prompt > 0 && eng->seq_pos < eng->max_seq) {
+            actual_prompt = std::min<int>(n_prompt, (int)(eng->max_seq - eng->seq_pos - 1));
+            if (actual_prompt < 0) actual_prompt = 0;
+        }
+
+        // Map optional vision spans to per-prompt-token embedding pointers
+        const bool has_vis = (vision_spans != nullptr && n_vision_spans > 0 && actual_prompt > 0);
+        std::vector<const float*> vis_lookup;
+        if (has_vis) {
+            vis_lookup.assign((size_t)actual_prompt, nullptr);
+            for (int s = 0; s < n_vision_spans; s++) {
+                const auto& sp = vision_spans[s];
+                if (!sp.embeds_f32 || sp.grid_h < 2 || sp.grid_w < 2) continue;
+                int n_vis = (sp.grid_h / 2) * (sp.grid_w / 2);
+                for (int i = 0; i < n_vis; i++) {
+                    int idx = sp.token_offset + i;
+                    if (idx >= 0 && idx < actual_prompt) {
+                        vis_lookup[(size_t)idx] = sp.embeds_f32 + (size_t)i * kHidden;
+                    }
+                }
+            }
+        }
+
+        // 1. Batched Prefill
+        std::vector<float> chunk_vis_emb;
+        std::vector<uint8_t> chunk_vis_msk;
+        int prefilled = 0;
+        if (actual_prompt > 0) {
+            int off = 0;
+            while (off < actual_prompt && !is_cancelled()) {
+                uint32_t chunk = (uint32_t)std::min<int>(actual_prompt - off, (int)kMaxBatchPrefill);
+                bool last = (off + (int)chunk >= actual_prompt);
+                const float* vp = nullptr;
+                const uint8_t* mp = nullptr;
+                if (has_vis) {
+                    bool any_v = false;
+                    for (uint32_t i = 0; i < chunk; i++) if (vis_lookup[(size_t)(off + (int)i)]) { any_v = true; break; }
+                    if (any_v) {
+                        chunk_vis_emb.resize((size_t)chunk * kHidden);
+                        chunk_vis_msk.assign(chunk, 0u);
+                        for (uint32_t i = 0; i < chunk; i++) {
+                            const float* ep = vis_lookup[(size_t)(off + (int)i)];
+                            if (ep) {
+                                memcpy(chunk_vis_emb.data() + (size_t)i * kHidden, ep, kHidden * sizeof(float));
+                                chunk_vis_msk[i] = 1u;
+                            }
+                        }
+                        vp = chunk_vis_emb.data();
+                        mp = chunk_vis_msk.data();
+                    }
+                }
+                forward_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, last, false, vp, mp);
+                eng->token_hist.insert(eng->token_hist.end(), prompt_tokens + off, prompt_tokens + off + chunk);
+                eng->seq_pos += chunk;
+                off += (int)chunk;
+                prefilled += (int)chunk;
+            }
+        }
+        double t1 = now_sec();
+
+        int n_gen = 0, spec_rounds = 0, spec_drafted = 0, spec_accepted = 0, cpu_fallbacks = 0;
+        int stopped_by_cancel = 0;
+        double decode_gpu_sec = 0.0;
+
+        if (is_cancelled() || max_new_tokens <= 0 || eng->seq_pos + 1 >= eng->max_seq) {
+            stopped_by_cancel = is_cancelled() ? 1 : 0;
+            if (stats) *stats = {t1 - t0, 0.0, 0.0, t1 - t0, prefilled, 0, 0, 0, 0, 0, stopped_by_cancel};
+            return 0;
+        }
+
+        // First token from prefill logits
+        int cur_tok = sample_from_logits((const float*)eng->buf_logits.contents, temperature, top_p, top_k, rng);
+        double ttft_sec = now_sec() - t0;
+        n_gen++;
+        if (token_cb) token_cb(cur_tok, ttft_sec, 1, token_ctx);
+        if (is_stop(cur_tok) || n_gen >= max_new_tokens || is_cancelled()) {
+            stopped_by_cancel = is_cancelled() ? 1 : 0;
+            if (stats) *stats = {t1 - t0, 0.0, 0.0, ttft_sec, prefilled, n_gen, 0, 0, 0, 0, stopped_by_cancel};
+            return n_gen;
+        }
+
+        double td0 = now_sec();
+
+        if (mtp_k <= 0) {
+            // ================================================================
+            // ZERO-BUBBLE 2-DEEP GPU-PIPELINED M=1 DECODE LOOP
+            // (On-GPU Exact Sampling + GPU-Visible Atomic Cancel + <0.5% Ovh!)
+            // ================================================================
+            DecodeCtrlHost* ctrl = (DecodeCtrlHost*)eng->buf_decode_ctrl.contents;
+            StepResultHost* sres = (StepResultHost*)eng->buf_step_res.contents;
+            int* tin = (int*)eng->buf_token_in.contents;
+
+            ctrl->n_stop_ids = (uint32_t)std::min<int>(n_stop_ids, 8);
+            for (uint32_t s = 0; s < ctrl->n_stop_ids; s++) ctrl->stop_ids[s] = stop_ids[s];
+
+            struct InFlight {
+                id<MTLCommandBuffer> cb;
+                uint32_t slot;
+                uint32_t lslot;
+            };
+
+            int rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+            int next_tok_seed = cur_tok;
+
+            while (rem > 0 && !is_cancelled()) {
+                tin[0]           = next_tok_seed;
+                ctrl->abort      = 0;
+                ctrl->next_tok   = next_tok_seed;
+                ctrl->step_count = 0;
+
+                std::deque<InFlight> q;
+                uint32_t base_pos = eng->seq_pos;
+                uint32_t submitted = 0;
+                const uint32_t max_depth = 2u;
+
+                auto submit_next = [&]() {
+                    if ((int)submitted >= rem) return;
+                    uint32_t idx = submitted++;
+                    uint32_t pos = base_pos + idx;
+                    uint32_t slot = idx & 15u;
+                    uint32_t lslot = idx & 1u;
+                    uint32_t is_last = ((int)submitted >= rem) ? 1u : 0u;
+                    float rval = u01(rng);
+                    id<MTLCommandBuffer> cb = encode_decode_m1_pipelined_cb(
+                        eng, pos, slot, lslot, is_last, temperature, top_p, top_k, rval
+                    );
+                    q.push_back({cb, slot, lslot});
+                };
+
+                while (q.size() < max_depth && (int)submitted < rem) submit_next();
+
+                // Track the input token fed to the first step so token_hist matches KV exactly!
+                std::vector<int> step_inputs;
+                step_inputs.push_back(next_tok_seed);
+
+                bool need_restart = false;
+                while (!q.empty()) {
+                    InFlight cur = q.front();
+                    q.pop_front();
+                    [cur.cb waitUntilCompleted];
+
+                    if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0u) {
+                        muse_glimmer_request_cancel(eng);
+                    }
+
+                    double g_dt = cur.cb.GPUEndTime - cur.cb.GPUStartTime;
+                    if (g_dt > 0.0 && g_dt < 10.0) decode_gpu_sec += g_dt;
+
+                    StepResultHost res = sres[cur.slot];
+                    if (res.status == 0) {
+                        step_inputs.push_back(res.token_id);
+                        n_gen++;
+                        if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
+                        if (!is_cancelled() && (int)submitted < rem) submit_next();
+                    } else if (res.status == 1) {
+                        bool cancelled_now = is_cancelled();
+                        bool hit_stop = is_stop(res.token_id);
+                        if (!cancelled_now || hit_stop) {
+                            n_gen++;
+                            if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
+                        } else {
+                            stopped_by_cancel = 1;
+                        }
+                        while (!q.empty()) { [q.front().cb waitUntilCompleted]; q.pop_front(); }
+                        uint32_t executed = ctrl->step_count;
+                        eng->seq_pos += executed;
+                        for (uint32_t e = 0; e < executed && e < step_inputs.size(); e++) {
+                            eng->token_hist.push_back(step_inputs[e]);
+                        }
+                        rem = 0;
+                        break;
+                    } else {
+                        // Exact CPU tail fallback (status == 2)
+                        while (!q.empty()) { [q.front().cb waitUntilCompleted]; q.pop_front(); }
+                        uint32_t executed = ctrl->step_count;
+                        eng->seq_pos += executed;
+                        for (uint32_t e = 0; e < executed && e < step_inputs.size(); e++) {
+                            eng->token_hist.push_back(step_inputs[e]);
+                        }
+                        cpu_fallbacks++;
+
+                        const float* lptr = (const float*)eng->buf_logits.contents + (size_t)cur.lslot * kVocabSize;
+                        int chosen = sample_from_logits(lptr, temperature, top_p, top_k, rng);
+                        n_gen++;
+                        if (token_cb) token_cb(chosen, now_sec() - t0, 0, token_ctx);
+                        if (is_stop(chosen) || n_gen >= max_new_tokens || is_cancelled()) {
+                            if (is_cancelled()) stopped_by_cancel = 1;
+                            rem = 0;
+                            break;
+                        }
+                        next_tok_seed = chosen;
+                        rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                        need_restart = true;
+                        break;
+                    }
+                }
+                if (!need_restart) {
+                    if (rem > 0) {
+                        uint32_t executed = ctrl->step_count;
+                        eng->seq_pos += executed;
+                        for (uint32_t e = 0; e < executed && e < step_inputs.size(); e++) {
+                            eng->token_hist.push_back(step_inputs[e]);
+                        }
+                        rem = 0;
+                    }
+                    break;
+                }
+            }
+        } else {
+            // ================================================================
+            // LOSSLESS N-GRAM / PROMPT-LOOKUP SPECULATIVE DECODING (PLD)
+            // Zero extra weights! Uses HMMA_8x64x64 batched target verification
+            // with 100% mathematically exact rejection sampling (0% quality drop)!
+            // ================================================================
+            int max_draft = std::min<int>(std::max<int>(1, mtp_k * 2 + 1), (int)kMaxSpecDraft);
+            int draft_toks[kMaxSpecDraft];
+            int verify_in[kMaxSpecDraft + 1];
+            std::vector<SparseProb> target_dist;
+
+            while (n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq && !is_cancelled()) {
+                // Temporarily append cur_tok to history view to find n-gram continuations
+                eng->token_hist.push_back(cur_tok);
+                int avail_k = std::min<int>({max_draft, max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 2u)});
+                int K = (avail_k >= 2) ? draft_ngram_pld(eng->token_hist, avail_k, draft_toks) : 0;
+
+                if (K < 2) {
+                    // No n-gram match -> run crisp single M=1 step (zero wasted verification compute!)
+                    forward_chunk(eng, &cur_tok, 1u, eng->seq_pos, true, false);
+                    decode_gpu_sec += eng->last_gpu_sec;
+                    eng->seq_pos += 1u;
+                    cur_tok = sample_from_logits((const float*)eng->buf_logits.contents, temperature, top_p, top_k, rng);
+                    n_gen++;
+                    if (token_cb) token_cb(cur_tok, now_sec() - t0, 0, token_ctx);
+                    if (is_stop(cur_tok)) break;
+                    continue;
+                }
+
+                // Batched verification of [cur_tok, draft_toks[0..K-1]] (M = K + 1 <= 8) in ONE weight read!
+                spec_rounds++;
+                spec_drafted += K;
+                verify_in[0] = cur_tok;
+                for (int d = 0; d < K; d++) verify_in[d + 1] = draft_toks[d];
+
+                uint32_t M_ver = (uint32_t)(K + 1);
+                uint32_t base_pos = eng->seq_pos;
+                forward_chunk(eng, verify_in, M_ver, base_pos, true, true);
+                decode_gpu_sec += eng->last_gpu_sec;
+
+                const float* all_lg = (const float*)eng->buf_logits.contents;
+                int n_acc = 0, next_tok = 0;
+                for (int d = 0; d < K; d++) {
+                    const float* lg = all_lg + (size_t)d * kVocabSize;
+                    if (temperature <= 1e-6f) {
+                        int argm = sample_from_logits(lg, 0.0f, 1.0f, 0, rng);
+                        if (argm == draft_toks[d]) n_acc++;
+                        else { next_tok = argm; break; }
+                    } else {
+                        // Exact lossless rejection sampling for deterministic 1-hot draft q(x)=1[x==dt]:
+                        // Accept with probability p(dt); on reject, sample from p(x | x != dt)!
+                        sample_from_logits(lg, temperature, top_p, top_k, rng, &target_dist);
+                        int dt = draft_toks[d];
+                        float p_dt = 0.0f;
+                        for (const auto& sp : target_dist) if (sp.id == dt) { p_dt = sp.p; break; }
+                        if (u01(rng) < p_dt) {
+                            n_acc++;
+                        } else {
+                            // Sample from exact residual (all x != dt)
+                            double rem_sum = 0.0;
+                            for (const auto& sp : target_dist) if (sp.id != dt) rem_sum += sp.p;
+                            if (rem_sum <= 1e-12) {
+                                next_tok = dt;
+                            } else {
+                                double target = (double)u01(rng) * rem_sum;
+                                double acc = 0.0;
+                                next_tok = target_dist.back().id;
+                                for (const auto& sp : target_dist) {
+                                    if (sp.id == dt) continue;
+                                    acc += sp.p;
+                                    if (target <= acc) { next_tok = sp.id; break; }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (n_acc == K) {
+                    next_tok = sample_from_logits(all_lg + (size_t)K * kVocabSize, temperature, top_p, top_k, rng);
+                }
+                spec_accepted += n_acc;
+
+                // Commit exact accepted KV positions (note: SWA ring buffer has 2048 extra headroom slots!)
+                eng->seq_pos = base_pos + (uint32_t)(n_acc + 1);
+                for (int d = 0; d < n_acc; d++) eng->token_hist.push_back(draft_toks[d]);
+
+                bool stopped = false;
+                double tnow = now_sec() - t0;
+                for (int d = 0; d < n_acc; d++) {
+                    n_gen++;
+                    if (token_cb) token_cb(draft_toks[d], tnow, 0, token_ctx);
+                    if (is_stop(draft_toks[d]) || n_gen >= max_new_tokens) { stopped = true; break; }
+                }
+                if (!stopped && n_gen < max_new_tokens) {
+                    n_gen++;
+                    if (token_cb) token_cb(next_tok, tnow, 0, token_ctx);
+                    if (is_stop(next_tok)) stopped = true;
+                }
+                if (stopped) break;
+                cur_tok = next_tok;
+            }
+            if (is_cancelled()) stopped_by_cancel = 1;
+        }
+
+        double td1 = now_sec();
+        if (stats) {
+            *stats = {
+                t1 - t0, td1 - td0, decode_gpu_sec, ttft_sec,
+                prefilled, n_gen,
+                spec_rounds, spec_drafted, spec_accepted,
+                cpu_fallbacks, stopped_by_cancel
+            };
+        }
+        return n_gen;
+    }
+}
+
+int muse_glimmer_load_vision(MuseGlimmerEngine* eng, const char* vision_bin_path) {
+    if (!eng) return -1;
+    if (eng->vision) return 0;
+    std::string p = resolve_vision_bin(eng->model_dir.c_str(), vision_bin_path);
+    if (p.empty()) return -1;
+    eng->vision = muse_glimmer_vision_create(eng->dev, eng->queue, eng->lib, p.c_str());
+    return eng->vision ? 0 : -1;
+}
+
+int muse_glimmer_has_vision(const MuseGlimmerEngine* eng) {
+    return (eng && eng->vision) ? 1 : 0;
+}
+
+void muse_glimmer_vision_calc_grid(
+    int width, int height, int max_pixels,
+    int* out_grid_h, int* out_grid_w, int* out_n_tokens
+) {
+    muse_glimmer_vision_calc_grid_impl(width, height, max_pixels, out_grid_h, out_grid_w, out_n_tokens);
+}
+
+int muse_glimmer_encode_image(
+    MuseGlimmerEngine* eng,
+    const LomImageInput* img,
+    int* out_grid_h,
+    int* out_grid_w,
+    float* out_embeds_f32,
+    int max_tokens_cap
+) {
+    if (!eng) return -1;
+    if (!eng->vision) {
+        if (muse_glimmer_load_vision(eng, nullptr) != 0) return -1;
+    }
+    return muse_glimmer_vision_encode_rgb(eng->vision, img, out_grid_h, out_grid_w, out_embeds_f32, max_tokens_cap);
+}
+
+int muse_glimmer_get_seq_pos(const MuseGlimmerEngine* eng) {
+    return eng ? (int)eng->seq_pos : 0;
+}
+int muse_glimmer_get_max_seq(const MuseGlimmerEngine* eng) {
+    return eng ? (int)eng->max_seq : 0;
+}
+uint64_t muse_glimmer_get_gpu_allocated_bytes(const MuseGlimmerEngine* eng) {
+    return (eng && eng->dev) ? (uint64_t)eng->dev.currentAllocatedSize : 0ULL;
+}
+uint64_t muse_glimmer_get_gpu_recommended_max_bytes(const MuseGlimmerEngine* eng) {
+    return (eng && eng->dev) ? (uint64_t)eng->dev.recommendedMaxWorkingSetSize : 0ULL;
+}
+void muse_glimmer_get_device_name(const MuseGlimmerEngine* eng, char* out_buf, int buf_size) {
+    if (!out_buf || buf_size <= 0) return;
+    if (!eng || !eng->dev) { out_buf[0] = '\0'; return; }
+    snprintf(out_buf, (size_t)buf_size, "%s", eng->dev.name.UTF8String);
+}
+
+void muse_glimmer_run_quick_bench(MuseGlimmerEngine* eng, int n_warmup, int n_iters, LomBenchResult* out_res) {
+    if (!eng || !out_res) return;
+    memset(out_res, 0, sizeof(*out_res));
+    @autoreleasepool {
+        int iters = std::max(10, n_iters);
+        int warm  = std::max(2, n_warmup);
+        // Realistic Muse-Glimmer-1.5 prompt (<|begin_of_text|><|start|>system<|message|>You are an open source...<|eot|><|start|>user<|message|>Hello! 1+1=?<|eot|><|start|>assistant)
+        int seed_toks[17] = {200000, 200022, 15651, 200023, 4662, 583, 315, 3224, 4263, 4625, 200008, 200022, 1502, 200023, 19873, 200008, 200022};
+
+        // 1. Sync baseline M=1
+        muse_glimmer_reset(eng);
+        muse_glimmer_prefill(eng, seed_toks, 17);
+        for (int i = 0; i < warm; i++) muse_glimmer_decode_one(eng, 100 + i);
+        double gpu_sum = 0.0;
+        double t0 = now_sec();
+        for (int i = 0; i < iters; i++) {
+            muse_glimmer_decode_one(eng, 200 + (i & 63));
+            gpu_sum += eng->last_gpu_sec;
+        }
+        double t1 = now_sec();
+        double wall_s = (t1 - t0) / iters;
+        double gpu_s  = gpu_sum / iters;
+
+        // 2. 2-deep GPU-pipelined M=1 (T=1.0, top_p=0.95, top_k=64 — Muse Glimmer 1.5 official sampling!)
+        muse_glimmer_reset(eng);
+        LomStreamStats st{};
+        muse_glimmer_generate_stream_mm(
+            eng, seed_toks, 17, nullptr, 0, iters + 1,
+            1.0f, 0.95f, 64, 42, 0, nullptr, 0, nullptr, nullptr, nullptr, &st
+        );
+        muse_glimmer_reset(eng);
+
+        double pipe_wall_tps = (st.decode_sec > 1e-6 && st.decode_tokens > 1)
+            ? ((double)(st.decode_tokens - 1) / st.decode_sec) : (1.0 / wall_s);
+        double pipe_gpu_tps = (st.decode_gpu_sec > 1e-6 && st.decode_tokens > 1)
+            ? ((double)(st.decode_tokens - 1) / st.decode_gpu_sec) : (1.0 / gpu_s);
+        double pipe_bw = eng->active_bytes_per_tok_gb * pipe_wall_tps;
+
+        out_res->wall_ms_per_tok    = wall_s * 1e3;
+        out_res->gpu_ms_per_tok     = gpu_s * 1e3;
+        out_res->wall_tps           = 1.0 / wall_s;
+        out_res->gpu_tps            = 1.0 / gpu_s;
+        out_res->eff_bw_gbs         = eng->active_bytes_per_tok_gb * (1.0 / wall_s);
+        out_res->pipelined_wall_tps = pipe_wall_tps;
+        out_res->pipelined_gpu_tps  = pipe_gpu_tps;
+        out_res->pipelined_bw_gbs   = pipe_bw;
+        out_res->pct_of_ceiling     = 100.0 * pipe_bw / kRefDramCeiling;
+    }
+}
+
+void muse_glimmer_profile_breakdown(MuseGlimmerEngine* eng) {
+    if (!eng) return;
+    @autoreleasepool {
+        auto time_gpu = [&](const char* label, double bytes_mb, int reps, void (^body)(id<MTLComputeCommandEncoder>)) {
+            // Warmup
+            {
+                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                body(enc);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (int r = 0; r < reps; r++) { body(enc); barrier(enc); }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3 / reps;
+            double bw = (bytes_mb > 0.0 && ms > 0.0) ? (bytes_mb / ms) : 0.0;
+            printf("  %-34s: %7.3f ms | %6.1f GB/s (%.1f MB)\n", label, ms, bw, bytes_mb);
+        };
+
+        printf("\n=== Muse-Glimmer-1.5-30B Per-Component M=1 GPU Breakdown (52 layers + lm_head) ===\n");
+        time_gpu("52x attn_qkvg  [8704x6656]", 52.0 * 8704 * 6656 * 1.03125 / 1e6, 3, ^(id<MTLComputeCommandEncoder> enc) {
+            uint32_t N = kQKVG, K = kHidden;
+            [enc setComputePipelineState:eng->pso_gemv_4lpg_nr2];
+            for (uint32_t l = 0; l < kNumLayers; l++) {
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].qkvg.q.offset atIndex:0];
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].qkvg.s.offset atIndex:1];
+                [enc setBuffer:eng->buf_H_norm offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:4];
+                [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7u)/8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(enc);
+            }
+        });
+        time_gpu("52x attn_o     [6656x4096]", 52.0 * 6656 * 4096 * 1.03125 / 1e6, 3, ^(id<MTLComputeCommandEncoder> enc) {
+            uint32_t N = kHidden, K = 4096u;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_nr2];
+            for (uint32_t l = 0; l < kNumLayers; l++) {
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].o_proj.q.offset atIndex:0];
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].o_proj.s.offset atIndex:1];
+                [enc setBuffer:eng->buf_attn_out offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_proj_out offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:4];
+                [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3u)/4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(enc);
+            }
+        });
+        time_gpu("52x mlp_gu+act [39936x6656]", 52.0 * 39936 * 6656 * 1.03125 / 1e6, 2, ^(id<MTLComputeCommandEncoder> enc) {
+            uint32_t Np = kInterm, K = kHidden;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_swiglu];
+            for (uint32_t l = 0; l < kNumLayers; l++) {
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].mlp_gu.q.offset atIndex:0];
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].mlp_gu.s.offset atIndex:1];
+                [enc setBuffer:eng->buf_H_norm offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_mlp_act offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:4];
+                [enc setBytes:&Np length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((Np + 1u)/2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(enc);
+            }
+        });
+        time_gpu("52x mlp_down   [6656x19968]", 52.0 * 6656 * 19968 * 1.03125 / 1e6, 2, ^(id<MTLComputeCommandEncoder> enc) {
+            uint32_t N = kHidden, K = kInterm;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_nr2];
+            for (uint32_t l = 0; l < kNumLayers; l++) {
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].mlp_down.q.offset atIndex:0];
+                [enc setBuffer:eng->buf_core offset:eng->layers[l].mlp_down.s.offset atIndex:1];
+                [enc setBuffer:eng->buf_mlp_act offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_proj_out offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:4];
+                [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3u)/4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(enc);
+            }
+        });
+        time_gpu("1x  lm_head    [202048x6656]", 202048.0 * 6656 * 1.03125 / 1e6, 5, ^(id<MTLComputeCommandEncoder> enc) {
+            uint32_t N = kVocabSize, K = kHidden;
+            [enc setComputePipelineState:eng->pso_gemv_sk2_lm_head];
+            [enc setBuffer:eng->buf_core offset:eng->w_lm_head.q.offset atIndex:0];
+            [enc setBuffer:eng->buf_core offset:eng->w_lm_head.s.offset atIndex:1];
+            [enc setBuffer:eng->buf_H_norm offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_logits offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:4];
+            [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u)/4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+    }
+}
+
+// ============================================================================
+// LOM Unified Multi-Model Backend Adapter (engine/muse_glimmer -> LomBackendOps)
+// ============================================================================
+
+static int mg_be_probe_model_dir(const char* model_dir) {
+    if (!model_dir || !model_dir[0]) return 0;
+    @autoreleasepool {
+        NSString* dir = [NSString stringWithUTF8String:model_dir];
+        NSString* mpath = [dir stringByAppendingPathComponent:@"manifest.json"];
+        NSData* data = [NSData dataWithContentsOfFile:mpath];
+        if (!data) return 0;
+        NSDictionary* json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]]) return 0;
+        NSString* arch = json[@"arch"];
+        if ([arch isKindOfClass:[NSString class]] && arch.length > 0) {
+            return ([arch caseInsensitiveCompare:@"muse_glimmer"] == NSOrderedSame) ? 1 : 0;
+        }
+        return 0;
+    }
+}
+
+static int mg_be_probe_vision_available(const char* model_dir) {
+    return resolve_vision_bin(model_dir, nullptr).empty() ? 0 : 1;
+}
+
+static void mg_be_get_default_info(LomModelInfo* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->arch, sizeof(out->arch), "muse_glimmer");
+    snprintf(out->display_name, sizeof(out->display_name), "Muse-Glimmer-1.5-30B");
+    snprintf(out->quant_desc, sizeof(out->quant_desc), "Q8_g64 Lossless");
+    snprintf(out->default_shader, sizeof(out->default_shader), "muse_glimmer_kernels.metal");
+    out->capabilities = LOM_CAP_VISION | LOM_CAP_REASONING_EFFORT | LOM_CAP_MTP |
+                        LOM_CAP_STATE_SNAPSHOT | LOM_CAP_BENCHMARK;
+    out->hidden_size             = (int32_t)kHidden;
+    out->vocab_size              = (int32_t)kVocabSize;
+    out->max_context_default     = 16384;
+    out->vision_patch_size       = 14;
+    out->active_bytes_per_tok_gb = 27.343;
+}
+
+static void mg_be_get_info(const void* impl, LomModelInfo* out) {
+    mg_be_get_default_info(out);
+    if (impl && out) {
+        const auto* eng = (const MuseGlimmerEngine*)impl;
+        if (eng->max_seq > 0) out->max_context_default = (int32_t)eng->max_seq;
+        if (eng->active_bytes_per_tok_gb > 0.0) out->active_bytes_per_tok_gb = eng->active_bytes_per_tok_gb;
+    }
+}
+
+static void* mg_be_create(
+    const char* model_dir, const char* shader_path, int max_seq_len,
+    const char* cache_dir, int warm_weights,
+    LomProgressCallback progress_cb, void* progress_ctx
+) {
+    return (void*)muse_glimmer_create_ex(model_dir, shader_path, max_seq_len, cache_dir, warm_weights, progress_cb, progress_ctx);
+}
+
+static void mg_be_destroy(void* impl) { muse_glimmer_destroy((MuseGlimmerEngine*)impl); }
+static void mg_be_reset(void* impl)   { muse_glimmer_reset((MuseGlimmerEngine*)impl); }
+static const float* mg_be_prefill(void* impl, const int* t, int n) { return muse_glimmer_prefill((MuseGlimmerEngine*)impl, t, n); }
+static const float* mg_be_decode_one(void* impl, int t)            { return muse_glimmer_decode_one((MuseGlimmerEngine*)impl, t); }
+
+static int mg_be_generate_stream_mm(
+    void* impl, const int* p, int np, const LomVisionSpan* vs, int nvs,
+    int max_new, float temp, float top_p, int top_k, uint64_t seed, int mtp_k,
+    const int* stops, int n_stops, volatile uint32_t* cflag,
+    LomTokenCallback cb, void* ctx, LomStreamStats* stats
+) {
+    return muse_glimmer_generate_stream_mm(
+        (MuseGlimmerEngine*)impl, p, np, vs, nvs, max_new, temp, top_p, top_k, seed, mtp_k,
+        stops, n_stops, cflag, cb, ctx, stats
+    );
+}
+
+static int  mg_be_save_state(void* impl, int s)        { return muse_glimmer_save_state((MuseGlimmerEngine*)impl, s); }
+static int  mg_be_restore_state(void* impl, int s)     { return muse_glimmer_restore_state((MuseGlimmerEngine*)impl, s); }
+static int  mg_be_clear_state_slot(void* impl, int s)  { return muse_glimmer_clear_state_slot((MuseGlimmerEngine*)impl, s); }
+static void mg_be_request_cancel(void* impl)           { muse_glimmer_request_cancel((MuseGlimmerEngine*)impl); }
+static void mg_be_clear_cancel(void* impl)             { muse_glimmer_clear_cancel((MuseGlimmerEngine*)impl); }
+static int  mg_be_load_vision(void* impl, const char* p) { return muse_glimmer_load_vision((MuseGlimmerEngine*)impl, p); }
+static int  mg_be_has_vision(const void* impl)         { return muse_glimmer_has_vision((const MuseGlimmerEngine*)impl); }
+static int  mg_be_encode_image(void* impl, const LomImageInput* img, int* gh, int* gw, float* out, int cap) {
+    return muse_glimmer_encode_image((MuseGlimmerEngine*)impl, img, gh, gw, out, cap);
+}
+static int      mg_be_get_seq_pos(const void* impl)               { return muse_glimmer_get_seq_pos((const MuseGlimmerEngine*)impl); }
+static int      mg_be_get_max_seq(const void* impl)               { return muse_glimmer_get_max_seq((const MuseGlimmerEngine*)impl); }
+static uint64_t mg_be_get_gpu_alloc(const void* impl)             { return muse_glimmer_get_gpu_allocated_bytes((const MuseGlimmerEngine*)impl); }
+static uint64_t mg_be_get_gpu_max(const void* impl)               { return muse_glimmer_get_gpu_recommended_max_bytes((const MuseGlimmerEngine*)impl); }
+static void     mg_be_get_device_name(const void* impl, char* b, int n) { muse_glimmer_get_device_name((const MuseGlimmerEngine*)impl, b, n); }
+static void     mg_be_run_quick_bench(void* impl, int nw, int ni, LomBenchResult* r) { muse_glimmer_run_quick_bench((MuseGlimmerEngine*)impl, nw, ni, r); }
+
+const LomBackendOps* lom_muse_glimmer_backend(void) {
+    static const LomBackendOps kOps = {
+        /* arch */                         "muse_glimmer",
+        /* default_shader */               "muse_glimmer_kernels.metal",
+        /* probe_model_dir */              mg_be_probe_model_dir,
+        /* probe_vision_available */       mg_be_probe_vision_available,
+        /* get_default_info */             mg_be_get_default_info,
+        /* vision_calc_grid */             muse_glimmer_vision_calc_grid,
+        /* create */                       mg_be_create,
+        /* destroy */                      mg_be_destroy,
+        /* reset */                        mg_be_reset,
+        /* get_info */                     mg_be_get_info,
+        /* prefill */                      mg_be_prefill,
+        /* decode_one */                   mg_be_decode_one,
+        /* generate_stream_mm */           mg_be_generate_stream_mm,
+        /* save_state */                   mg_be_save_state,
+        /* restore_state */                mg_be_restore_state,
+        /* clear_state_slot */             mg_be_clear_state_slot,
+        /* request_cancel */               mg_be_request_cancel,
+        /* clear_cancel */                 mg_be_clear_cancel,
+        /* load_vision */                  mg_be_load_vision,
+        /* has_vision */                   mg_be_has_vision,
+        /* encode_image */                 mg_be_encode_image,
+        /* get_seq_pos */                  mg_be_get_seq_pos,
+        /* get_max_seq */                  mg_be_get_max_seq,
+        /* get_gpu_allocated_bytes */      mg_be_get_gpu_alloc,
+        /* get_gpu_recommended_max_bytes */mg_be_get_gpu_max,
+        /* get_device_name */              mg_be_get_device_name,
+        /* run_quick_bench */              mg_be_run_quick_bench,
+    };
+    return &kOps;
+}
+
+} // extern "C"

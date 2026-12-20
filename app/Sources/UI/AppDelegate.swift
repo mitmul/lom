@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let idx = args.firstIndex(of: "--effort"), idx + 1 < args.count {
             overrideEffort = ReasoningEffort(rawValue: args[idx + 1])
         }
+        var overrideModelPath: String? = nil
+        if let idx = args.firstIndex(of: "--model"), idx + 1 < args.count {
+            overrideModelPath = args[idx + 1]
+        }
         var selfTestAttachPath: String? = nil
         if let idx = args.firstIndex(of: "--self-test-attach"), idx + 1 < args.count {
             selfTestAttachPath = args[idx + 1]
@@ -25,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             selfTest: selfTest,
             screenshotPath: screenshotPath,
             overrideEffort: overrideEffort,
+            overrideModelPath: overrideModelPath,
             selfTestAttachPath: selfTestAttachPath
         )
         self.mainWindowController = wc

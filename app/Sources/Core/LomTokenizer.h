@@ -29,14 +29,17 @@ void          lom_tok_destroy(LomTokenizer* tok);
 
 const char* lom_tok_arch(const LomTokenizer* tok);
 int32_t     lom_tok_vocab_size(const LomTokenizer* tok);
-int32_t     lom_tok_eos_id(const LomTokenizer* tok);          // e.g. <|im_end|>
-int32_t     lom_tok_eot_id(const LomTokenizer* tok);          // e.g. <|endoftext|>
-int32_t     lom_tok_im_start_id(const LomTokenizer* tok);     // e.g. <|im_start|> (-1 if unused)
+int32_t     lom_tok_bos_id(const LomTokenizer* tok);          // e.g. <|begin_of_text|> (-1 if unused)
+int32_t     lom_tok_eos_id(const LomTokenizer* tok);          // e.g. <|im_end|> or <|eot|>
+int32_t     lom_tok_eot_id(const LomTokenizer* tok);          // e.g. <|endoftext|> or <|end_of_text|>
+int32_t     lom_tok_im_start_id(const LomTokenizer* tok);     // e.g. <|im_start|> or <|start|> (-1 if unused)
+int32_t     lom_tok_eom_id(const LomTokenizer* tok);          // e.g. <|eom|> (-1 if unused)
+int32_t     lom_tok_message_id(const LomTokenizer* tok);      // e.g. <|message|> (-1 if unused)
 int32_t     lom_tok_think_start_id(const LomTokenizer* tok);  // e.g. <think> (-1 if unused)
 int32_t     lom_tok_think_end_id(const LomTokenizer* tok);    // e.g. </think> (-1 if unused)
-int32_t     lom_tok_vision_start_id(const LomTokenizer* tok); // e.g. <|vision_start|> (-1 if unused)
-int32_t     lom_tok_vision_end_id(const LomTokenizer* tok);   // e.g. <|vision_end|> (-1 if unused)
-int32_t     lom_tok_image_pad_id(const LomTokenizer* tok);    // e.g. <|image_pad|> (-1 if unused)
+int32_t     lom_tok_vision_start_id(const LomTokenizer* tok); // e.g. <|vision_start|> or <|image_start|> (-1 if unused)
+int32_t     lom_tok_vision_end_id(const LomTokenizer* tok);   // e.g. <|vision_end|> or <|image_end|> (-1 if unused)
+int32_t     lom_tok_image_pad_id(const LomTokenizer* tok);    // e.g. <|image_pad|> or <|patch|> (-1 if unused)
 int         lom_tok_is_special(const LomTokenizer* tok, int32_t token_id);
 
 // Encode UTF-8 text segment into newly allocated int32_t array (caller frees with lom_tok_free_ids).
