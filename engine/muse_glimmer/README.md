@@ -4,7 +4,9 @@
 
 公称ベンチマークスコアを一切落とさない精度設計（`amax` スケール対称 `Q8_sym_g64` + 完全 FP16 埋め込み/KV キャッシュ + FP32 残差/Norm + 公式チャットテンプレート・サンプリング設定）と、Apple M1 Max の生 DRAM 帯域上限（356.23 GB/s）の **95.3–96.2%** を引き出す専用 Metal カーネル群を収録しています。
 
-> 重みファイル（`*.bin`, `*.safetensors`）はリポジトリに含めず、リポジトリ外（`/Users/shunta/Models/Muse-Glimmer-1.5-30B-metal/` 等）に配置します。元 BF16 チェックポイント（`/Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B`）は読み取り専用で一切変更しません。
+- **公開済みモデル重み（Hugging Face）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB + `muse_glimmer_vision.bin` 3.85 GB + トークナイザ + `manifest.json` 同梱）
+
+> 重みファイル（`*.bin`, `*.safetensors`）はリポジトリに含めず、リポジトリ外（`/Users/shunta/Models/Muse-Glimmer-1.5-30B-Metal-Q8/` 等）に配置します。元 BF16 チェックポイント（`/Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B`）は読み取り専用で一切変更しません。
 
 ## 構成
 
@@ -24,7 +26,11 @@
 ## ビルドと実行
 
 ```bash
-# 1. 重み変換（元チェックポイントは無改変）
+# 1A. Hugging Face から変換済みモデルをダウンロード（推奨・変換不要）
+hf download mitmul/Muse-Glimmer-1.5-30B-Metal-Q8 \
+  --local-dir ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
+
+# 1B. または元の BF16 チェックポイントからローカル変換（元モデルは無改変）
 python3 engine/muse_glimmer/convert_weights.py \
   --src-dir /Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B \
   --out-dir /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal

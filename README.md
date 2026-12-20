@@ -55,7 +55,9 @@ M1 Max raw DRAM read bandwidth ceiling: **356–362 GB/s** (theoretical bus 409.
 
 ## Hardware-Limit Performance: `muse_glimmer` Backend (Apple M1 Max 64 GB)
 
-Model: `Muse-Glimmer-1.5-30B-metal` (`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64`, GPU allocated 30.52 GB / 64.42 GB via `MTLResidencySet`, Context up to 32,768; optional `muse_glimmer_vision.bin` 3.85 GB FP16 50-layer ViT-G/14 lazy-loaded on first image/PDF)  
+- **Pre-Converted Weights (Hugging Face, ready to run with `LOM.app`)**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8) (self-contained `muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50-layer ViT-G/14 + tokenizer + `manifest.json`)
+
+Model: `Muse-Glimmer-1.5-30B-metal` (GPU allocated 30.52 GB / 64.42 GB via `MTLResidencySet`, Context up to 32,768; Vision lazy-loaded on first image/PDF)  
 Active traffic per decoded token: **27.343 GB/tok** (52 dense layers + 202,048-vocab untied `lm_head`) vs M1 Max raw DRAM read ceiling **356.23 GB/s**.
 
 ### Zero Benchmark Degradation & End-to-End Performance
@@ -220,15 +222,20 @@ See [`training/qwen4/README.md`](training/qwen4/README.md) for full reproduction
 ### Requirements
 - Apple Silicon Mac (unified memory sized to target model; 48–64 GB recommended for 30B–35B models)
 - macOS 15+, Xcode Command Line Tools
-- Converted LOM model weights under `~/Models/` (e.g. `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-metal/`) and tokenizer files. All converted LOM models under `~/Models/` are auto-discovered and switchable from the toolbar.
+- Converted LOM model weights under `~/Models/` (e.g. `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`) and tokenizer files. All converted LOM models under `~/Models/` are auto-discovered and switchable from the toolbar.
 
 ```bash
-# Convert Qwen4-35B-A3B BF16 vision weights -> zero-copy 894 MB Metal binary
+# Option A (Recommended): Download ready-to-run Muse-Glimmer-1.5-30B Metal weights directly from Hugging Face
+hf download mitmul/Muse-Glimmer-1.5-30B-Metal-Q8 \
+  --local-dir ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
+
+# Option B: Convert from original BF16 safetensors locally
+# Qwen4-35B-A3B BF16 vision weights -> zero-copy 894 MB Metal binary
 python3 engine/qwen4/convert_vision.py \
   --src-dir /path/to/Qwen--Qwen4-35B-A3B \
   --out-path /path/to/Qwen4-35B-A3B-metal/qwen4_vision.bin
 
-# Convert Muse-Glimmer-1.5-30B BF16 weights -> lossless 30.0 GB Q8 + 3.85 GB 50L Vision binaries
+# Muse-Glimmer-1.5-30B BF16 weights -> lossless 30.0 GB Q8 + 3.85 GB 50L Vision binaries
 python3 engine/muse_glimmer/convert_weights.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --out-dir /path/to/Muse-Glimmer-1.5-30B-metal

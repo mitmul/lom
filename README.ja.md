@@ -55,7 +55,9 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
 
 ## ハードウェア限界性能：`muse_glimmer` バックエンド（Apple M1 Max 64GB 実測値）
 
-モデル: `Muse-Glimmer-1.5-30B-metal` (`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64`, `MTLResidencySet` により GPU 30.52 GB / 64.42 GB 常駐、最大 Context 32,768; オプション `muse_glimmer_vision.bin` 3.85 GB FP16 50層 ViT-G/14 は初回画像/PDF送信時のみ遅延ロード)  
+- **公開済み変換モデル（Hugging Face・変換不要で `LOM.app` から即実行可能）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50層 ViT-G/14 + トークナイザ + `manifest.json` 同梱）
+
+モデル: `Muse-Glimmer-1.5-30B-metal` (`MTLResidencySet` により GPU 30.52 GB / 64.42 GB 常駐、最大 Context 32,768; Vision は初回画像/PDF送信時のみ遅延ロード)  
 1 トークンあたり実効読み出し: **27.343 GB/tok**（52層 Dense + 202,048 語彙独立 `lm_head`） / M1 Max 生 DRAM 読み出し天井 **356.23 GB/s**
 
 ### 公称ベンチマーク劣化ゼロ検証 & 総合実測性能
@@ -220,16 +222,21 @@ lom/
 ### 必要環境
 - Apple Silicon Mac（対象モデルに応じたユニファイドメモリ容量。30B–35B クラスは 48–64GB 推奨）
 - macOS 15 以降、Xcode Command Line Tools
-- `~/Models/` 配下の変換済み LOM モデルディレクトリ（例: `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-metal/`）および対応トークナイザ  
+- `~/Models/` 配下の変換済み LOM モデルディレクトリ（例: `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`）および対応トークナイザ  
   ※ `~/Models/` 配下の全対応モデルは自動検出され、ツールバーから切り替え可能です。
 
 ```bash
-# BF16 Qwen4-35B-A3B からネイティブ Metal Vision 重み (894 MB) を変換
+# 方法 A（推奨）: Hugging Face から変換済み Muse-Glimmer-1.5-30B Metal 重みを直接ダウンロード
+hf download mitmul/Muse-Glimmer-1.5-30B-Metal-Q8 \
+  --local-dir ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
+
+# 方法 B: 元の BF16 safetensors からローカル変換
+# Qwen4-35B-A3B ネイティブ Metal Vision 重み (894 MB) 変換
 python3 engine/qwen4/convert_vision.py \
   --src-dir /path/to/Qwen--Qwen4-35B-A3B \
   --out-path /path/to/Qwen4-35B-A3B-metal/qwen4_vision.bin
 
-# BF16 Muse-Glimmer-1.5-30B から劣化ゼロ Q8 重み (30.0 GB) + 50層 Vision 重み (3.85 GB) を変換
+# Muse-Glimmer-1.5-30B 劣化ゼロ Q8 重み (30.0 GB) + 50層 Vision 重み (3.85 GB) 変換
 python3 engine/muse_glimmer/convert_weights.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --out-dir /path/to/Muse-Glimmer-1.5-30B-metal
