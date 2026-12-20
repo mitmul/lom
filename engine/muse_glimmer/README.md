@@ -14,10 +14,10 @@
   - `Q8_sym_g64` 4-lane/group GEMV（`mg_gemv_q8_4lpg_nr2`）、Split-K=2 GEMV / 融合 SwiGLU / 融合 Softcap LM Head（`mg_gemv_q8_sk2_*`）
   - 転置 `simdgroup_half8x8 -> simdgroup_float8x8` HMMA GEMM（`8×64×64` / `32×64×64` / `64×64×64`, 最大 5.66 TFLOPS）
   - `float4` ベクトル融合 Post-Norm (`eps=1e-8`) + Residual + Next Pre-Norm (`eps=1e-5`)
-  - GQA-16 共有 KV Split-KV デコード Attention（SWA 4096 スロットリングバッファ + Sigmoid 出力ゲート融合）
+  - GQA-16 共有 KV Split-KV デコード Attention（Global 層はレイヤー別動的 `16K`→`1M` KV 拡張＋最大 128 分割 Split-KV、Local SWA 層は Q64 固定小数点 RoPE＋4096 スロットリングバッファ＋Sigmoid 出力ゲート融合）
   - オン GPU 厳密 Argmax / Top-K / Top-P サンプラー（公式 `T=1.0, top_p=0.95, top_k=64` で `cpu_fallbacks = 0`）
   - 50層 ViT-G/14 Vision Encoder カーネル群（FP32 残差 LayerNorm、2D Axial RoPE、32×32 ウィンドウ/フル可変長 SDPA、`pixel_shuffle`、`perception_emb_norm`）
-- [muse_glimmer_engine.mm](muse_glimmer_engine.mm) / [muse_glimmer_api.h](muse_glimmer_api.h): Objective-C++ 推論ランタイム、`MTLResidencySet` 30.5 GB GPU 常駐ピン留め、2-Deep ゼロバブルパイプライン、4 スロット KV スナップショット、Lossless PLD 投機デコード、および LOM 共通バックエンドアダプタ（`lom_muse_glimmer_backend()`）
+- [muse_glimmer_engine.mm](muse_glimmer_engine.mm) / [muse_glimmer_api.h](muse_glimmer_api.h): Objective-C++ 推論ランタイム、`MTLResidencySet` 30.5 GB GPU 常駐ピン留め、レイヤー別動的オンデマンド `16K`→`1M`（`1,048,576`）GPU Blit KV 拡張、2-Deep ゼロバブルパイプライン、4 スロット KV スナップショット、Lossless PLD 投機デコード、および LOM 共通バックエンドアダプタ（`lom_muse_glimmer_backend()`）
 - [muse_glimmer_vision.mm](muse_glimmer_vision.mm) / [muse_glimmer_vision.h](muse_glimmer_vision.h): ネイティブ 50 層 Metal ViT-G/14 + 2 層 GELU Adapter + Projection（`use_ij_pos_encoding=true`・Lanczos-3 リサイズ・単一コマンドバッファ実行）
 - [convert_weights.py](convert_weights.py) / [convert_vision.py](convert_vision.py): BF16 safetensors → ゼロコピー 16KB アライン `muse_glimmer_core.bin` (30.03 GB) + `manifest.json` および `muse_glimmer_vision.bin` (3.85 GB FP16) 変換スクリプト
 - [verify_and_bench.py](verify_and_bench.py): 全52層 BF16 参照一致度・50層 Vision 一致度・状態スナップショット・帯域内訳・Quick Bench・Lossless PLD 一括検証スクリプト
@@ -58,6 +58,7 @@ python3 engine/muse_glimmer/verify_and_bench.py
 | Prefill vs M=1 Decode 一貫性 | **CosSim = `1.0000001`** / Top-1 完全一致 |
 | KV 状態スナップショット保存・復元 | `max\|diff\| = 0.00000000`（ビット完全一致） |
 | 50層 Metal ViT-G/14 vs FP32 参照（336×336 / 336×504） | **CosSim = `0.9999818` / `0.9999282`**（`1,239 ms` / 216 視覚トークン） |
+| 1M (`1,048,576`) Q64 RoPE & 16.35K パスキー想起 | `pos=1,048,575` 誤差 **`1.84e-6`** / 動的 `16K→32K` 拡張越しに `"749281"` 正確想起（Save/Restore 差 `0.000000`） |
 | Lossless PLD 投機デコード（Greedy） | M=1 と **100% ビット完全一致 (`BIT-EXACT=True`)** |
 
 ### 推論速度（実効転送 `27.343 GB/tok` / 生 DRAM 天井 `356.23 GB/s`）

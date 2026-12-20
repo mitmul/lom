@@ -6,8 +6,8 @@
 
 ## 構成
 
-- [qwen4_kernels.metal](qwen4_kernels.metal): `Q4_g64` GEMV/GEMM、4-stream Hyper-Connections(HC)、BF16状態Gated DeltaNet、QSA Sparse Full Attention、257-expert MoE(Zero-barrier Top-8+Shared Expert)、MTP用カスタムMetalシェーダ
-- [qwen4_engine.mm](qwen4_engine.mm) / [qwen4_api.h](qwen4_api.h): Objective-C++推論ランタイム、直接 C API、および LOM 共通バックエンドアダプタ（`lom_qwen4_backend()`）
+- [qwen4_kernels.metal](qwen4_kernels.metal): `Q4_g64` GEMV/GEMM、4-stream Hyper-Connections(HC)、BF16状態Gated DeltaNet、フル 1M（`1,048,576`）対応 QSA Sparse Full Attention（Q64 固定小数点 RoPE・1,024 スロット `idx_k_raw` リングバッファ・262,144 グループ決定論的 Top-512 インデクサ）、257-expert MoE(Zero-barrier Top-8+Shared Expert)、MTP用カスタムMetalシェーダ
+- [qwen4_engine.mm](qwen4_engine.mm) / [qwen4_api.h](qwen4_api.h): Objective-C++推論ランタイム（レイヤー別動的オンデマンド `16K`→`1M` GPU Blit KV 拡張・遅延動的 MTP KV・`MTLResidencySet` 常駐）、直接 C API、および LOM 共通バックエンドアダプタ（`lom_qwen4_backend()`）
 - [qwen4_vision.mm](qwen4_vision.mm) / [qwen4_vision.h](qwen4_vision.h): ネイティブ 27 層 Metal ViT + 2×2 Spatial Merger
 - [convert_weights.py](convert_weights.py) / [convert_vision.py](convert_vision.py) / [repack_v4.py](repack_v4.py) / [repack_ple_q4.py](repack_ple_q4.py): BF16 safetensors から `qwen4_core.bin` (20.97GB)・`qwen4_ple_q4.bin` (10.56GB)・`qwen4_vision.bin` (894MB) への変換・事前インターリーブ・Q4パッキング
 - [tune_weights_pfgen.py](tune_weights_pfgen.py): MLX上でのLayer39 Shared Expert+`final_hc`+`lm_head` QAT重み編集(厳密`Q4_g64` STE+Stage-2 Q4ポリッシュ+KL正則化+APFS CoWパッチ)
@@ -72,6 +72,7 @@ python run_pfgen_metal.py \
 | 30x Linear `conv+DN256+norm` | 0.535ms/tok(**246.4GB/s**) | BF16 DeltaNet状態 |
 | 40x MoE全体 | 2.991-3.038ms/tok(223.5-227GB/s) | 1-simdgroup Zero-barrier Top-8 |
 | 1024-token Prefill | **495.6tok/s**(2066.1ms) | `simdgroup_matrix` W4A16 GEMM |
+| 1M (`1,048,576`) 動的コンテキスト検証 | Q64 RoPE 誤差 **`2.81e-7`** / QSA 262K グループ **512/512 一致** (`1.973 ms/layer`) | 起動時 GPU `32.42 GB`（動的 16K 開始）→ 16K 境界越え 24/24 bit-exact・Save/Restore 差 `0.000000` |
 | 起動時間 | **0.33s** | Zero-copy mmap+CPU側Q4 PLE参照 |
 
 ### 公式`pfgen-bench`スコア(`completion`, `T=1.0`, `top_p=0.98`, `top_k=0`)
