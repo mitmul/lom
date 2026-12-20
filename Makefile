@@ -38,6 +38,9 @@ OBJ_FILES := $(ENGINE_OBJ_FILES) $(APP_CORE_OBJ_FILES)
 SWIFT_SOURCES := \
 	app/Sources/Models/ChatModels.swift \
 	app/Sources/Models/AttachmentProcessor.swift \
+	app/Sources/Core/LomToolCallParser.swift \
+	app/Sources/Core/LomLocalAPIServer.swift \
+	app/Sources/Core/AgentHarnessRunner.swift \
 	app/Sources/Rendering/MarkdownRenderer.swift \
 	app/Sources/UI/MessageCellView.swift \
 	app/Sources/UI/SidebarViewController.swift \
@@ -100,13 +103,17 @@ $(APP_MACOS)/$(APP_NAME): $(OBJ_FILES) $(SWIFT_SOURCES) app/Sources/Core/LomBrid
 	codesign --force --deep --sign - $(APP_DIR) >/dev/null 2>&1 || true
 	@echo "Built native app bundle: $(APP_DIR)"
 
-tests: $(BUILD_DIR)/test_lom_registry $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_engine_accuracy $(BUILD_DIR)/bench_zero_overhead
+tests: $(BUILD_DIR)/test_lom_registry $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_tool_templates $(BUILD_DIR)/test_engine_accuracy $(BUILD_DIR)/bench_zero_overhead
 
 $(BUILD_DIR)/test_lom_registry: app/Tests/test_lom_registry.mm $(ENGINE_OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(ENGINE_OBJ_FILES) -o $@
 
 $(BUILD_DIR)/test_tokenizer_parity: app/Tests/test_tokenizer_parity.mm $(OBJ_DIR)/LomTokenizer.o
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -framework Foundation $< $(OBJ_DIR)/LomTokenizer.o -o $@
+
+$(BUILD_DIR)/test_tool_templates: app/Tests/test_tool_templates.mm $(OBJ_DIR)/LomTokenizer.o
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -framework Foundation $< $(OBJ_DIR)/LomTokenizer.o -o $@
 

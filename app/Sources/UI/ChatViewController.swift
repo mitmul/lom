@@ -908,6 +908,21 @@ final class ChatViewController: NSViewController {
         hintLabel.stringValue = text
     }
 
+    func updateHarnessContext(harness: AgentHarness, workspacePath: String, modelDisplayName: String) {
+        let folderName = (workspacePath as NSString).lastPathComponent
+        let modelTag = modelDisplayName.isEmpty ? "LOM Metal" : modelDisplayName
+        switch harness {
+        case .direct:
+            placeholderLabel.stringValue = "Message LOM, or drop / paste images & PDFs..."
+        case .claudeCode:
+            placeholderLabel.stringValue = "Task for Claude Code in \(folderName) (\(modelTag))..."
+        case .codex:
+            placeholderLabel.stringValue = "Task for Codex in \(folderName) (\(modelTag))..."
+        case .hermes:
+            placeholderLabel.stringValue = "Task for Hermes Agent in \(folderName) (\(modelTag))..."
+        }
+    }
+
     func loadSession(_ session: ChatSession) {
         for v in messageViews {
             messagesStack.removeArrangedSubview(v)
@@ -965,6 +980,14 @@ final class ChatViewController: NSViewController {
             thinkingSec: thinkingSec
         )
         if grew && isUserPinnedToBottom {
+            scrollToBottom(force: false)
+        }
+    }
+
+    func upsertStreamingToolActivity(_ item: ToolActivityItem) {
+        guard let row = activeStreamingRow else { return }
+        let added = row.upsertToolActivity(item)
+        if added && isUserPinnedToBottom {
             scrollToBottom(force: false)
         }
     }

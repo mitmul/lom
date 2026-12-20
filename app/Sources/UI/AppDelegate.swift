@@ -24,13 +24,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let idx = args.firstIndex(of: "--self-test-attach"), idx + 1 < args.count {
             selfTestAttachPath = args[idx + 1]
         }
+        var overrideHarness: AgentHarness? = nil
+        if let idx = args.firstIndex(of: "--harness"), idx + 1 < args.count {
+            overrideHarness = AgentHarness.parseCLI(args[idx + 1])
+        }
+        var overrideWorkspace: String? = nil
+        if let idx = args.firstIndex(of: "--workspace"), idx + 1 < args.count {
+            overrideWorkspace = args[idx + 1]
+        }
+        var selfTestPrompt: String? = nil
+        if let idx = args.firstIndex(of: "--self-test-prompt"), idx + 1 < args.count {
+            selfTestPrompt = args[idx + 1]
+        }
 
         let wc = MainWindowController(
             selfTest: selfTest,
             screenshotPath: screenshotPath,
             overrideEffort: overrideEffort,
             overrideModelPath: overrideModelPath,
-            selfTestAttachPath: selfTestAttachPath
+            selfTestAttachPath: selfTestAttachPath,
+            overrideHarness: overrideHarness,
+            overrideWorkspace: overrideWorkspace,
+            selfTestPrompt: selfTestPrompt
         )
         self.mainWindowController = wc
         wc.showWindow(nil)
