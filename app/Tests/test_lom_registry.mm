@@ -31,16 +31,17 @@ static void dummy_get_info(LomModelInfo* out) {
 
 int main() {
     @autoreleasepool {
-        // 1. Verify built-in qwen4 backend is auto-registered
+        // 1. Verify built-in qwen4 & muse_glimmer backends are auto-registered
         const char* archs[16] = {nullptr};
         int n = lom_list_registered_archs(archs, 16);
-        assert(n >= 1);
-        bool found_qwen4 = false;
+        assert(n >= 2);
+        bool found_qwen4 = false, found_mg = false;
         for (int i = 0; i < n; i++) {
             if (archs[i] && strcmp(archs[i], "qwen4") == 0) found_qwen4 = true;
+            if (archs[i] && strcmp(archs[i], "muse_glimmer") == 0) found_mg = true;
         }
-        assert(found_qwen4);
-        printf("PASS: Built-in backend registry lists %d arch(es) including 'qwen4'\n", n);
+        assert(found_qwen4 && found_mg);
+        printf("PASS: Built-in backend registry lists %d arch(es) including 'qwen4' and 'muse_glimmer'\n", n);
 
         // 2. Verify Qwen4 LomModelInfo metadata
         LomModelInfo q4info{};
@@ -56,6 +57,26 @@ int main() {
         assert(std::fabs(q4info.active_bytes_per_tok_gb - 2.031) < 1e-6);
         printf("PASS: Qwen4 LomModelInfo metadata verified (%s, %s, %.3f GB/tok)\n",
                q4info.display_name, q4info.quant_desc, q4info.active_bytes_per_tok_gb);
+
+        // 2b. Verify Muse-Glimmer-1.5-30B LomModelInfo metadata & vision grid
+        LomModelInfo mginfo{};
+        assert(lom_get_arch_info("muse_glimmer", &mginfo) == 1);
+        assert(strcmp(mginfo.arch, "muse_glimmer") == 0);
+        assert(strcmp(mginfo.default_shader, "muse_glimmer_kernels.metal") == 0);
+        assert(mginfo.hidden_size == 6656);
+        assert(mginfo.vocab_size == 202048);
+        assert(mginfo.vision_patch_size == 14);
+        assert((mginfo.capabilities & LOM_CAP_VISION) != 0);
+        assert((mginfo.capabilities & LOM_CAP_REASONING_EFFORT) != 0);
+        assert((mginfo.capabilities & LOM_CAP_STATE_SNAPSHOT) != 0);
+        assert(std::fabs(mginfo.active_bytes_per_tok_gb - 27.343) < 1e-3);
+        printf("PASS: Muse-Glimmer LomModelInfo metadata verified (%s, %s, %.3f GB/tok)\n",
+               mginfo.display_name, mginfo.quant_desc, mginfo.active_bytes_per_tok_gb);
+
+        int mgh = 0, mgw = 0, mnt = 0;
+        lom_vision_calc_grid("muse_glimmer", 504, 336, 1024 * 784, &mgh, &mgw, &mnt);
+        assert(mgh == 24 && mgw == 36 && mnt == 216);
+        printf("PASS: lom_vision_calc_grid('muse_glimmer', 504x336) -> grid=%dx%d, n_tokens=%d\n", mgh, mgw, mnt);
 
         // 3. Verify stateless vision grid dispatch via lom_vision_calc_grid
         int gh = 0, gw = 0, nt = 0;

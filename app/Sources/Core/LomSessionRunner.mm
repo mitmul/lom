@@ -144,6 +144,8 @@ struct LomSessionRunner {
     LomUTF8Stream* content_utf8 = nullptr;
     int32_t        drain_gen_id = 0;
     bool           drain_in_thinking = false;
+    int32_t        drain_mg_state = 0; // 0=Header, 1=BodyThinking (to=self), 2=BodyContent (to=user/commentary)
+    std::string    drain_mg_hdr;
     std::atomic<int32_t> gen_starts_thinking{0};
 
     // Prefix cache state (touched only on worker thread)
@@ -529,20 +531,31 @@ struct LomSessionRunner {
                 if (can_snapshot && cache_hit == 0 && target.size() > 24) {
                     int32_t im_end   = lom_tok_eos_id(tok);
                     int32_t im_start = lom_tok_im_start_id(tok);
+                    bool is_mg_proto = (lom_tok_eom_id(tok) >= 0 && lom_tok_message_id(tok) >= 0);
                     if (im_end >= 0 && im_start >= 0) {
                         size_t sys_end = 0;
-                        int n_sys_turns = 1;
-                        for (const auto& m : cmd.messages) {
-                            if (m.role == "system" || m.role == "developer") n_sys_turns++;
-                            else break;
-                        }
-                        int seen_ends = 0;
-                        for (size_t i = 0; i + 2 < target.size(); i++) {
-                            if (target[i] == im_end && target[i + 2] == im_start) {
-                                seen_ends++;
-                                if (seen_ends == n_sys_turns) {
-                                    sys_end = i + 2;
+                        if (is_mg_proto) {
+                            // Muse-Glimmer merges leading system/developer prompt into ONE <|start|>system<|message|>...<|eot|><|start|> block
+                            for (size_t i = 0; i + 1 < target.size(); i++) {
+                                if (target[i] == im_end && target[i + 1] == im_start) {
+                                    sys_end = i + 1;
                                     break;
+                                }
+                            }
+                        } else {
+                            int n_sys_turns = 1;
+                            for (const auto& m : cmd.messages) {
+                                if (m.role == "system" || m.role == "developer") n_sys_turns++;
+                                else break;
+                            }
+                            int seen_ends = 0;
+                            for (size_t i = 0; i + 2 < target.size(); i++) {
+                                if (target[i] == im_end && target[i + 2] == im_start) {
+                                    seen_ends++;
+                                    if (seen_ends == n_sys_turns) {
+                                        sys_end = i + 2;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -674,7 +687,8 @@ struct LomSessionRunner {
             }
 
             const bool supports_reasoning = (eng_info.capabilities & LOM_CAP_REASONING_EFFORT) != 0;
-            bool starts_thinking = supports_reasoning && (strcmp(cmd.params.reasoning_effort, "off") != 0);
+            const bool is_mg_channels   = (lom_tok_eom_id(tok) >= 0 && lom_tok_message_id(tok) >= 0);
+            bool starts_thinking = !is_mg_channels && supports_reasoning && (strcmp(cmd.params.reasoning_effort, "off") != 0);
             gen_starts_thinking.store(starts_thinking ? 1 : 0, std::memory_order_release);
 
             hot_gen_tokens.store(0, std::memory_order_release);
@@ -698,11 +712,20 @@ struct LomSessionRunner {
             // 3. Zero-overhead streaming generation on dedicated P-core!
             struct StreamCtx {
                 LomSessionRunner* self;
+                const LomTokenizer* tok;
                 int32_t  gen_id;
                 int32_t  think_start_id;
                 int32_t  think_end_id;
                 int32_t  eos_id;
                 int32_t  eot_id;
+                int32_t  im_start_id;
+                int32_t  eom_id;
+                int32_t  message_id;
+                bool     is_mg_channels;
+                int32_t  mg_state; // 0=Header, 1=BodyThinking, 2=BodyContent
+                char     mg_hdr[64];
+                int32_t  mg_hdr_len;
+                bool     think_started;
                 double   active_bytes_per_tok_gb;
                 bool     in_thinking;
                 double   t_decode_start;
@@ -712,11 +735,19 @@ struct LomSessionRunner {
                 std::vector<int32_t> emitted;
             } sctx{};
             sctx.self                    = this;
+            sctx.tok                     = tok;
             sctx.gen_id                  = cmd.gen_id;
             sctx.think_start_id          = lom_tok_think_start_id(tok);
             sctx.think_end_id            = lom_tok_think_end_id(tok);
             sctx.eos_id                  = lom_tok_eos_id(tok);
             sctx.eot_id                  = lom_tok_eot_id(tok);
+            sctx.im_start_id             = lom_tok_im_start_id(tok);
+            sctx.eom_id                  = lom_tok_eom_id(tok);
+            sctx.message_id              = lom_tok_message_id(tok);
+            sctx.is_mg_channels          = is_mg_channels;
+            sctx.mg_state                = 0;
+            sctx.mg_hdr_len              = 0;
+            sctx.think_started           = false;
             sctx.active_bytes_per_tok_gb = eng_info.active_bytes_per_tok_gb;
             sctx.in_thinking             = starts_thinking;
             sctx.emitted.reserve((size_t)std::max(64, cmd.params.max_new_tokens));
@@ -733,19 +764,69 @@ struct LomSessionRunner {
                     s->hot_state.store(LOM_RUNNER_DECODING, std::memory_order_release);
                 }
 
-                // Track thinking state with zero allocations
-                if (c->think_start_id >= 0 && token_id == c->think_start_id) {
-                    c->in_thinking = true;
-                    c->t_think_start = elapsed_sec;
-                    s->hot_is_thinking.store(1, std::memory_order_release);
-                } else if (c->think_end_id >= 0 && token_id == c->think_end_id) {
-                    c->in_thinking = false;
-                    s->hot_is_thinking.store(0, std::memory_order_release);
-                    s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
-                } else if (c->in_thinking && token_id != c->eos_id && token_id != c->eot_id) {
-                    c->n_think++;
-                    s->hot_think_tokens.store(c->n_think, std::memory_order_release);
-                    s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
+                // Track thinking state with zero heap allocations!
+                if (c->is_mg_channels) {
+                    if (token_id == c->eom_id || token_id == c->im_start_id || token_id == c->eos_id || token_id == c->eot_id) {
+                        if (c->in_thinking) {
+                            c->in_thinking = false;
+                            s->hot_is_thinking.store(0, std::memory_order_release);
+                            s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
+                        }
+                        c->mg_state = 0;
+                        c->mg_hdr_len = 0;
+                    } else if (c->mg_state == 0) {
+                        if (token_id == c->message_id) {
+                            c->mg_hdr[std::min<int32_t>(c->mg_hdr_len, 63)] = '\0';
+                            bool is_self = (strstr(c->mg_hdr, "to=self") != nullptr);
+                            c->mg_hdr_len = 0;
+                            if (is_self) {
+                                c->mg_state = 1;
+                                c->in_thinking = true;
+                                if (!c->think_started) {
+                                    c->t_think_start = elapsed_sec;
+                                    c->think_started = true;
+                                }
+                                s->hot_is_thinking.store(1, std::memory_order_release);
+                            } else {
+                                c->mg_state = 2;
+                                c->in_thinking = false;
+                                s->hot_is_thinking.store(0, std::memory_order_release);
+                            }
+                        } else {
+                            size_t plen = 0;
+                            const char* pb = lom_tok_piece_bytes(c->tok, token_id, &plen);
+                            if (pb && plen > 0) {
+                                int32_t room = 63 - c->mg_hdr_len;
+                                int32_t cp = (int32_t)std::min<size_t>(plen, (size_t)std::max(0, room));
+                                if (cp > 0) {
+                                    memcpy(c->mg_hdr + c->mg_hdr_len, pb, (size_t)cp);
+                                    c->mg_hdr_len += cp;
+                                }
+                            }
+                            if (c->mg_hdr_len >= 48) {
+                                c->mg_state = 2;
+                                c->mg_hdr_len = 0;
+                            }
+                        }
+                    } else if (c->mg_state == 1) {
+                        c->n_think++;
+                        s->hot_think_tokens.store(c->n_think, std::memory_order_release);
+                        s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
+                    }
+                } else {
+                    if (c->think_start_id >= 0 && token_id == c->think_start_id) {
+                        c->in_thinking = true;
+                        c->t_think_start = elapsed_sec;
+                        s->hot_is_thinking.store(1, std::memory_order_release);
+                    } else if (c->think_end_id >= 0 && token_id == c->think_end_id) {
+                        c->in_thinking = false;
+                        s->hot_is_thinking.store(0, std::memory_order_release);
+                        s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
+                    } else if (c->in_thinking && token_id != c->eos_id && token_id != c->eot_id) {
+                        c->n_think++;
+                        s->hot_think_tokens.store(c->n_think, std::memory_order_release);
+                        s->hot_think_sec_bits.store(f64_to_bits(std::max(0.0, elapsed_sec - c->t_think_start)), std::memory_order_release);
+                    }
                 }
 
                 // Lock-free SPSC push (~5 nanoseconds!)
@@ -1065,6 +1146,8 @@ void lom_runner_drain(LomSessionRunner* r, LomDrainBatch* out) {
     if (r->drain_gen_id != cur_gid) {
         r->drain_gen_id = cur_gid;
         r->drain_in_thinking = (r->gen_starts_thinking.load(std::memory_order_acquire) != 0);
+        r->drain_mg_state = 0;
+        r->drain_mg_hdr.clear();
         lom_utf8_stream_reset(r->think_utf8);
         lom_utf8_stream_reset(r->content_utf8);
     }
@@ -1077,10 +1160,14 @@ void lom_runner_drain(LomSessionRunner* r, LomDrainBatch* out) {
     std::vector<int32_t> raw_toks;
     char tmp[256];
 
-    int32_t think_o = lom_tok_think_start_id(r->tok);
-    int32_t think_c = lom_tok_think_end_id(r->tok);
-    int32_t eos_id  = lom_tok_eos_id(r->tok);
-    int32_t eot_id  = lom_tok_eot_id(r->tok);
+    int32_t think_o  = lom_tok_think_start_id(r->tok);
+    int32_t think_c  = lom_tok_think_end_id(r->tok);
+    int32_t eos_id   = lom_tok_eos_id(r->tok);
+    int32_t eot_id   = lom_tok_eot_id(r->tok);
+    int32_t im_start = lom_tok_im_start_id(r->tok);
+    int32_t eom_id   = lom_tok_eom_id(r->tok);
+    int32_t msg_id   = lom_tok_message_id(r->tok);
+    bool is_mg_proto = (eom_id >= 0 && msg_id >= 0);
 
     int32_t drained = 0;
     while (rd < wr) {
@@ -1092,6 +1179,50 @@ void lom_runner_drain(LomSessionRunner* r, LomDrainBatch* out) {
         int32_t tid = e.token_id;
         if ((eos_id >= 0 && tid == eos_id) || (eot_id >= 0 && tid == eot_id)) continue;
         raw_toks.push_back(tid);
+
+        if (is_mg_proto) {
+            if (tid == eom_id || tid == im_start) {
+                if (r->drain_mg_state == 1) {
+                    size_t fl = lom_utf8_stream_flush(r->think_utf8, tmp, sizeof(tmp));
+                    if (fl) think_acc.append(tmp, fl);
+                } else if (r->drain_mg_state == 2) {
+                    size_t fl = lom_utf8_stream_flush(r->content_utf8, tmp, sizeof(tmp));
+                    if (fl) content_acc.append(tmp, fl);
+                }
+                r->drain_mg_state = 0;
+                r->drain_mg_hdr.clear();
+                r->drain_in_thinking = false;
+                continue;
+            }
+            if (r->drain_mg_state == 0) {
+                if (tid == msg_id) {
+                    bool is_self = (r->drain_mg_hdr.find("to=self") != std::string::npos);
+                    r->drain_mg_hdr.clear();
+                    r->drain_mg_state = is_self ? 1 : 2;
+                    r->drain_in_thinking = is_self;
+                } else if (!lom_tok_is_special(r->tok, tid)) {
+                    size_t plen = 0;
+                    const char* pb = lom_tok_piece_bytes(r->tok, tid, &plen);
+                    if (pb && plen > 0) r->drain_mg_hdr.append(pb, plen);
+                    if (r->drain_mg_hdr.size() >= 48) {
+                        // Safety fallback if prompt ever bypassed channel header
+                        content_acc.append(r->drain_mg_hdr);
+                        r->drain_mg_hdr.clear();
+                        r->drain_mg_state = 2;
+                        r->drain_in_thinking = false;
+                    }
+                }
+                continue;
+            }
+            if (r->drain_mg_state == 1) {
+                size_t got = lom_utf8_stream_push(r->think_utf8, r->tok, tid, 1, tmp, sizeof(tmp));
+                if (got) think_acc.append(tmp, got);
+            } else {
+                size_t got = lom_utf8_stream_push(r->content_utf8, r->tok, tid, 1, tmp, sizeof(tmp));
+                if (got) content_acc.append(tmp, got);
+            }
+            continue;
+        }
 
         if (think_o >= 0 && tid == think_o) {
             r->drain_in_thinking = true;

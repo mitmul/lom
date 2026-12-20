@@ -57,6 +57,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         selfTest: Bool = false,
         screenshotPath: String? = nil,
         overrideEffort: ReasoningEffort? = nil,
+        overrideModelPath: String? = nil,
         selfTestAttachPath: String? = nil
     ) {
         self.selfTestMode = selfTest
@@ -64,10 +65,17 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         self.selfTestAttachPath = selfTestAttachPath
         self.runner = lom_runner_create()
         var loadedSettings = AppSettings.load()
+        if let mPath = overrideModelPath, !mPath.isEmpty {
+            loadedSettings.selectedModelPath = mPath
+            if let mArch = ModelDiscovery.detectArch(at: mPath) {
+                loadedSettings.applyRecommendedDefaults(forArch: mArch)
+            }
+        }
         if let eff = overrideEffort {
             loadedSettings.reasoningEffort = eff
         }
         self.settings = loadedSettings
+        self.activeModelArch = ModelDiscovery.detectArch(at: loadedSettings.selectedModelPath) ?? "qwen4"
         self.discoveredModels = ModelDiscovery.discoverModels()
         if selfTest {
             let fresh = ChatSession()
@@ -167,15 +175,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
         effortSeg.controlSize = .regular
         effortSeg.segmentStyle = .automatic
-        effortSeg.selectedSegmentBezelColor = .controlAccentColor
-        effortSeg.setWidth(42, forSegment: 0)
-        effortSeg.setWidth(44, forSegment: 1)
+        effortSeg.setWidth(44, forSegment: 0)
+        effortSeg.setWidth(46, forSegment: 1)
         effortSeg.setWidth(48, forSegment: 2)
         effortSeg.setWidth(54, forSegment: 3)
-        effortSeg.selectedSegment = settings.reasoningEffort.segmentIndex
         effortSeg.target = self
         effortSeg.action = #selector(effortChanged(_:))
-        effortSeg.toolTip = "Reasoning Effort (Off / Low / High / XHigh)"
+        updateEffortControl(forArch: activeModelArch)
 
         telemetryBtn.bezelStyle = .rounded
         telemetryBtn.controlSize = .regular
@@ -220,6 +226,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         modelPopup.sizeToFit()
     }
 
+    private func updateEffortControl(forArch arch: String) {
+        let labels = ReasoningEffort.segmentLabels(forArch: arch)
+        for (i, lbl) in labels.enumerated() where i < effortSeg.segmentCount {
+            effortSeg.setLabel(lbl, forSegment: i)
+        }
+        effortSeg.toolTip = ReasoningEffort.segmentToolTip(forArch: arch)
+        effortSeg.selectedSegment = settings.reasoningEffort.segmentIndex(forArch: arch)
+    }
+
     private func wireCallbacks() {
         sidebarVC.onNewChat = { [weak self] in self?.createNewChat() }
         sidebarVC.onSelectSession = { [weak self] id in self?.selectSession(id) }
@@ -240,6 +255,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         let arch = ModelDiscovery.detectArch(at: settings.selectedModelPath) ?? "qwen4"
         activeModelArch = arch
         chatVC.currentModelArch = arch
+        updateEffortControl(forArch: arch)
         let shader = ModelDiscovery.shaderPath(forArch: arch)
         let cache = ModelDiscovery.shaderCacheDir()
         let tokDir = ModelDiscovery.discoverTokenizerDir(forArch: arch, preferredModelDir: settings.selectedModelPath) ?? settings.tokenizerPath
@@ -625,6 +641,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             if !modelArch.isEmpty {
                 activeModelArch = modelArch
                 chatVC.currentModelArch = modelArch
+                updateEffortControl(forArch: modelArch)
             }
             activeModelCapabilities = tel.capabilities
             effortSeg.isEnabled = (tel.capabilities & LOM_CAP_REASONING_EFFORT.rawValue) != 0
@@ -811,6 +828,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             // Print final assistant replies in self-test mode for verification
             if let s = currentSession {
                 for (i, m) in s.messages.enumerated() where m.role == .assistant {
+                    if !m.reasoning.isEmpty {
+                        print("[SELF_TEST_THINK_\(i)] \(m.reasoning.prefix(180))")
+                    }
                     print("[SELF_TEST_REPLY_\(i)] \(m.content)")
                 }
                 fflush(stdout)
@@ -853,7 +873,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         if idx < discoveredModels.count {
             let chosen = discoveredModels[idx]
             if chosen.path != settings.selectedModelPath {
+                let prevArch = activeModelArch
                 settings.selectedModelPath = chosen.path
+                if chosen.arch.caseInsensitiveCompare(prevArch) != .orderedSame {
+                    settings.applyRecommendedDefaults(forArch: chosen.arch)
+                }
                 settings.save()
                 startModelLoad()
             }
@@ -865,7 +889,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             panel.message = "Select a converted LOM model directory containing manifest.json"
             panel.directoryURL = URL(fileURLWithPath: ModelDiscovery.defaultModelsRoot)
             if panel.runModal() == .OK, let url = panel.url {
+                let prevArch = activeModelArch
                 settings.selectedModelPath = url.path
+                if let newArch = ModelDiscovery.detectArch(at: url.path),
+                   newArch.caseInsensitiveCompare(prevArch) != .orderedSame {
+                    settings.applyRecommendedDefaults(forArch: newArch)
+                }
                 settings.save()
                 discoveredModels = ModelDiscovery.discoverModels()
                 rebuildModelMenu()
@@ -877,7 +906,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     @objc private func effortChanged(_ sender: NSSegmentedControl) {
-        settings.reasoningEffort = ReasoningEffort.fromSegment(sender.selectedSegment)
+        settings.reasoningEffort = ReasoningEffort.fromSegment(sender.selectedSegment, forArch: activeModelArch)
         settings.save()
     }
 

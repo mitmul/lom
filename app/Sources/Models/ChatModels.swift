@@ -10,30 +10,63 @@ func lomCString<T>(_ value: T) -> String {
 }
 
 enum ReasoningEffort: String, CaseIterable, Codable {
-    case off   = "off"
-    case low   = "low"
-    case high  = "high"
-    case xhigh = "xhigh"
+    case off    = "off"
+    case low    = "low"
+    case medium = "medium"
+    case high   = "high"
+    case xhigh  = "xhigh"
 
     var displayName: String {
         switch self {
-        case .off:   return "Off"
-        case .low:   return "Low"
-        case .high:  return "High"
-        case .xhigh: return "XHigh"
+        case .off:    return "Off"
+        case .low:    return "Low"
+        case .medium: return "Med"
+        case .high:   return "High"
+        case .xhigh:  return "XHigh"
         }
     }
 
-    var segmentIndex: Int {
+    static func segmentLabels(forArch arch: String) -> [String] {
+        if arch.caseInsensitiveCompare("muse_glimmer") == .orderedSame {
+            return ["Low", "Med", "High", "XHigh"]
+        }
+        return ["Off", "Low", "High", "XHigh"]
+    }
+
+    static func segmentToolTip(forArch arch: String) -> String {
+        if arch.caseInsensitiveCompare("muse_glimmer") == .orderedSame {
+            return "Reasoning Strength (Low=8 / Med=32 / High=256 / XHigh=512)"
+        }
+        return "Reasoning Effort (Off / Low / High / XHigh)"
+    }
+
+    func segmentIndex(forArch arch: String) -> Int {
+        if arch.caseInsensitiveCompare("muse_glimmer") == .orderedSame {
+            switch self {
+            case .off, .low: return 0
+            case .medium:    return 1
+            case .high:      return 2
+            case .xhigh:     return 3
+            }
+        }
         switch self {
-        case .off:   return 0
-        case .low:   return 1
-        case .high:  return 2
-        case .xhigh: return 3
+        case .off:          return 0
+        case .low, .medium: return 1
+        case .high:         return 2
+        case .xhigh:        return 3
         }
     }
 
-    static func fromSegment(_ idx: Int) -> ReasoningEffort {
+    static func fromSegment(_ idx: Int, forArch arch: String) -> ReasoningEffort {
+        if arch.caseInsensitiveCompare("muse_glimmer") == .orderedSame {
+            switch idx {
+            case 0:  return .low
+            case 1:  return .medium
+            case 2:  return .high
+            case 3:  return .xhigh
+            default: return .high
+            }
+        }
         switch idx {
         case 1:  return .low
         case 2:  return .high
@@ -228,16 +261,37 @@ struct AppSettings: Codable {
 
         let models = ModelDiscovery.discoverModels()
         var s = settings ?? AppSettings()
+        var switchedToDefault = (settings == nil)
         if !FileManager.default.fileExists(atPath: s.selectedModelPath),
            let preferred = models.first(where: { !$0.isTuned }) ?? models.first {
             s.selectedModelPath = preferred.path
+            switchedToDefault = true
         }
         let arch = ModelDiscovery.detectArch(at: s.selectedModelPath)
+        if switchedToDefault, let a = arch {
+            s.applyRecommendedDefaults(forArch: a)
+        }
         if !FileManager.default.fileExists(atPath: s.tokenizerPath),
            let tok = ModelDiscovery.discoverTokenizerDir(forArch: arch, preferredModelDir: s.selectedModelPath) {
             s.tokenizerPath = tok
         }
         return s
+    }
+
+    mutating func applyRecommendedDefaults(forArch arch: String) {
+        if arch.caseInsensitiveCompare("muse_glimmer") == .orderedSame {
+            // Official Muse-Glimmer-1.5-30B benchmark sampling defaults (zero score degradation!)
+            temperature = 1.0
+            topP = 0.95
+            topK = 64
+            if maxNewTokens < 4096 { maxNewTokens = 4096 }
+            if reasoningEffort == .off { reasoningEffort = .high }
+        } else if arch.caseInsensitiveCompare("qwen4") == .orderedSame {
+            temperature = 0.7
+            topP = 0.95
+            topK = 20
+            if reasoningEffort == .medium { reasoningEffort = .low }
+        }
     }
 
     func save() {
@@ -313,6 +367,8 @@ enum ModelDiscovery {
                 friendlyName = "Qwen4-35B-A3B (Tuned Q4)"
             } else if entry == "Qwen4-35B-A3B-metal-tuned-v4" {
                 friendlyName = "Qwen4-35B-A3B (Tuned v4 Q4)"
+            } else if entry == "Muse-Glimmer-1.5-30B-metal" {
+                friendlyName = "Muse-Glimmer-1.5-30B (Q8 Lossless)"
             } else {
                 friendlyName = entry
             }
@@ -355,6 +411,19 @@ enum ModelDiscovery {
                 let tik = (dir as NSString).appendingPathComponent("tiktoken.model")
                 let cfg = (dir as NSString).appendingPathComponent("tokenizer_config.json")
                 if fm.fileExists(atPath: tik) && fm.fileExists(atPath: cfg) {
+                    return dir
+                }
+            }
+        } else if resolvedArch.caseInsensitiveCompare("muse_glimmer") == .orderedSame {
+            candidates.append("/Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B")
+            if let entries = try? fm.contentsOfDirectory(atPath: defaultModelsRoot) {
+                for e in entries where e.localizedCaseInsensitiveContains("Muse-Glimmer") {
+                    candidates.append((defaultModelsRoot as NSString).appendingPathComponent(e))
+                }
+            }
+            for dir in candidates {
+                let tj = (dir as NSString).appendingPathComponent("tokenizer.json")
+                if fm.fileExists(atPath: tj) {
                     return dir
                 }
             }

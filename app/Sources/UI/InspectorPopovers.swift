@@ -168,7 +168,7 @@ final class TelemetryPopoverViewController: NSViewController {
         if let b = benchResult {
             let ov = b.pipelined_gpu_tps > 0 ? (100.0 * (1.0 / b.pipelined_wall_tps - 1.0 / b.pipelined_gpu_tps) / (1.0 / b.pipelined_gpu_tps)) : 0
             benchResultLabel.stringValue = String(
-                format: "Pipelined (T=0.7): %.2f tok/s wall | %.2f tok/s GPU (%.2f%% ovh)\nBandwidth: %.1f GB/s (%.1f%% of 356.2 GB/s ceiling)\nSync Baseline: %.2f tok/s wall (%.2f tok/s GPU)",
+                format: "Pipelined: %.2f tok/s wall | %.2f tok/s GPU (%.2f%% ovh)\nBandwidth: %.1f GB/s (%.1f%% of 356.2 GB/s ceiling)\nSync Baseline: %.2f tok/s wall (%.2f tok/s GPU)",
                 b.pipelined_wall_tps, b.pipelined_gpu_tps, ov,
                 b.pipelined_bw_gbs, b.pct_of_ceiling,
                 b.wall_tps, b.gpu_tps
@@ -271,17 +271,22 @@ final class SettingsPopoverViewController: NSViewController {
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        ctxPopup.addItems(withTitles: ["4,096 tokens", "8,192 tokens", "16,384 tokens"])
-        ctxPopup.selectItem(at: settings.contextLength <= 4096 ? 0 : (settings.contextLength <= 8192 ? 1 : 2))
+        ctxPopup.addItems(withTitles: ["4,096 tokens", "8,192 tokens", "16,384 tokens", "32,768 tokens"])
+        let ctxIdx: Int
+        if settings.contextLength <= 4096 { ctxIdx = 0 }
+        else if settings.contextLength <= 8192 { ctxIdx = 1 }
+        else if settings.contextLength <= 16384 { ctxIdx = 2 }
+        else { ctxIdx = 3 }
+        ctxPopup.selectItem(at: ctxIdx)
         addPopupRow("Context Window", ctxPopup)
 
         refreshPopup.addItems(withTitles: UIRefreshMode.allCases.map { $0.displayName })
         refreshPopup.selectItem(at: UIRefreshMode.allCases.firstIndex(of: settings.uiRefreshMode) ?? 1)
         addPopupRow("UI Stream Cadence", refreshPopup)
 
-        mtpPopup.addItems(withTitles: ["Off (M=1 Pipelined + Prefix Cache)", "MTP-1 (Lossless Speculative, Fastest)", "MTP-2", "MTP-3"])
+        mtpPopup.addItems(withTitles: ["Off (M=1 Pipelined + Prefix Cache)", "Lossless Speculative (Level 1)", "Lossless Speculative (Level 2)", "Lossless Speculative (Level 3)"])
         mtpPopup.selectItem(at: max(0, min(3, Int(settings.mtpK))))
-        addPopupRow("MTP Speculative", mtpPopup)
+        addPopupRow("Speculative Decode", mtpPopup)
 
         preserveCheck.state = settings.preserveThinking ? .on : .off
         preserveCheck.target = self
@@ -347,8 +352,8 @@ final class SettingsPopoverViewController: NSViewController {
     @objc private func popupChanged(_ sender: NSPopUpButton) {
         var needsReload = false
         if sender === ctxPopup {
-            let vals: [Int32] = [4096, 8192, 16384]
-            let newCtx = vals[max(0, min(2, ctxPopup.indexOfSelectedItem))]
+            let vals: [Int32] = [4096, 8192, 16384, 32768]
+            let newCtx = vals[max(0, min(3, ctxPopup.indexOfSelectedItem))]
             if newCtx != settings.contextLength {
                 settings.contextLength = newCtx
                 needsReload = true
