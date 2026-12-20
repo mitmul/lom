@@ -350,6 +350,218 @@ static std::string mg_escape_text(std::string_view s) {
     return out;
 }
 
+static std::string mg_escape_header(std::string_view s) {
+    std::string out = mg_escape_text(s);
+    out = replace_all_str(std::move(out), "\r", " ");
+    out = replace_all_str(std::move(out), "\n", " ");
+    return out;
+}
+
+static std::string mg_escape_attr(std::string_view s) {
+    std::string out = mg_escape_header(s);
+    out = replace_all_str(std::move(out), "&", "&amp;");
+    out = replace_all_str(std::move(out), "\"", "&quot;");
+    out = replace_all_str(std::move(out), "'", "&#39;");
+    out = replace_all_str(std::move(out), "<", "&lt;");
+    out = replace_all_str(std::move(out), ">", "&gt;");
+    return out;
+}
+
+static std::string json_quote_utf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\b': out.append("\\b");  break;
+            case '\f': out.append("\\f");  break;
+            case '\n': out.append("\\n");  break;
+            case '\r': out.append("\\r");  break;
+            case '\t': out.append("\\t");  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out.append(buf);
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+struct JsonArgPair {
+    std::string key;
+    std::string value; // unescaped UTF-8 if is_string; raw JSON token/object/array otherwise
+    bool        is_string = false;
+};
+
+static bool parse_json_object_pairs(std::string_view json, std::vector<JsonArgPair>& out) {
+    out.clear();
+    if (json.empty()) return true;
+    JsonCursor jc{json.data(), json.data() + json.size()};
+    if (!jc.consume('{')) return false;
+    if (jc.consume('}')) return true;
+    while (jc.p < jc.end) {
+        std::string k;
+        if (!jc.parse_string(k)) return false;
+        if (!jc.consume(':')) return false;
+        jc.skip_ws();
+        if (jc.p >= jc.end) return false;
+        JsonArgPair pair{};
+        pair.key = std::move(k);
+        if (*jc.p == '"') {
+            if (!jc.parse_string(pair.value)) return false;
+            pair.is_string = true;
+        } else {
+            const char* vstart = jc.p;
+            if (!jc.skip_value()) return false;
+            const char* vend = jc.p;
+            while (vend > vstart && (vend[-1] == ' ' || vend[-1] == '\t' || vend[-1] == '\n' || vend[-1] == '\r')) {
+                vend--;
+            }
+            pair.value.assign(vstart, (size_t)(vend - vstart));
+            pair.is_string = false;
+        }
+        out.push_back(std::move(pair));
+        if (jc.consume('}')) return true;
+        if (!jc.consume(',')) return false;
+    }
+    return false;
+}
+
+static bool json_object_has_top_level_key(std::string_view json, std::string_view target_key) {
+    JsonCursor jc{json.data(), json.data() + json.size()};
+    if (!jc.consume('{')) return false;
+    if (jc.consume('}')) return false;
+    while (jc.p < jc.end) {
+        std::string k;
+        if (!jc.parse_string(k)) return false;
+        if (!jc.consume(':')) return false;
+        if (k == target_key) return true;
+        if (!jc.skip_value()) return false;
+        if (jc.consume('}')) return false;
+        if (!jc.consume(',')) return false;
+    }
+    return false;
+}
+
+static std::string trim_ascii_ws(std::string_view s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\n' || s[b] == '\r')) b++;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) e--;
+    return std::string(s.substr(b, e - b));
+}
+
+static std::string normalize_mg_params_json(std::string_view raw) {
+    std::string p = trim_ascii_ws(raw);
+    if (p.empty()) {
+        return "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+    }
+    // Check if empty object "{}"
+    JsonCursor jc{p.data(), p.data() + p.size()};
+    if (jc.consume('{') && jc.consume('}')) {
+        return "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+    }
+    if (p.size() >= 2 && p.front() == '{' && p.back() == '}' &&
+        !json_object_has_top_level_key(p, "additionalProperties")) {
+        p.pop_back();
+        p.append(", \"additionalProperties\": false}");
+    }
+    return p;
+}
+
+static std::string render_mg_atem(const LomToolCallC& tc) {
+    std::string name = tc.name ? tc.name : "";
+    std::string args_str = tc.arguments_json ? tc.arguments_json : "";
+    std::vector<JsonArgPair> pairs;
+    bool ok = parse_json_object_pairs(args_str, pairs);
+    std::string out;
+    out.reserve(args_str.size() + 128);
+    out.append("<atem:function_calls>\n<atem:invoke name=\"");
+    out.append(mg_escape_attr(name));
+    out.append("\">\n");
+    if (ok) {
+        for (const auto& kv : pairs) {
+            out.append("<atem:parameter name=\"");
+            out.append(mg_escape_attr(kv.key));
+            out.append("\">");
+            out.append(mg_escape_text(kv.value));
+            out.append("</atem:parameter>\n");
+        }
+    } else if (!args_str.empty()) {
+        out.append("<atem:parameter name=\"input\">");
+        out.append(mg_escape_text(args_str));
+        out.append("</atem:parameter>\n");
+    }
+    out.append("</atem:invoke>\n</atem:function_calls>");
+    return out;
+}
+
+static std::string render_mg_tool_defs(const LomToolDefC* tools, int32_t n_tools) {
+    std::string out;
+    out.reserve(2048 + (size_t)n_tools * 256);
+    out.append("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+    out.append("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+    out.append("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+    out.append("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+    out.append("Here are the functions available in JSONSchema format:\n");
+    out.append("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas");
+    for (int32_t i = 0; i < n_tools; i++) {
+        std::string name = tools[i].name ? tools[i].name : "";
+        std::string desc = tools[i].description ? tools[i].description : "";
+        std::string pjson = normalize_mg_params_json(tools[i].parameters_json ? tools[i].parameters_json : "");
+        out.append("\n{\"name\": ");
+        out.append(mg_escape_text(json_quote_utf8(name)));
+        out.append(", \"description\": ");
+        out.append(mg_escape_text(json_quote_utf8(desc)));
+        out.append(", \"parameters\": ");
+        out.append(mg_escape_text(pjson));
+        out.append("}");
+    }
+    out.append("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+    out.append("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+    out.append("to=example_tool_name_1.example_function_name_1\n\n");
+    out.append("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n");
+    out.append("<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n");
+    out.append("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.append("to=example_tool_name_2.example_function_name_2\n\n");
+    out.append("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n");
+    out.append("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n");
+    out.append("<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n");
+    out.append("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.append("Tool Use Constraints:\n");
+    out.append("You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+    return out;
+}
+
+static std::string render_mg_valid_recipients(const LomToolDefC* tools, int32_t n_tools) {
+    std::string out;
+    out.append("Use the appropriate recipient for each message:\n\n");
+    out.append("- \"self\": private reasoning and tool planning.\n");
+    out.append("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    std::vector<std::string> recips = {"\"self\"", "\"commentary\""};
+    if (tools && n_tools > 0 && tools[0].name && tools[0].name[0]) {
+        std::string first_example = "[func_name] (e.g., " + mg_escape_header(tools[0].name) + ")";
+        recips.push_back("\"" + first_example + "\"");
+        out.append("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recips.push_back("\"user\"");
+    out.append("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n");
+    out.append("# Valid recipients: ");
+    for (size_t i = 0; i < recips.size(); i++) {
+        if (i > 0) out.append(", ");
+        out.append(recips[i]);
+    }
+    out.append(".");
+    return out;
+}
+
 static std::string to_lower_ascii(std::string_view s) {
     std::string out(s);
     for (char& c : out) {
@@ -482,6 +694,8 @@ struct LomTokenizer {
     int32_t message_id      = -1;
     int32_t think_start_id  = 248068;
     int32_t think_end_id    = 248069;
+    int32_t tool_call_open_id  = -1;
+    int32_t tool_call_close_id = -1;
     int32_t vision_start_id = 248053;
     int32_t vision_end_id   = 248054;
     int32_t image_pad_id    = 248056;
@@ -791,9 +1005,11 @@ static LomTokenizer* load_qwen4_tiktoken(const char* tokenizer_dir) {
         tok->eos_id          = get_sp("<|im_end|>", 248046);
         tok->eot_id          = get_sp("<|endoftext|>", 248044);
         tok->im_start_id     = get_sp("<|im_start|>", 248045);
-        tok->think_start_id  = get_sp("<think>", 248068);
-        tok->think_end_id    = get_sp("</think>", 248069);
-        tok->vision_start_id = get_sp("<|vision_start|>", 248053);
+        tok->think_start_id     = get_sp("<think>", 248068);
+        tok->think_end_id       = get_sp("</think>", 248069);
+        tok->tool_call_open_id  = get_sp("<tool_call>", -1);
+        tok->tool_call_close_id = get_sp("</tool_call>", -1);
+        tok->vision_start_id    = get_sp("<|vision_start|>", 248053);
         tok->vision_end_id   = get_sp("<|vision_end|>", 248054);
         tok->image_pad_id    = get_sp("<|image_pad|>", 248056);
 
@@ -1012,9 +1228,11 @@ static LomTokenizer* load_muse_glimmer_bpe(const char* tokenizer_dir) {
         tok->im_start_id     = get_sp("<|start|>",         200022);
         tok->eom_id          = get_sp("<|eom|>",           200007);
         tok->message_id      = get_sp("<|message|>",       200023);
-        tok->think_start_id  = -1; // Muse-Glimmer uses channel framing (to=self<|message|>...<|eom|>)
-        tok->think_end_id    = -1;
-        tok->vision_start_id = get_sp("<|image_start|>",   200080);
+        tok->think_start_id     = -1; // Muse-Glimmer uses channel framing (to=self<|message|>...<|eom|>)
+        tok->think_end_id       = -1;
+        tok->tool_call_open_id  = -1;
+        tok->tool_call_close_id = -1;
+        tok->vision_start_id    = get_sp("<|image_start|>",   200080);
         tok->vision_end_id   = get_sp("<|image_end|>",     200081);
         tok->image_pad_id    = get_sp("<|patch|>",         200092);
 
@@ -1046,10 +1264,12 @@ static LomTokenizer* load_muse_glimmer_bpe(const char* tokenizer_dir) {
     }
 }
 
-static int32_t apply_chat_template_muse_glimmer(
+static int32_t apply_chat_template_muse_glimmer_tools(
     const LomTokenizer* tok,
-    const LomChatMessageC* messages,
+    const LomApiMessageC* messages,
     int32_t n_messages,
+    const LomToolDefC* tools,
+    int32_t n_tools,
     const int32_t* const* msg_image_counts,
     const int32_t* msg_n_images,
     const char* reasoning_effort,
@@ -1058,7 +1278,7 @@ static int32_t apply_chat_template_muse_glimmer(
     int32_t** out_ids,
     int32_t* out_image_offsets
 ) {
-    // Exact parity with Muse-Glimmer-1.5-30B chat_template.jinja!
+    // Exact parity with Muse-Glimmer-1.5-30B chat_template.jinja (including ATEM tool calling)!
     std::string effort = (reasoning_effort && reasoning_effort[0]) ? reasoning_effort : "xhigh";
     int strength = 512;
     if      (effort == "low" || effort == "off") strength = 8;
@@ -1077,8 +1297,21 @@ static int32_t apply_chat_template_muse_glimmer(
         }
     }
 
+    // Build tool_call_id -> function name index for resolving tool_name when omitted
+    std::unordered_map<std::string, std::string> call_id_to_name;
+    for (int32_t i = 0; i < n_messages; i++) {
+        if (messages[i].tool_calls && messages[i].n_tool_calls > 0) {
+            for (int32_t j = 0; j < messages[i].n_tool_calls; j++) {
+                const auto& tc = messages[i].tool_calls[j];
+                if (tc.id && tc.id[0] && tc.name && tc.name[0]) {
+                    call_id_to_name[tc.id] = tc.name;
+                }
+            }
+        }
+    }
+
     std::vector<int32_t> ids;
-    ids.reserve(512);
+    ids.reserve(512 + (size_t)std::max<int32_t>(0, n_tools) * 128);
 
     auto sp = [&](std::string_view s) { tok->encode_segment(s, true, ids); };
     auto dt = [&](std::string_view s) { tok->encode_segment(s, false, ids); };
@@ -1114,16 +1347,13 @@ static int32_t apply_chat_template_muse_glimmer(
     if (!instructions.empty()) {
         sys_parts.push_back(instructions);
     }
+    if (tools && n_tools > 0) {
+        sys_parts.push_back(render_mg_tool_defs(tools, n_tools));
+    }
     if (to_lower_ascii(instructions).find("reasoning strength:") == std::string::npos) {
         sys_parts.emplace_back("Reasoning strength: " + std::to_string(strength) + ".");
     }
-    sys_parts.emplace_back(
-        "Use the appropriate recipient for each message:\n\n"
-        "- \"self\": private reasoning and tool planning.\n"
-        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
-        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
-        "# Valid recipients: \"self\", \"commentary\", \"user\"."
-    );
+    sys_parts.push_back(render_mg_valid_recipients(tools, n_tools));
 
     std::string sys_body;
     for (size_t i = 0; i < sys_parts.size(); i++) {
@@ -1142,6 +1372,8 @@ static int32_t apply_chat_template_muse_glimmer(
         std::string role(role_c);
         std::string content   = messages[i].content ? messages[i].content : "";
         std::string reasoning = messages[i].reasoning_content ? messages[i].reasoning_content : "";
+        bool next_same_role   = (i + 1 < n_messages && messages[i + 1].role && strcmp(messages[i + 1].role, role_c) == 0);
+        int32_t end_tok       = next_same_role ? tok->eom_id : tok->eos_id;
 
         if (role == "system" || role == "developer") {
             sp("<|start|>");
@@ -1168,6 +1400,21 @@ static int32_t apply_chat_template_muse_glimmer(
             }
             if (!content.empty()) dt(mg_escape_text(content));
             ids.push_back(tok->eos_id);
+        } else if (role == "tool") {
+            std::string tname = (messages[i].tool_name && messages[i].tool_name[0]) ? messages[i].tool_name : "";
+            if (tname.empty() && messages[i].tool_call_id && messages[i].tool_call_id[0]) {
+                auto it = call_id_to_name.find(messages[i].tool_call_id);
+                tname = (it != call_id_to_name.end()) ? it->second : std::string(messages[i].tool_call_id);
+            }
+            if (tname.empty()) tname = "tool";
+            ids.push_back(tok->im_start_id);
+            dt("tool " + mg_escape_header(tname));
+            ids.push_back(tok->message_id);
+            std::string tool_body = "<tool_output name=\"" + mg_escape_attr(tname) + "\">\n";
+            if (!content.empty()) tool_body.append(mg_escape_text(content));
+            tool_body.append("\n</tool_output>");
+            dt(tool_body);
+            ids.push_back(tok->eos_id);
         } else if (role == "assistant") {
             bool use_raw = (messages[i].raw_tokens != nullptr && messages[i].n_raw_tokens > 0 &&
                             (preserve_thinking || i >= last_user));
@@ -1183,7 +1430,22 @@ static int32_t apply_chat_template_muse_glimmer(
                     ids.push_back(tok->eom_id);
                 }
                 std::string esc_body = mg_escape_text(content);
-                if (!esc_body.empty() || !show_reason) {
+                if (messages[i].tool_calls && messages[i].n_tool_calls > 0) {
+                    if (!esc_body.empty()) {
+                        sp("<|start|>assistant to=commentary<|message|>");
+                        dt(esc_body);
+                        ids.push_back(tok->eom_id);
+                    }
+                    for (int32_t j = 0; j < messages[i].n_tool_calls; j++) {
+                        const auto& tc = messages[i].tool_calls[j];
+                        std::string fn_name = tc.name ? tc.name : "";
+                        ids.push_back(tok->im_start_id);
+                        dt("assistant to=" + mg_escape_header(fn_name));
+                        ids.push_back(tok->message_id);
+                        dt(render_mg_atem(tc));
+                        ids.push_back((j + 1 == messages[i].n_tool_calls) ? end_tok : tok->eom_id);
+                    }
+                } else if (!esc_body.empty() || !show_reason) {
                     sp("<|start|>assistant to=user<|message|>");
                     if (!esc_body.empty()) dt(esc_body);
                     ids.push_back(tok->eos_id);
@@ -1202,6 +1464,74 @@ static int32_t apply_chat_template_muse_glimmer(
     if (!ids.empty()) memcpy(buf, ids.data(), ids.size() * sizeof(int32_t));
     *out_ids = buf;
     return (int32_t)ids.size();
+}
+
+static void render_qwen4_tools_block(
+    const LomTokenizer* tok,
+    const LomToolDefC* tools,
+    int32_t n_tools,
+    std::vector<int32_t>& ids
+) {
+    auto sp = [&](std::string_view s) { tok->encode_segment(s, true, ids); };
+    auto dt = [&](std::string_view s) { tok->encode_segment(s, false, ids); };
+
+    sp("# Tools\n\n"
+       "You may call one or more functions to assist with the user query.\n\n"
+       "You are provided with function signatures within <tools></tools> XML tags:\n"
+       "<tools>\n");
+    for (int32_t i = 0; i < n_tools; i++) {
+        std::string name = tools[i].name ? tools[i].name : "";
+        std::string desc = tools[i].description ? tools[i].description : "";
+        std::string params = trim_ascii_ws(tools[i].parameters_json ? tools[i].parameters_json : "");
+        if (params.empty()) params = "{}";
+        std::string line = "{\"type\": \"function\", \"function\": {\"name\": " + json_quote_utf8(name)
+            + ", \"description\": " + json_quote_utf8(desc)
+            + ", \"parameters\": " + params + "}}";
+        dt(line);
+        sp("\n");
+    }
+    sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    sp("<tool_call>\n");
+    dt("<function={function-name}>\n"
+       "<parameter={parameter-name}>\n"
+       "{parameter-value}\n"
+       "</parameter>\n"
+       "</function>\n");
+    sp("</tool_call>");
+}
+
+static void render_qwen4_tool_call(
+    const LomTokenizer* tok,
+    const LomToolCallC& tc,
+    std::vector<int32_t>& ids
+) {
+    auto sp = [&](std::string_view s) { tok->encode_segment(s, true, ids); };
+    auto dt = [&](std::string_view s) { tok->encode_segment(s, false, ids); };
+
+    std::string name = tc.name ? tc.name : "";
+    std::string args_str = tc.arguments_json ? tc.arguments_json : "";
+    std::vector<JsonArgPair> pairs;
+    bool ok = parse_json_object_pairs(args_str, pairs);
+
+    std::string body = "<function=" + name + ">\n";
+    if (ok) {
+        for (const auto& kv : pairs) {
+            body.append("<parameter=");
+            body.append(kv.key);
+            body.append(">\n");
+            body.append(kv.value);
+            body.append("\n</parameter>\n");
+        }
+    } else if (!args_str.empty()) {
+        body.append("<parameter=input>\n");
+        body.append(args_str);
+        body.append("\n</parameter>\n");
+    }
+    body.append("</function>\n");
+
+    sp("<tool_call>\n");
+    dt(body);
+    sp("</tool_call>");
 }
 
 } // namespace
@@ -1250,6 +1580,8 @@ int32_t lom_tok_eom_id(const LomTokenizer* tok)         { return tok ? tok->eom_
 int32_t lom_tok_message_id(const LomTokenizer* tok)     { return tok ? tok->message_id : -1; }
 int32_t lom_tok_think_start_id(const LomTokenizer* tok)  { return tok ? tok->think_start_id : -1; }
 int32_t lom_tok_think_end_id(const LomTokenizer* tok)    { return tok ? tok->think_end_id : -1; }
+int32_t lom_tok_tool_call_open_id(const LomTokenizer* tok)  { return tok ? tok->tool_call_open_id : -1; }
+int32_t lom_tok_tool_call_close_id(const LomTokenizer* tok) { return tok ? tok->tool_call_close_id : -1; }
 int32_t lom_tok_vision_start_id(const LomTokenizer* tok) { return tok ? tok->vision_start_id : -1; }
 int32_t lom_tok_vision_end_id(const LomTokenizer* tok)   { return tok ? tok->vision_end_id : -1; }
 int32_t lom_tok_image_pad_id(const LomTokenizer* tok)    { return tok ? tok->image_pad_id : -1; }
@@ -1275,10 +1607,12 @@ int32_t lom_tok_encode(
     return (int32_t)ids.size();
 }
 
-int32_t lom_tok_apply_chat_template_mm(
+int32_t lom_tok_apply_chat_template_tools(
     const LomTokenizer* tok,
-    const LomChatMessageC* messages,
+    const LomApiMessageC* messages,
     int32_t n_messages,
+    const LomToolDefC* tools,
+    int32_t n_tools,
     const int32_t* const* msg_image_counts,
     const int32_t* msg_n_images,
     const char* reasoning_effort,
@@ -1290,49 +1624,103 @@ int32_t lom_tok_apply_chat_template_mm(
     if (!tok || !out_ids) return -1;
 
     if (tok->kind == LomTokenizerKind::MuseGlimmerBPE) {
-        return apply_chat_template_muse_glimmer(
-            tok, messages, n_messages, msg_image_counts, msg_n_images,
+        return apply_chat_template_muse_glimmer_tools(
+            tok, messages, n_messages, tools, n_tools,
+            msg_image_counts, msg_n_images,
             reasoning_effort, add_generation_prompt, preserve_thinking,
             out_ids, out_image_offsets
         );
     }
 
-    // Qwen4 chat protocol (exact parity with encoding_qwen4.py).
+    // Qwen4 chat + tool protocol (exact parity with encoding_qwen4.py!).
     std::string effort = (reasoning_effort && reasoning_effort[0]) ? reasoning_effort : "off";
+    if (effort == "medium") effort = "low";
     if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
         effort = "off";
     }
 
-    int32_t last_user = -1;
+    // Build index order with consecutive tool-result reordering matching preceding assistant's tool_calls
+    std::vector<int32_t> order;
+    order.reserve((size_t)std::max<int32_t>(0, n_messages));
+    {
+        std::unordered_map<std::string, int32_t> tc_pos;
+        int32_t i = 0;
+        while (i < n_messages) {
+            const char* r = messages[i].role ? messages[i].role : "user";
+            if (strcmp(r, "assistant") == 0) {
+                tc_pos.clear();
+                if (messages[i].tool_calls && messages[i].n_tool_calls > 0) {
+                    for (int32_t j = 0; j < messages[i].n_tool_calls; j++) {
+                        if (messages[i].tool_calls[j].id && messages[i].tool_calls[j].id[0]) {
+                            tc_pos.emplace(messages[i].tool_calls[j].id, j);
+                        }
+                    }
+                }
+                order.push_back(i++);
+                continue;
+            }
+            if (strcmp(r, "tool") != 0) {
+                order.push_back(i++);
+                continue;
+            }
+            struct ToolRunEntry { int32_t pos; int32_t off; int32_t idx; };
+            std::vector<ToolRunEntry> run;
+            bool unresolved = false;
+            int32_t off = 0;
+            while (i < n_messages && messages[i].role && strcmp(messages[i].role, "tool") == 0) {
+                int32_t pos = -1;
+                if (messages[i].tool_call_id && messages[i].tool_call_id[0]) {
+                    auto it = tc_pos.find(messages[i].tool_call_id);
+                    if (it != tc_pos.end()) pos = it->second;
+                }
+                if (pos < 0) unresolved = true;
+                run.push_back({pos, off++, i++});
+            }
+            if (!unresolved && run.size() > 1) {
+                std::sort(run.begin(), run.end(), [](const ToolRunEntry& a, const ToolRunEntry& b) {
+                    return a.pos != b.pos ? a.pos < b.pos : a.off < b.off;
+                });
+            }
+            for (const auto& e : run) order.push_back(e.idx);
+        }
+    }
+
+    int32_t last_user_ord = -1;
     if (!preserve_thinking) {
-        for (int32_t i = n_messages - 1; i >= 0; i--) {
-            if (messages[i].role && strcmp(messages[i].role, "user") == 0) {
-                last_user = i;
+        for (int32_t oi = (int32_t)order.size() - 1; oi >= 0; oi--) {
+            int32_t idx = order[(size_t)oi];
+            if (messages[idx].role && strcmp(messages[idx].role, "user") == 0) {
+                last_user_ord = oi;
                 break;
             }
         }
     }
 
     std::vector<int32_t> ids;
-    ids.reserve(512);
+    ids.reserve(512 + (size_t)std::max<int32_t>(0, n_tools) * 128);
 
     auto sp = [&](std::string_view s) { tok->encode_segment(s, true, ids); };
     auto dt = [&](std::string_view s) { tok->encode_segment(s, false, ids); };
 
-    // 1. Official Qwen4 reasoning effort system turn (inserted at position 0)
+    // 1. Official Qwen4 leading system turn (reasoning effort + optional # Tools block in position 0!)
     sp("<|im_start|>system\n");
     std::string effort_msg = "Reasoning effort is set to " + effort + ".";
     dt(effort_msg);
+    if (tools && n_tools > 0) {
+        sp("\n\n");
+        render_qwen4_tools_block(tok, tools, n_tools, ids);
+    }
     sp("<|im_end|>\n");
 
     int32_t img_out_cursor = 0;
 
     // 2. Render each conversation message
-    for (int32_t i = 0; i < n_messages; i++) {
+    for (int32_t oi = 0; oi < (int32_t)order.size(); oi++) {
+        int32_t i = order[(size_t)oi];
         const char* role_c = messages[i].role ? messages[i].role : "user";
         std::string role(role_c);
         if (role == "developer") role = "system";
-        std::string content = messages[i].content ? messages[i].content : "";
+        std::string content   = messages[i].content ? messages[i].content : "";
         std::string reasoning = messages[i].reasoning_content ? messages[i].reasoning_content : "";
 
         if (role == "system") {
@@ -1358,10 +1746,14 @@ int32_t lom_tok_apply_chat_template_mm(
             }
             if (!content.empty()) dt(content);
             sp("<|im_end|>\n");
+        } else if (role == "tool") {
+            sp("<|im_start|>tool\n");
+            if (!content.empty()) dt(content);
+            sp("\n<|im_end|>\n");
         } else if (role == "assistant") {
             sp("<|im_start|>assistant\n");
             bool use_raw = (messages[i].raw_tokens != nullptr && messages[i].n_raw_tokens > 0 &&
-                            (preserve_thinking || i >= last_user));
+                            (preserve_thinking || oi >= last_user_ord));
             if (use_raw) {
                 sp("<think>");
                 if (messages[i].generated_think_off) sp("</think>");
@@ -1370,13 +1762,18 @@ int32_t lom_tok_apply_chat_template_mm(
                 sp("\n");
             } else {
                 std::string trimmed_content = trim_whitespace_utf8(content);
-                std::string trimmed_reason  = (!preserve_thinking && i < last_user)
+                std::string trimmed_reason  = (!preserve_thinking && oi < last_user_ord)
                     ? std::string()
                     : trim_whitespace_utf8(reasoning);
                 sp("<think>");
                 if (!trimmed_reason.empty()) dt(trimmed_reason);
                 sp("</think>");
                 if (!trimmed_content.empty()) dt(trimmed_content);
+                if (messages[i].tool_calls && messages[i].n_tool_calls > 0) {
+                    for (int32_t j = 0; j < messages[i].n_tool_calls; j++) {
+                        render_qwen4_tool_call(tok, messages[i].tool_calls[j], ids);
+                    }
+                }
                 sp("<|im_end|>");
                 sp("\n");
             }
@@ -1397,6 +1794,39 @@ int32_t lom_tok_apply_chat_template_mm(
     if (!ids.empty()) memcpy(buf, ids.data(), ids.size() * sizeof(int32_t));
     *out_ids = buf;
     return (int32_t)ids.size();
+}
+
+int32_t lom_tok_apply_chat_template_mm(
+    const LomTokenizer* tok,
+    const LomChatMessageC* messages,
+    int32_t n_messages,
+    const int32_t* const* msg_image_counts,
+    const int32_t* msg_n_images,
+    const char* reasoning_effort,
+    int add_generation_prompt,
+    int preserve_thinking,
+    int32_t** out_ids,
+    int32_t* out_image_offsets
+) {
+    if (!tok || !out_ids) return -1;
+    std::vector<LomApiMessageC> api_msgs;
+    api_msgs.reserve((size_t)std::max<int32_t>(0, n_messages));
+    for (int32_t i = 0; i < n_messages; i++) {
+        LomApiMessageC am{};
+        am.role                = messages[i].role;
+        am.content             = messages[i].content;
+        am.reasoning_content   = messages[i].reasoning_content;
+        am.raw_tokens          = messages[i].raw_tokens;
+        am.n_raw_tokens        = messages[i].n_raw_tokens;
+        am.generated_think_off = messages[i].generated_think_off;
+        api_msgs.push_back(am);
+    }
+    return lom_tok_apply_chat_template_tools(
+        tok, api_msgs.data(), n_messages, nullptr, 0,
+        msg_image_counts, msg_n_images,
+        reasoning_effort, add_generation_prompt, preserve_thinking,
+        out_ids, out_image_offsets
+    );
 }
 
 int32_t lom_tok_apply_chat_template(

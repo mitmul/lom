@@ -185,6 +185,7 @@ final class TelemetryPopoverViewController: NSViewController {
 
 final class SettingsPopoverViewController: NSViewController {
     var settings: AppSettings
+    var apiServerURL: String = ""
     var onSettingsChanged: ((AppSettings, Bool) -> Void)? // (newSettings, needsEngineReload)
 
     private let tempSlider = NSSlider(value: 0.7, minValue: 0.0, maxValue: 1.5, target: nil, action: nil)
@@ -200,17 +201,23 @@ final class SettingsPopoverViewController: NSViewController {
     private let refreshPopup = NSPopUpButton()
     private let mtpPopup = NSPopUpButton()
     private let preserveCheck = NSButton(checkboxWithTitle: "Preserve thinking blocks across turns", target: nil, action: nil)
+    private let claudePermPopup = NSPopUpButton()
+    private let codexSandboxPopup = NSPopUpButton()
+    private let hermesToolsetPopup = NSPopUpButton()
+    private let workspaceValLbl = NSTextField(labelWithString: "")
+    private let harnessInfoLbl = NSTextField(wrappingLabelWithString: "")
     private let systemPromptView = NSTextView()
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, apiServerURL: String = "") {
         self.settings = settings
+        self.apiServerURL = apiServerURL
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func loadView() {
-        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 470))
+        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 390, height: 655))
     }
 
     override func viewDidLoad() {
@@ -293,6 +300,68 @@ final class SettingsPopoverViewController: NSViewController {
         preserveCheck.action = #selector(controlChanged)
         stack.addArrangedSubview(preserveCheck)
 
+        let sepHarness = NSBox(); sepHarness.boxType = .separator
+        stack.addArrangedSubview(sepHarness)
+        sepHarness.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let harnessTitle = NSTextField(labelWithString: "Agent Harnesses (Claude Code / Codex / Hermes)")
+        harnessTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        stack.addArrangedSubview(harnessTitle)
+
+        // Workspace folder row
+        let wsRow = NSStackView()
+        wsRow.orientation = .horizontal
+        wsRow.spacing = 6
+        let wsLbl = NSTextField(labelWithString: "Workspace")
+        wsLbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        wsLbl.textColor = .secondaryLabelColor
+        wsLbl.setContentHuggingPriority(.required, for: .horizontal)
+
+        workspaceValLbl.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        workspaceValLbl.textColor = .labelColor
+        workspaceValLbl.lineBreakMode = .byTruncatingHead
+        workspaceValLbl.stringValue = (settings.workspacePath as NSString).abbreviatingWithTildeInPath
+        workspaceValLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let wsBtn = NSButton(title: "Choose...", target: self, action: #selector(chooseWorkspaceClicked))
+        wsBtn.bezelStyle = .rounded
+        wsBtn.controlSize = .small
+        wsBtn.setContentHuggingPriority(.required, for: .horizontal)
+
+        wsRow.addArrangedSubview(wsLbl)
+        wsRow.addArrangedSubview(workspaceValLbl)
+        wsRow.addArrangedSubview(wsBtn)
+        stack.addArrangedSubview(wsRow)
+        wsRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        claudePermPopup.addItems(withTitles: ClaudePermissionMode.allCases.map { $0.displayName })
+        claudePermPopup.selectItem(at: ClaudePermissionMode.allCases.firstIndex(of: settings.claudePermissionMode) ?? 0)
+        addPopupRow("Claude Permissions", claudePermPopup)
+
+        codexSandboxPopup.addItems(withTitles: CodexSandboxMode.allCases.map { $0.displayName })
+        codexSandboxPopup.selectItem(at: CodexSandboxMode.allCases.firstIndex(of: settings.codexSandboxMode) ?? 0)
+        addPopupRow("Codex Sandbox", codexSandboxPopup)
+
+        hermesToolsetPopup.addItems(withTitles: HermesToolsetPreset.allCases.map { $0.displayName })
+        hermesToolsetPopup.selectItem(at: HermesToolsetPreset.allCases.firstIndex(of: settings.hermesToolsetPreset) ?? 0)
+        addPopupRow("Hermes Toolsets", hermesToolsetPopup)
+
+        let claudeBin = HarnessCLIResolver.resolve(harness: .claudeCode, customPath: settings.claudeCliPath)
+        let codexBin  = HarnessCLIResolver.resolve(harness: .codex, customPath: settings.codexCliPath)
+        let hermesBin = HarnessCLIResolver.resolve(harness: .hermes, customPath: settings.hermesCliPath)
+        var infoLines: [String] = []
+        infoLines.append("Claude CLI: \(claudeBin ?? "Not installed")")
+        infoLines.append("Codex CLI: \(codexBin ?? "Not installed")")
+        infoLines.append("Hermes CLI: \(hermesBin ?? "Not installed")")
+        if !apiServerURL.isEmpty {
+            infoLines.append("Local API: \(apiServerURL) (Anthropic + Responses + Chat)")
+        }
+        harnessInfoLbl.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        harnessInfoLbl.textColor = .tertiaryLabelColor
+        harnessInfoLbl.stringValue = infoLines.joined(separator: "\n")
+        stack.addArrangedSubview(harnessInfoLbl)
+        harnessInfoLbl.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
         let sysLbl = NSTextField(labelWithString: "System Prompt (optional)")
         sysLbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         sysLbl.textColor = .secondaryLabelColor
@@ -363,7 +432,32 @@ final class SettingsPopoverViewController: NSViewController {
             settings.uiRefreshMode = UIRefreshMode.allCases[idx]
         } else if sender === mtpPopup {
             settings.mtpK = Int32(max(0, min(3, mtpPopup.indexOfSelectedItem)))
+        } else if sender === claudePermPopup {
+            let idx = max(0, min(ClaudePermissionMode.allCases.count - 1, claudePermPopup.indexOfSelectedItem))
+            settings.claudePermissionMode = ClaudePermissionMode.allCases[idx]
+        } else if sender === codexSandboxPopup {
+            let idx = max(0, min(CodexSandboxMode.allCases.count - 1, codexSandboxPopup.indexOfSelectedItem))
+            settings.codexSandboxMode = CodexSandboxMode.allCases[idx]
+        } else if sender === hermesToolsetPopup {
+            let idx = max(0, min(HermesToolsetPreset.allCases.count - 1, hermesToolsetPopup.indexOfSelectedItem))
+            settings.hermesToolsetPreset = HermesToolsetPreset.allCases[idx]
         }
         onSettingsChanged?(settings, needsReload)
+    }
+
+    @objc private func chooseWorkspaceClicked() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Select working directory for Claude Code and Codex harnesses"
+        if !settings.workspacePath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: settings.workspacePath)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.workspacePath = url.path
+            workspaceValLbl.stringValue = (url.path as NSString).abbreviatingWithTildeInPath
+            onSettingsChanged?(settings, false)
+        }
     }
 }

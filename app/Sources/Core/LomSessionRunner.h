@@ -155,6 +155,75 @@ void lom_runner_free_drain(LomDrainBatch* batch);
 // Snapshot current live telemetry (non-blocking!)
 void lom_runner_get_telemetry(LomSessionRunner* r, LomLiveTelemetry* out_tel);
 
+// ============================================================================
+// In-Process Local API Server Integration (Claude Code / Codex Harnesses)
+// Shares the active Metal engine & KV prefix cache with ZERO double-loading!
+// ============================================================================
+
+typedef struct {
+    char    arch[32];
+    char    display_name[64];
+    int32_t max_seq;
+    int32_t bos_id;
+    int32_t eos_id;
+    int32_t eot_id;
+    int32_t im_start_id;
+    int32_t eom_id;
+    int32_t message_id;
+    int32_t think_start_id;
+    int32_t think_end_id;
+    int32_t tool_call_open_id;
+    int32_t tool_call_close_id;
+    int32_t ready;
+} LomRunnerModelMeta;
+
+typedef void (*LomApiTokenCallback)(
+    int32_t token_id,
+    const char* piece_utf8,
+    size_t piece_len,
+    int32_t is_special,
+    void* ctx
+);
+
+typedef struct {
+    int32_t input_tokens;
+    int32_t output_tokens;
+    int32_t cache_hit_tokens;
+    int32_t stopped_by_cancel;
+    int32_t stop_token_id;
+    int32_t error_code;     // 0 = ok, -1 = not ready/cancelled, -2 = context overflow
+    char    error_msg[256];
+} LomApiResultC;
+
+// Non-blocking snapshot of active model architecture & special token IDs.
+void lom_runner_get_model_meta(LomSessionRunner* r, LomRunnerModelMeta* out_meta);
+
+// Thread-safe exact prompt token count using active tokenizer (returns >= 0, or -1 if unloaded).
+int32_t lom_runner_count_tokens(
+    LomSessionRunner* r,
+    const LomApiMessageC* messages,
+    int32_t n_messages,
+    const LomToolDefC* tools,
+    int32_t n_tools,
+    const char* reasoning_effort
+);
+
+// Blocking streaming completion routed to the dedicated P-core inference thread.
+// Safe to invoke from HTTP server background threads; serializes cleanly with Direct Chat.
+int lom_runner_api_complete(
+    LomSessionRunner* r,
+    const LomApiMessageC* messages,
+    int32_t n_messages,
+    const LomToolDefC* tools,
+    int32_t n_tools,
+    const LomAttachImageC* images,
+    int32_t n_images,
+    const LomGenParams* params,
+    LomApiTokenCallback token_cb,
+    void* token_ctx,
+    LomApiResultC* out_result
+);
+
 #ifdef __cplusplus
 }
 #endif

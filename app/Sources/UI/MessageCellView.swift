@@ -302,6 +302,253 @@ final class MessageAttachmentCardView: NSView {
     }
 }
 
+// Collapsible native macOS card showing a live or completed agent tool invocation (Claude Code / Codex)
+final class ToolActivityCardView: NSView {
+    private(set) var item: ToolActivityItem
+    private let headerBtn = NSButton()
+    private let iconView = NSImageView()
+    private let nameBadge = NSTextField(labelWithString: "")
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private let spinner = NSProgressIndicator()
+    private let statusIcon = NSImageView()
+    private let chevronLabel = NSTextField(labelWithString: "▸")
+    private let detailDivider = NSBox()
+    private let detailTextView = AutoHeightTextView()
+    private var detailZeroHeight: NSLayoutConstraint?
+    private var isExpanded = false
+
+    init(item: ToolActivityItem) {
+        self.item = item
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 0.75
+        layer?.masksToBounds = true
+
+        let headerRow = NSView()
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+
+        nameBadge.translatesAutoresizingMaskIntoConstraints = false
+        nameBadge.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        nameBadge.textColor = .labelColor
+        nameBadge.setContentHuggingPriority(.required, for: .horizontal)
+        nameBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        summaryLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.maximumNumberOfLines = 1
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+
+        statusIcon.translatesAutoresizingMaskIntoConstraints = false
+        statusIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+
+        chevronLabel.translatesAutoresizingMaskIntoConstraints = false
+        chevronLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        chevronLabel.textColor = .tertiaryLabelColor
+
+        headerBtn.translatesAutoresizingMaskIntoConstraints = false
+        headerBtn.isBordered = false
+        headerBtn.title = ""
+        headerBtn.target = self
+        headerBtn.action = #selector(toggleExpanded)
+
+        headerRow.addSubview(iconView)
+        headerRow.addSubview(nameBadge)
+        headerRow.addSubview(summaryLabel)
+        headerRow.addSubview(spinner)
+        headerRow.addSubview(statusIcon)
+        headerRow.addSubview(chevronLabel)
+        headerRow.addSubview(headerBtn)
+
+        detailDivider.translatesAutoresizingMaskIntoConstraints = false
+        detailDivider.boxType = .separator
+        detailDivider.isHidden = true
+
+        detailTextView.translatesAutoresizingMaskIntoConstraints = false
+        detailTextView.isEditable = false
+        detailTextView.isSelectable = true
+        detailTextView.drawsBackground = false
+        detailTextView.textContainerInset = NSSize(width: 10, height: 7)
+        detailTextView.textContainer?.lineFragmentPadding = 0
+        detailTextView.textContainer?.widthTracksTextView = true
+        detailTextView.isHidden = true
+
+        addSubview(headerRow)
+        addSubview(detailDivider)
+        addSubview(detailTextView)
+
+        let zeroH = detailTextView.heightAnchor.constraint(equalToConstant: 0)
+        zeroH.isActive = true
+        detailZeroHeight = zeroH
+
+        NSLayoutConstraint.activate([
+            headerRow.topAnchor.constraint(equalTo: topAnchor),
+            headerRow.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerRow.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerRow.heightAnchor.constraint(equalToConstant: 28),
+
+            iconView.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor, constant: 10),
+            iconView.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+
+            nameBadge.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
+            nameBadge.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+
+            summaryLabel.leadingAnchor.constraint(equalTo: nameBadge.trailingAnchor, constant: 8),
+            summaryLabel.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusIcon.leadingAnchor, constant: -8),
+
+            spinner.trailingAnchor.constraint(equalTo: chevronLabel.leadingAnchor, constant: -6),
+            spinner.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 13),
+            spinner.heightAnchor.constraint(equalToConstant: 13),
+
+            statusIcon.trailingAnchor.constraint(equalTo: chevronLabel.leadingAnchor, constant: -6),
+            statusIcon.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            statusIcon.widthAnchor.constraint(equalToConstant: 14),
+            statusIcon.heightAnchor.constraint(equalToConstant: 14),
+
+            chevronLabel.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor, constant: -10),
+            chevronLabel.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+
+            headerBtn.topAnchor.constraint(equalTo: headerRow.topAnchor),
+            headerBtn.bottomAnchor.constraint(equalTo: headerRow.bottomAnchor),
+            headerBtn.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor),
+            headerBtn.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor),
+
+            detailDivider.topAnchor.constraint(equalTo: headerRow.bottomAnchor),
+            detailDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            detailDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            detailTextView.topAnchor.constraint(equalTo: detailDivider.bottomAnchor),
+            detailTextView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            detailTextView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            detailTextView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        applyItem(item)
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(item: ToolActivityItem) {
+        self.item = item
+        applyItem(item)
+    }
+
+    private func applyItem(_ item: ToolActivityItem) {
+        iconView.image = NSImage(systemSymbolName: Self.symbolName(for: item.name), accessibilityDescription: item.name)
+        iconView.contentTintColor = item.status == .failed ? .systemRed : .controlAccentColor
+        nameBadge.stringValue = item.name
+        summaryLabel.stringValue = item.summary
+
+        switch item.status {
+        case .running:
+            spinner.isHidden = false
+            spinner.startAnimation(nil)
+            statusIcon.isHidden = true
+        case .completed:
+            spinner.stopAnimation(nil)
+            spinner.isHidden = true
+            statusIcon.isHidden = false
+            statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Completed")
+            statusIcon.contentTintColor = .systemGreen
+        case .failed:
+            spinner.stopAnimation(nil)
+            spinner.isHidden = true
+            statusIcon.isHidden = false
+            statusIcon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Failed")
+            statusIcon.contentTintColor = .systemRed
+        }
+
+        let detailStr = buildDetailText(item)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        detailTextView.textStorage?.setAttributedString(NSAttributedString(string: detailStr, attributes: attrs))
+        if isExpanded {
+            detailTextView.recomputeHeightIfNeeded()
+        }
+        updateColors()
+    }
+
+    private func buildDetailText(_ item: ToolActivityItem) -> String {
+        var parts: [String] = []
+        let inTrim = item.inputDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !inTrim.isEmpty {
+            parts.append("Input:\n" + String(inTrim.prefix(1600)))
+        }
+        let outTrim = item.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !outTrim.isEmpty {
+            let truncated = outTrim.count > 2400
+                ? String(outTrim.prefix(2200)) + "\n… (\(outTrim.count - 2200) more chars)"
+                : outTrim
+            parts.append("Output:\n" + truncated)
+        } else if item.status == .running {
+            parts.append("Running...")
+        }
+        return parts.isEmpty ? "(No output)" : parts.joined(separator: "\n\n")
+    }
+
+    private static func symbolName(for toolName: String) -> String {
+        switch toolName.lowercased() {
+        case "bash", "shell", "exec_command", "terminal", "process_manage": return "terminal"
+        case "read", "read_file", "view_image":                             return "doc.text"
+        case "edit", "write", "write_file", "patch", "file edit", "apply_patch": return "pencil"
+        case "glob", "grep", "search_files", "tool_search", "web_search":   return "magnifyingglass"
+        default:                                                            return "wrench.and.screwdriver"
+        }
+    }
+
+    @objc private func toggleExpanded() {
+        isExpanded.toggle()
+        chevronLabel.stringValue = isExpanded ? "▾" : "▸"
+        detailDivider.isHidden = !isExpanded
+        detailTextView.isHidden = !isExpanded
+        detailZeroHeight?.isActive = !isExpanded
+        if isExpanded {
+            detailTextView.recomputeHeightIfNeeded()
+        }
+        needsLayout = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if item.status == .failed {
+                layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.05).cgColor
+                layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.028).cgColor
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.11).cgColor
+            }
+        }
+    }
+}
+
 // Message view supporting BOTH zero-overhead incremental streaming AND rich finalized Markdown
 final class MessageRowView: NSView {
     let messageId: UUID
@@ -326,6 +573,12 @@ final class MessageRowView: NSView {
     private var lastThinkTokens: Int = 0
     private var lastThinkSec: Double = 0.0
 
+    // Agent Tool Activity cards (Claude Code / Codex)
+    private let toolsStack = NSStackView()
+    private var toolCardViews: [String: ToolActivityCardView] = [:]
+    private var harnessBadgeLabel: NSTextField?
+    private var messageHarness: AgentHarness?
+
     // Streaming body (replaced by rich blocks stack on finalize!)
     private let streamingBodyView = AutoHeightTextView()
     private let renderedBlocksStack = NSStackView()
@@ -345,6 +598,7 @@ final class MessageRowView: NSView {
         self.role = message.role
         self.rawContent = message.content
         self.rawThinking = message.reasoning
+        self.messageHarness = message.harness
         self.isStreaming = isStreaming
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -451,7 +705,8 @@ final class MessageRowView: NSView {
 
         let avatarImg = NSImageView()
         avatarImg.translatesAutoresizingMaskIntoConstraints = false
-        avatarImg.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "LOM")
+        let symName = message.harness?.symbolName ?? "bolt.fill"
+        avatarImg.image = NSImage(systemSymbolName: symName, accessibilityDescription: message.harness?.displayName ?? "LOM")
         avatarImg.contentTintColor = .controlAccentColor
         avatar.addSubview(avatarImg)
 
@@ -460,11 +715,36 @@ final class MessageRowView: NSView {
         assistantStack.alignment = .leading
         assistantStack.spacing = 6
 
+        // 0. Subtle harness header pill when powered by Claude Code or Codex
+        if let h = message.harness, h != .direct {
+            let badge = NSTextField(labelWithString: "\(h.displayName) · LOM Metal")
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            badge.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            badge.textColor = .controlAccentColor
+            assistantStack.addArrangedSubview(badge)
+            self.harnessBadgeLabel = badge
+        }
+
         // 1. Thinking box (hidden unless thinking text exists or streaming thinking)
         setupThinkingBox()
         assistantStack.addArrangedSubview(thinkingBox)
         thinkingBox.widthAnchor.constraint(equalTo: assistantStack.widthAnchor).isActive = true
         thinkingBox.isHidden = message.reasoning.isEmpty
+
+        // 1b. Agent tool activity cards stack (hidden when no tools invoked)
+        toolsStack.translatesAutoresizingMaskIntoConstraints = false
+        toolsStack.orientation = .vertical
+        toolsStack.alignment = .leading
+        toolsStack.spacing = 5
+        assistantStack.addArrangedSubview(toolsStack)
+        toolsStack.widthAnchor.constraint(equalTo: assistantStack.widthAnchor).isActive = true
+        toolsStack.isHidden = message.toolActivities.isEmpty
+        for act in message.toolActivities {
+            let card = ToolActivityCardView(item: act)
+            toolsStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: toolsStack.widthAnchor).isActive = true
+            toolCardViews[act.id] = card
+        }
 
         // 2. Streaming text view (zero-overhead O(delta) append!)
         streamingBodyView.translatesAutoresizingMaskIntoConstraints = false
@@ -659,6 +939,20 @@ final class MessageRowView: NSView {
             }
         }
         return heightChanged
+    }
+
+    @discardableResult
+    func upsertToolActivity(_ item: ToolActivityItem) -> Bool {
+        if let existing = toolCardViews[item.id] {
+            existing.update(item: item)
+            return false
+        }
+        toolsStack.isHidden = false
+        let card = ToolActivityCardView(item: item)
+        toolsStack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: toolsStack.widthAnchor).isActive = true
+        toolCardViews[item.id] = card
+        return true
     }
 
     func finalizeStreaming(content: String, reasoning: String, metrics: MessageMetrics?, showRegenerate: Bool) {

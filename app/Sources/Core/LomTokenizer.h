@@ -23,6 +23,31 @@ typedef struct {
     int32_t        generated_think_off; // 1 if generated with reasoning_effort=="off"
 } LomChatMessageC;
 
+typedef struct {
+    const char* name;                   // function / tool name
+    const char* description;            // nullable UTF-8 description
+    const char* parameters_json;        // nullable JSON Schema object string
+} LomToolDefC;
+
+typedef struct {
+    const char* id;                     // nullable call id (e.g. "toolu_...", "call_...")
+    const char* name;                   // function / tool name
+    const char* arguments_json;         // JSON object string (nullable -> {})
+} LomToolCallC;
+
+typedef struct {
+    const char*         role;                // "system", "developer", "user", "assistant", "tool"
+    const char*         content;             // UTF-8 text (nullable)
+    const char*         reasoning_content;   // UTF-8 reasoning text for assistant turns (nullable)
+    const char*         tool_name;           // for role=="tool" (nullable; resolved via tool_call_id if NULL)
+    const char*         tool_call_id;        // for role=="tool" (nullable)
+    const LomToolCallC* tool_calls;          // for role=="assistant" (nullable)
+    int32_t             n_tool_calls;        // 0 if none
+    const int32_t*      raw_tokens;          // optional exact generated tokens (excluding EOS)
+    int32_t             n_raw_tokens;        // 0 if unavailable
+    int32_t             generated_think_off; // 1 if generated with reasoning_effort=="off"
+} LomApiMessageC;
+
 // Load a tokenizer for the given architecture (e.g. "qwen4"; NULL auto-detects from tokenizer_dir).
 LomTokenizer* lom_tok_create(const char* arch, const char* tokenizer_dir);
 void          lom_tok_destroy(LomTokenizer* tok);
@@ -37,6 +62,8 @@ int32_t     lom_tok_eom_id(const LomTokenizer* tok);          // e.g. <|eom|> (-
 int32_t     lom_tok_message_id(const LomTokenizer* tok);      // e.g. <|message|> (-1 if unused)
 int32_t     lom_tok_think_start_id(const LomTokenizer* tok);  // e.g. <think> (-1 if unused)
 int32_t     lom_tok_think_end_id(const LomTokenizer* tok);    // e.g. </think> (-1 if unused)
+int32_t     lom_tok_tool_call_open_id(const LomTokenizer* tok);  // e.g. <tool_call> (-1 if unused)
+int32_t     lom_tok_tool_call_close_id(const LomTokenizer* tok); // e.g. </tool_call> (-1 if unused)
 int32_t     lom_tok_vision_start_id(const LomTokenizer* tok); // e.g. <|vision_start|> or <|image_start|> (-1 if unused)
 int32_t     lom_tok_vision_end_id(const LomTokenizer* tok);   // e.g. <|vision_end|> or <|image_end|> (-1 if unused)
 int32_t     lom_tok_image_pad_id(const LomTokenizer* tok);    // e.g. <|image_pad|> or <|patch|> (-1 if unused)
@@ -72,6 +99,22 @@ int32_t lom_tok_apply_chat_template_mm(
     const LomTokenizer* tok,
     const LomChatMessageC* messages,
     int32_t n_messages,
+    const int32_t* const* msg_image_counts,
+    const int32_t* msg_n_images,
+    const char* reasoning_effort,
+    int add_generation_prompt,
+    int preserve_thinking,
+    int32_t** out_ids,
+    int32_t* out_image_offsets
+);
+
+// Tool-aware + multimodal chat template encoder (exact parity with Muse-Glimmer ATEM & Qwen4 XML tool protocols).
+int32_t lom_tok_apply_chat_template_tools(
+    const LomTokenizer* tok,
+    const LomApiMessageC* messages,
+    int32_t n_messages,
+    const LomToolDefC* tools,
+    int32_t n_tools,
     const int32_t* const* msg_image_counts,
     const int32_t* msg_n_images,
     const char* reasoning_effort,

@@ -98,6 +98,115 @@ enum UIRefreshMode: String, CaseIterable, Codable {
     }
 }
 
+enum AgentHarness: String, CaseIterable, Codable {
+    case direct     = "direct"
+    case claudeCode = "claude"
+    case codex      = "codex"
+    case hermes     = "hermes"
+
+    var displayName: String {
+        switch self {
+        case .direct:     return "Direct Chat"
+        case .claudeCode: return "Claude Code"
+        case .codex:      return "Codex"
+        case .hermes:     return "Hermes Agent"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .direct:     return "Direct"
+        case .claudeCode: return "Claude Code"
+        case .codex:      return "Codex"
+        case .hermes:     return "Hermes"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .direct:     return "bolt.fill"
+        case .claudeCode: return "terminal.fill"
+        case .codex:      return "chevron.left.forwardslash.chevron.right"
+        case .hermes:     return "sparkles"
+        }
+    }
+
+    static func parseCLI(_ s: String) -> AgentHarness? {
+        switch s.lowercased() {
+        case "direct", "native", "chat":              return .direct
+        case "claude", "claude-code", "cc":           return .claudeCode
+        case "codex", "openai-codex":                 return .codex
+        case "hermes", "hermes-agent", "nous-hermes": return .hermes
+        default:                                      return nil
+        }
+    }
+}
+
+enum HermesToolsetPreset: String, CaseIterable, Codable {
+    case compactCoding = "terminal,file"
+    case fullCoding    = "coding"
+    case filesOnly     = "file"
+    case allDefault    = "default"
+
+    var displayName: String {
+        switch self {
+        case .compactCoding: return "Terminal & Files (Recommended)"
+        case .fullCoding:    return "Full Coding (Terminal, Files, Web)"
+        case .filesOnly:     return "Files Only (No Terminal)"
+        case .allDefault:    return "All Hermes Default Tools"
+        }
+    }
+
+    var cliToolsetsArg: String? {
+        self == .allDefault ? nil : rawValue
+    }
+}
+
+enum ClaudePermissionMode: String, CaseIterable, Codable {
+    case acceptEdits       = "acceptEdits"
+    case bypassPermissions = "bypassPermissions"
+    case plan              = "plan"
+    case dontAsk           = "dontAsk"
+
+    var displayName: String {
+        switch self {
+        case .acceptEdits:       return "Accept Edits (Recommended)"
+        case .bypassPermissions: return "Bypass Permissions (Full)"
+        case .plan:              return "Plan Only (Read-Only)"
+        case .dontAsk:           return "Don't Ask (Deny Unapproved)"
+        }
+    }
+}
+
+enum CodexSandboxMode: String, CaseIterable, Codable {
+    case workspaceWrite   = "workspace-write"
+    case readOnly         = "read-only"
+    case dangerFullAccess = "danger-full-access"
+
+    var displayName: String {
+        switch self {
+        case .workspaceWrite:   return "Workspace Write (Recommended)"
+        case .readOnly:         return "Read-Only"
+        case .dangerFullAccess: return "Full Access (Unrestricted)"
+        }
+    }
+}
+
+struct ToolActivityItem: Codable, Identifiable, Equatable {
+    enum Status: String, Codable {
+        case running
+        case completed
+        case failed
+    }
+
+    var id: String
+    var name: String
+    var summary: String
+    var inputDetail: String = ""
+    var output: String = ""
+    var status: Status = .running
+}
+
 struct MessageMetrics: Codable, Equatable {
     var wallTps: Double
     var gpuTps: Double
@@ -157,9 +266,11 @@ struct ChatMessage: Codable, Identifiable {
     var generatedThinkOff: Bool = true
     var metrics: MessageMetrics? = nil
     var attachments: [ChatAttachment] = []
+    var toolActivities: [ToolActivityItem] = []
+    var harness: AgentHarness? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, reasoning, timestamp, rawTokenIds, generatedThinkOff, metrics, attachments
+        case id, role, content, reasoning, timestamp, rawTokenIds, generatedThinkOff, metrics, attachments, toolActivities, harness
     }
 
     init(
@@ -171,7 +282,9 @@ struct ChatMessage: Codable, Identifiable {
         rawTokenIds: [Int32]? = nil,
         generatedThinkOff: Bool = true,
         metrics: MessageMetrics? = nil,
-        attachments: [ChatAttachment] = []
+        attachments: [ChatAttachment] = [],
+        toolActivities: [ToolActivityItem] = [],
+        harness: AgentHarness? = nil
     ) {
         self.id = id
         self.role = role
@@ -182,6 +295,8 @@ struct ChatMessage: Codable, Identifiable {
         self.generatedThinkOff = generatedThinkOff
         self.metrics = metrics
         self.attachments = attachments
+        self.toolActivities = toolActivities
+        self.harness = harness
     }
 
     init(from decoder: Decoder) throws {
@@ -195,6 +310,8 @@ struct ChatMessage: Codable, Identifiable {
         self.generatedThinkOff = try c.decodeIfPresent(Bool.self, forKey: .generatedThinkOff) ?? true
         self.metrics = try c.decodeIfPresent(MessageMetrics.self, forKey: .metrics)
         self.attachments = try c.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+        self.toolActivities = try c.decodeIfPresent([ToolActivityItem].self, forKey: .toolActivities) ?? []
+        self.harness = try c.decodeIfPresent(AgentHarness.self, forKey: .harness)
     }
 }
 
@@ -204,6 +321,45 @@ struct ChatSession: Codable, Identifiable {
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
     var messages: [ChatMessage] = []
+    var claudeSessionId: String? = nil
+    var codexThreadId: String? = nil
+    var hermesSessionId: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, updatedAt, messages, claudeSessionId, codexThreadId, hermesSessionId
+    }
+
+    init(
+        id: UUID = UUID(),
+        title: String = "New Chat",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        messages: [ChatMessage] = [],
+        claudeSessionId: String? = nil,
+        codexThreadId: String? = nil,
+        hermesSessionId: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.messages = messages
+        self.claudeSessionId = claudeSessionId
+        self.codexThreadId = codexThreadId
+        self.hermesSessionId = hermesSessionId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? "New Chat"
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        self.claudeSessionId = try c.decodeIfPresent(String.self, forKey: .claudeSessionId)
+        self.codexThreadId = try c.decodeIfPresent(String.self, forKey: .codexThreadId)
+        self.hermesSessionId = try c.decodeIfPresent(String.self, forKey: .hermesSessionId)
+    }
 
     var previewText: String {
         if let first = messages.first(where: { $0.role == .user }) {
@@ -243,6 +399,51 @@ struct AppSettings: Codable {
     var systemPrompt: String      = ""
     var uiRefreshMode: UIRefreshMode = .zeroOverhead30Hz
     var warmWeightsOnLaunch: Bool = true
+    var selectedHarness: AgentHarness = .direct
+    var workspacePath: String     = FileManager.default.currentDirectoryPath
+    var claudeCliPath: String     = ""
+    var codexCliPath: String      = ""
+    var hermesCliPath: String     = ""
+    var claudePermissionMode: ClaudePermissionMode = .acceptEdits
+    var codexSandboxMode: CodexSandboxMode = .workspaceWrite
+    var hermesToolsetPreset: HermesToolsetPreset = .compactCoding
+    var hermesYoloMode: Bool      = true
+
+    enum CodingKeys: String, CodingKey {
+        case selectedModelPath, tokenizerPath, reasoningEffort, temperature, topP, topK
+        case maxNewTokens, contextLength, mtpK, preserveThinking, systemPrompt, uiRefreshMode, warmWeightsOnLaunch
+        case selectedHarness, workspacePath, claudeCliPath, codexCliPath, hermesCliPath
+        case claudePermissionMode, codexSandboxMode, hermesToolsetPreset, hermesYoloMode
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        selectedModelPath    = try c.decodeIfPresent(String.self, forKey: .selectedModelPath) ?? d.selectedModelPath
+        tokenizerPath        = try c.decodeIfPresent(String.self, forKey: .tokenizerPath) ?? d.tokenizerPath
+        reasoningEffort      = try c.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort) ?? d.reasoningEffort
+        temperature          = try c.decodeIfPresent(Float.self, forKey: .temperature) ?? d.temperature
+        topP                 = try c.decodeIfPresent(Float.self, forKey: .topP) ?? d.topP
+        topK                 = try c.decodeIfPresent(Int32.self, forKey: .topK) ?? d.topK
+        maxNewTokens         = try c.decodeIfPresent(Int32.self, forKey: .maxNewTokens) ?? d.maxNewTokens
+        contextLength        = try c.decodeIfPresent(Int32.self, forKey: .contextLength) ?? d.contextLength
+        mtpK                 = try c.decodeIfPresent(Int32.self, forKey: .mtpK) ?? d.mtpK
+        preserveThinking     = try c.decodeIfPresent(Bool.self, forKey: .preserveThinking) ?? d.preserveThinking
+        systemPrompt         = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? d.systemPrompt
+        uiRefreshMode        = try c.decodeIfPresent(UIRefreshMode.self, forKey: .uiRefreshMode) ?? d.uiRefreshMode
+        warmWeightsOnLaunch  = try c.decodeIfPresent(Bool.self, forKey: .warmWeightsOnLaunch) ?? d.warmWeightsOnLaunch
+        selectedHarness      = try c.decodeIfPresent(AgentHarness.self, forKey: .selectedHarness) ?? d.selectedHarness
+        workspacePath        = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? d.workspacePath
+        claudeCliPath        = try c.decodeIfPresent(String.self, forKey: .claudeCliPath) ?? d.claudeCliPath
+        codexCliPath         = try c.decodeIfPresent(String.self, forKey: .codexCliPath) ?? d.codexCliPath
+        hermesCliPath        = try c.decodeIfPresent(String.self, forKey: .hermesCliPath) ?? d.hermesCliPath
+        claudePermissionMode = try c.decodeIfPresent(ClaudePermissionMode.self, forKey: .claudePermissionMode) ?? d.claudePermissionMode
+        codexSandboxMode     = try c.decodeIfPresent(CodexSandboxMode.self, forKey: .codexSandboxMode) ?? d.codexSandboxMode
+        hermesToolsetPreset  = try c.decodeIfPresent(HermesToolsetPreset.self, forKey: .hermesToolsetPreset) ?? d.hermesToolsetPreset
+        hermesYoloMode       = try c.decodeIfPresent(Bool.self, forKey: .hermesYoloMode) ?? d.hermesYoloMode
+    }
 
     private static let defaultsKey       = "LOM.AppSettings.v1"
     private static let legacyDefaultsKey = "Qwen4MetalChat.AppSettings.v1"
@@ -274,6 +475,12 @@ struct AppSettings: Codable {
         if !FileManager.default.fileExists(atPath: s.tokenizerPath),
            let tok = ModelDiscovery.discoverTokenizerDir(forArch: arch, preferredModelDir: s.selectedModelPath) {
             s.tokenizerPath = tok
+        }
+        var wsIsDir: ObjCBool = false
+        if s.workspacePath.isEmpty || s.workspacePath == "/" ||
+           !FileManager.default.fileExists(atPath: s.workspacePath, isDirectory: &wsIsDir) || !wsIsDir.boolValue {
+            let cwd = FileManager.default.currentDirectoryPath
+            s.workspacePath = (cwd != "/" && !cwd.isEmpty) ? cwd : NSHomeDirectory()
         }
         return s
     }
