@@ -2,16 +2,16 @@
 
 [English](README.md) | **日本語**
 
-**LOM (LLMs Optimized for Metal)** は、Apple Silicon のユニファイドメモリ上で複数モデルの推論をハードウェア限界速度まで引き出すための**モデル別最適化カスタム Metal 推論エンジン群**と、それらをゼロオーバーヘッド共通 C API（`engine/common/lom_api.h`）で統合する **100% ネイティブ macOS AppKit チャットアプリ (`LOM.app`)** です。Python / IPC / HTTP / WebView / SwiftUI 差分更新のオーバーヘッドを一切排除し、テキスト・画像・PDF をすべてローカル Apple Silicon GPU 上で高速処理します。
+**LOM (LLMs Optimized for Metal)** は、Apple Silicon のユニファイドメモリ上で複数モデルの推論をハードウェア限界速度まで引き出すための**モデル別最適化カスタム Metal 推論エンジン群**と、それらをゼロオーバーヘッド共通 C API（`engine/common/lom_api.h`）で統合する **100% ネイティブ macOS AppKit チャット＆コーディングエージェントアプリ (`LOM.app`)** です。**両モデルの公称限界 1M（`1,048,576`）動的コンテキスト長**と、**Claude Code / OpenAI Codex / Hermes Agent** との自由な組み合わせに対応します。
 
 ---
 
 ## 対応モデル
 
-| モデルファミリー | Arch ID | エンジン実装 | 主な機能 | M1 Max ピーク速度 |
-|---|---|---|---|---|
-| **Qwen4-35B-A3B**（Hybrid GatedDeltaNet + QSA + 257-Expert MoE + 27層 ViT） | `qwen4` | [`engine/qwen4/`](engine/qwen4/README.md) | Q4_g64 GEMV/GEMM、ネイティブ 27層 Metal Vision（画像・PDF）、3D M-RoPE、Lossless MTP、Reasoning Effort (`off`/`low`/`high`/`xhigh`)、4スロット状態スナップショット | **126.4–129.6 tok/s** (Pure M=1) / **139.3–148.2 tok/s** (Lossless MTP-1) |
-| **Muse-Glimmer-1.5-30B**（52層 Dense Hybrid SWA/NoPE + 50層 ViT-G/14） | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | 劣化ゼロ `Q8_sym_g64` GEMV/HMMA、ネイティブ 50層 Metal ViT-G/14 Vision（画像・PDF）、GQA-16 Split-KV、Lossless PLD 投機デコード、Reasoning Strength (`low`/`medium`/`high`/`xhigh`)、4スロット状態スナップショット | **12.41–12.53 tok/s**（`339.4–342.6 GB/s`, **生 DRAM 天井の 95.3–96.2%**） |
+| モデルファミリー | Arch ID | エンジン実装 | 公称最大コンテキスト長 | 主な機能 | M1 Max ピーク速度 |
+|---|---|---|---|---|---|
+| **Qwen4-35B-A3B**（Hybrid GatedDeltaNet + QSA + 257-Expert MoE + 27層 ViT） | `qwen4` | [`engine/qwen4/`](engine/qwen4/README.md) | **1,048,576 (1M)**（動的 16K→1M KV・Q64 RoPE・262K グループ QSA） | Q4_g64 GEMV/GEMM、ネイティブ 27層 Metal Vision（画像・PDF）、3D M-RoPE、Lossless MTP、XML Tool Calling、Reasoning Effort (`off`/`low`/`high`/`xhigh`)、4スロット状態スナップショット | **126.4–129.6 tok/s** (Pure M=1) / **139.3–148.2 tok/s** (Lossless MTP-1) |
+| **Muse-Glimmer-1.5-30B**（52層 Dense Hybrid SWA/NoPE + 50層 ViT-G/14） | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | **1,048,576 (1M)**（動的 16K→1M KV・Q64 RoPE・128-split Split-KV） | 劣化ゼロ `Q8_sym_g64` GEMV/HMMA、ネイティブ 50層 Metal ViT-G/14 Vision（画像・PDF）、GQA-16 Split-KV、Lossless PLD 投機デコード、ATEM Tool Calling、Reasoning Strength (`low`/`medium`/`high`/`xhigh`)、4スロット状態スナップショット | **12.41–12.53 tok/s**（`339.4–342.6 GB/s`, **生 DRAM 天井の 95.3–96.2%**） |
 
 > LOM は `engine/<arch>/` 配下にモデルアーキテクチャごとのハードウェア限界 Metal 最適化実装（および必要に応じ `training/<arch>/` 配下に学習・評価パイプライン）を追加していける設計です。すべてのバックエンドは `LomBackendOps` を通じて `liblom.dylib` と `LOM.app` に統合され、**GPU デコードループ内のディスパッチオーバーヘッドは 0%** です。
 
@@ -19,7 +19,7 @@
 
 ## ハードウェア限界性能：`qwen4` バックエンド（Apple M1 Max 64GB 実測値）
 
-モデル: `Qwen4-35B-A3B-metal` (`qwen4_core.bin` 20.97 GB + `qwen4_ple_q4.bin` 10.56 GB, GPU 確保 32.54 GB / 64.42 GB, Context 16,384; オプション `qwen4_vision.bin` 894 MB は初回画像/PDF送信時のみ遅延ロード)  
+モデル: `Qwen4-35B-A3B-metal` (`qwen4_core.bin` 20.97 GB + `qwen4_ple_q4.bin` 10.56 GB, 起動時 GPU 確保 ~32.5 GB / 64.42 GB, Context 最大 **1,048,576 (1M)** 動的オンデマンド KV 拡張; オプション `qwen4_vision.bin` 894 MB は初回画像/PDF送信時のみ遅延ロード)  
 M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.6 GB/s / 1 トークンあたり実効読み出し 2.031 GB / Metal バリア排水 2.2–3.3 µs）
 
 ### 総合デコード性能（Pure M=1 ＆ Lossless MTP-1）
@@ -57,7 +57,7 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
 
 - **公開済み変換モデル（Hugging Face・変換不要で `LOM.app` から即実行可能）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50層 ViT-G/14 + トークナイザ + `manifest.json` 同梱）
 
-モデル: `Muse-Glimmer-1.5-30B-metal` (`MTLResidencySet` により GPU 30.52 GB / 64.42 GB 常駐、最大 Context 32,768; Vision は初回画像/PDF送信時のみ遅延ロード)  
+モデル: `Muse-Glimmer-1.5-30B-metal` (`MTLResidencySet` により起動時 GPU ~30.5 GB / 64.42 GB 常駐、Context 最大 **1,048,576 (1M)** 動的オンデマンド KV 拡張; Vision は初回画像/PDF送信時のみ遅延ロード)  
 1 トークンあたり実効読み出し: **27.343 GB/tok**（52層 Dense + 202,048 語彙独立 `lm_head`） / M1 Max 生 DRAM 読み出し天井 **356.23 GB/s**
 
 ### 公称ベンチマーク劣化ゼロ検証 & 総合実測性能
@@ -81,6 +81,48 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
 | `52x mlp_down   [6656×19968]` (`mg_gemv_q8_sk2_nr2`) | 7,127.1 MB | **20.056 ms** | **355.4 GB/s** |
 | `1x  lm_head    [202048×6656]` (`mg_gemv_q8_sk2_lm_head`) | 1,386.9 MB | **3.794 ms** | **365.5 GB/s** |
 | **全重み GEMV 合計** | **27,337.0 MB** | **76.197 ms** | **358.8 GB/s** |
+
+---
+
+## フル 1M（`1,048,576`）動的コンテキスト長対応（`qwen4` & `muse_glimmer`）
+
+**Qwen4-35B-A3B**・**Muse-Glimmer-1.5-30B** の両バックエンドで、公称最大コンテキスト長 **`max_position_embeddings = 1,048,576`（1M トークン）** を**起動時 VRAM 増加ゼロ**・**短文速度劣化ゼロ**・**FP64 相当の数値精度**でネイティブサポートしています。
+
+- **レイヤー単位の動的オンデマンド KV 拡張**: 単一の巨大 KV バッファを廃止し、レイヤー別 `MTLBuffer` 配列（Qwen4: `buf_kv_k/v/idx_k_comp[10]`、Muse-Glimmer: `buf_global_k/v[13]`）へ移行。初期確保を `min(max_seq, 16,384)`（Qwen4 約 342 MB / Muse-Glimmer 約 218 MB）に抑え、長文入力や 2-Deep GPU パイプライン生成中に境界を超えたタイミングで `MTLBlitCommandEncoder` + `MTLResidencySet` により `2×` ずつ最大 `1,048,576` までシームレスに拡張します。
+- **64-bit 固定小数点（Q64）RoPE 位相計算**: `MTLMathModeFast` 下の `pos = 1,048,575` で発生する FP32 三角関数位相ドリフト（`0.024–0.039 rad`）を `ulong` 剰余乗算による Q64 固定小数点位相縮小（`(ulong)pos * turn_q64`）へ置換し、FP64 参照に対し **`2.81e-7`**（Qwen4）/ **`1.84e-6`**（Muse-Glimmer）の高精度を実現。
+- **Qwen4 フル 1M QSA スパースインデクサ & 省メモリ化**: 従来の `4,096` グループ（16K）上限を撤廃し、`>4,096` グループ（最大 `262,144` グループ）向けに 2 パス構成の Metal カーネル（`qsa_indexer_score_long` + 1024-bin ヒストグラム `qsa_indexer_select_long` + 9 段 Bitonic Sort による決定論的 Top-512）を実装。さらに `idx_k_raw` を 1,024 スロットの固定リングバッファ化（1M 時 **5.37 GB → 5.12 MB**、スナップショット `20 KB`）、MTP KV の遅延割り当てとゼロコピー逐次 prefill 化を行っています。
+- **Muse-Glimmer 長文 Split-KV**: Global Full-Attention の Split-KV を最大 `128` 分割（`256` スレッドグループで GPU 全コアを稼働）へ拡張しつつ、Local SWA（窓幅 2,048）は `<= 32` 分割を維持して短文性能劣化をゼロに抑えています。
+
+### 1M ロングコンテキスト実測検証（`./build/test_long_context` & ライブ `LOM.app`）
+
+| 検証項目 | 実測結果 |
+|---|---|
+| **Qwen4 Q64 RoPE + 1024 リング (`pos = 1,048,575`)** | FP64 参照比 `max_q_err = 2.808e-07` (FP32), `max_comp_err = 9.761e-04` (FP16) |
+| **Qwen4 フル 1M QSA Top-512 (`262,144` グループ)** | **512/512 完全一致ソート想起**（通常・極端外れ値フォールバック・因果境界検証済み）, **`1.973 ms/layer`** (`score 0.461 + select 1.512 ms`) |
+| **Muse-Glimmer Q64 RoPE (`pos = 1,048,575`)** | FP64 参照比 `max_q_err = 1.839e-06` (FP32), `max_k_err = 8.536e-04` (FP16) |
+| **Qwen4-35B-A3B 実機 (`max_seq = 1,048,576`)** | 初期 GPU **`32.42 GB`** → `16,380` tok prefill (`400.6 tok/s`) → 生成途中で `16,384 → 32,768` 動的拡張 (`33.13 GB`, `82.97 tok/s`)、**24/24 bit-exact greedy 一致**、Save/Restore `max_logit_diff = 0.000000` (`cos_sim = 1.00000000`) |
+| **Muse-Glimmer-1.5-30B 実機 (`max_seq = 1,048,576`)** | 初期 GPU **`30.52 GB`** → `16,350` tok の Needle-in-a-Haystack (`85.4 tok/s`) → 生成途中で `16,384 → 32,768` 動的拡張 (`30.96 GB`, `11.76 tok/s`)、**16.3K トークン先のパスキー `"749281"` を正確に想起**、Save/Restore `max_logit_diff = 0.000000` |
+| **ライブ `LOM.app` GUI (`1,048,576` Ctx)** | **`12.50 tok/s` wall / `12.51 tok/s` GPU**（遅延 `0.07%`, **`341.7 GB/s` = DRAM 天井の 95.9%**）、GPU 確保 `30.5 GB` |
+
+---
+
+## エージェントハーネス対応（Claude Code / OpenAI Codex / Hermes Agent × 任意ローカルモデル）
+
+`LOM.app` はツールバー上で **モデル** と **エージェントハーネス** を直交に組み合わせ可能で、任意のローカル Metal モデル（`Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B` 等）を任意のワークスペースディレクトリ上でコーディングエージェントとして動かせます。
+
+| ハーネス | 連携 CLI | LOM アプリ内 API サーバー対応プロトコル | 主な設定・機能 |
+|---|---|---|---|
+| **Direct Chat** | 内蔵（`LomSessionRunner`） | ゼロコピーネイティブ C++ / Metal | 画像・PDF マルチモーダル、Reasoning Effort、4スロット Prefix Cache |
+| **Claude Code** | [`claude`](https://github.com/anthropics/claude-code) | Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`) | ワークスペース指定、Permission Mode（`Accept Edits` / `Plan` / `Bypass`）、セッション継続 |
+| **OpenAI Codex** | [`codex`](https://github.com/openai/codex) | OpenAI Responses API (`/v1/responses`) + SSE ストリーミング | ワークスペース指定、Sandbox Mode（`Workspace Write` / `Read Only` / `Full Access`）、スレッド継続 |
+| **Hermes Agent** | [`hermes`](https://github.com/NousResearch/hermes-agent) | OpenAI Chat Completions (`/v1/chat/completions`, `/v1/models`) | ワークスペース指定、Toolset Preset（`Compact Coding` / `Standard CLI` / `Full Hermes`）、セッション継続 |
+
+- **インプロセス Loopback API サーバー (`LomLocalAPIServer.swift`)**: ハーネス実行時のみ `127.0.0.1` で遅延起動し、既に GPU 常駐済みの `LomSessionRunner` から直接 3 プロトコルを配信（モデルの二重ロード・外部プロキシ不要）。**3 スロット API KV Prefix Cache**（Slot 0: System+Tools / Slot 1: Pre-Delta / Slot 2: Pre-Assistant）と自動コンテキスト圧縮を搭載。
+- **公式準拠ネイティブ Tool Calling テンプレート & パーサ (`LomTokenizer.mm`, `LomToolCallParser.swift`)**: Muse-Glimmer ATEM 形式（HF `AutoTokenizer` と **841/841 トークン完全一致**）および Qwen4 公式 `encoding_qwen4.py` XML 形式をネイティブ C++ で生成・解析し、ライブ思考表示＋折りたたみ可能な **ツール実行カード (`ToolActivityCardView`)** をタイムラインへ描画します。
+- **実機 E2E 動作検証（`LOM.app` 内 × `Muse-Glimmer-1.5-30B Q8 Lossless`）**:
+  - **× Claude Code**: `Bash` ツール 2 回実行、**`12.22–12.35 tok/s`**（`334–338 GB/s`）、KV キャッシュヒット `1,545–1,965 tok`
+  - **× OpenAI Codex**: `Shell` ツール 2 回実行、**`11.93 tok/s`**（`326.2 GB/s`）、Slot-2 KV キャッシュヒット `6,275 tok`
+  - **× Hermes Agent**: `terminal` ツール 2 回実行、**`12.18 tok/s`**（`333.1 GB/s`）、KV キャッシュヒット `5,720 tok`
 
 ---
 
@@ -111,22 +153,24 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
   - **UNPACK-ONCE M=2/M=3 ＆ GPU フィルタ付き Lossless MTP (`dot32_q4_m2_uonce`, `gpu_mtp_filter_*`)**: Q4 重みのデクオンタイズを 2〜3 トークンで 1 回に共有（`M=2 lm_head` **348.9 GB/s**、`M=2 30x lin_qkvz` **301 GB/s**）し、MTP ラウンド間の CPU 処理を **`0.001–0.003 ms`** まで圧縮。
   - **2-Deep ゼロバブル GPU パイプライン ＆ 並列早期終了 GPU サンプラー (`gpu_sample_finalize`)**: 確率的サンプリング（`T=0.7`）でも Greedy と同等の **126–129.6 tok/s** を維持（`cpu_fallbacks = 0`）。
   - **100% オン GPU Q4 PLE Lookup (`ple_ngram_lookup_q4`) ＆ `MTLResidencySet`**: 全 32.54 GB の重み・状態を GPU IOMMU へ事前常駐化し、1 トークン目のストールと ARC オーバーヘッドを排除。
+  - **動的 1M コンテキスト & 高精度 QSA/RoPE (`qsa_indexer_score_long`, `qsa_indexer_select_long`, `qwen4_rope_sincos`)**: レイヤー別オンデマンド KV 拡張（`16K`→`1M`）、Q64 固定小数点 RoPE（`pos=1,048,575` 誤差 `2.81e-7`）、Bitonic Sort 付き 262,144 グループ決定論的 Top-512 インデクサ、1,024 スロット `idx_k_raw` リングバッファ、遅延動的 MTP KV を搭載。
   - **GPU 可視アトミックキャンセル**: ストップボタン押下・`Esc` で実行中の次トークンを GPU カーネル側で即座に安全中断し、KV / DeltaNet 状態整合性を 100% 維持。
 - **`engine/muse_glimmer/`（Muse-Glimmer-1.5-30B）**:
   - **劣化ゼロ `Q8_sym_g64` コアレス GEMV ＆ 転置 HMMA GEMM (`mg_gemv_q8_4lpg_nr2`, `mg_gemv_q8_sk2_*`, `mg_gemm_q8_hmma_*`)**: FP16 非正規化丸めを避けるため生の `amax` を FP16 保持（`1/127` は FP32 エピローグで 1 回のみ乗算）し、M=1 デコードで **345–365.5 GB/s**、Prefill で **5.66 TFLOPS**（`64×64×64` HMMA）を実現。
-  - **Muse-Glimmer-1.5 アーキテクチャ完全再現**: 52 層（3:1 ハイブリッド `sliding_attention` W=2048 NEOX RoPE `θ=500000` + `full_attention` NoPE）、スケーレス埋め込み RMSNorm、Centered サンドイッチ RMSNorm（`1+w`、`eps=1e-5` / `1e-8`、`float4` ベクトル融合）、Plain `final_norm`、重みなし QK-Norm（`Q *= 3.87`）、要素別 Sigmoid 出力ゲート、融合 SwiGLU、`20 * tanh(x * 0.196116 / 20)` Softcap を厳密実装。
-  - **GQA-16 共有 KV Split-KV デコード Attention (`mg_gqa_decode_splitkv`)**: 16 個の Q ヘッドに対し K/V をスレッドグループメモリへ 1 回のみ読み込み（KV DRAM 転送 1/16）、4096 スロット SWA リングバッファ（`& 4095`）により投機デコードのロールバックにも対応。
+  - **Muse-Glimmer-1.5 アーキテクチャ完全再現**: 52 層（3:1 ハイブリッド `sliding_attention` W=2048 Q64 固定小数点 NEOX RoPE `θ=500000` + `full_attention` NoPE）、スケーレス埋め込み RMSNorm、Centered サンドイッチ RMSNorm（`1+w`、`eps=1e-5` / `1e-8`、`float4` ベクトル融合）、Plain `final_norm`、重みなし QK-Norm（`Q *= 3.87`）、要素別 Sigmoid 出力ゲート、融合 SwiGLU、`20 * tanh(x * 0.196116 / 20)` Softcap を厳密実装。
+  - **GQA-16 共有 KV Split-KV デコード Attention & 動的 1M Global KV (`mg_gqa_decode_splitkv`)**: 16 個の Q ヘッドに対し K/V をスレッドグループメモリへ 1 回のみ読み込み（KV DRAM 転送 1/16）、Global 層はレイヤー別 `16K`→`1M` GPU Blit 動的拡張＋最大 `128` 分割 Split-KV に対応し、Local 層は 4,096 スロット SWA リングバッファ（`& 4095`）により投機デコードのロールバックにも対応。
   - **2-Deep パイプライン・オン GPU 厳密 Top-K/P（`T=1.0, top_p=0.95, top_k=64`）・Lossless PLD 投機デコード**: 公式サンプリング条件で **12.50 tok/s wall / 12.51 tok/s GPU（生 DRAM 天井の 95.9%, `cpu_fallbacks = 0`）** を達成し、n-gram Prompt Lookup Decoding による 100% ロスレス高速化も備えています。
 
-### 3. 100% ネイティブ C++ マルチモデル・トークナイザ & 推論ランナー (`app/Sources/Core/`)
-- **共通ネイティブ C++ トークナイザ (`LomTokenizer.h/.mm`)**: アーキテクチャごとにディスパッチする高速ネイティブトークナイザで、**Qwen4**（`tiktoken.model` + `encoding_qwen4.py`, ~45 ms ロード）と **Muse-Glimmer-1.5**（28 MB `tokenizer.json` を直接パースする高速 JSON リーダー、202,048 語彙 + 439,802 明示 BPE マージのフラットハッシュテーブル、公式 `chat_template.jinja` 完全一致、~168 ms ロード）に対応。CJK・絵文字を絶対に破損しない `LomUTF8Stream` を内蔵します。
-- **モデル非依存の専用 P-Core スレッド + ロックフリー SPSC リング (`LomSessionRunner.h/.mm`)**: `lom_api.h` を介し `QOS_CLASS_USER_INTERACTIVE` 専用スレッド＋`.latencyCritical` アクティビティで実行。Qwen4 の `<think>...</think>` と Muse-Glimmer-1.5 の `to=self`/`to=user` チャネル分離の双方を制御トークン漏洩ゼロで処理し、推論コールバック内はアトミック 16K リングバッファへの書き込み（~5 ns）のみでロック・メモリ確保・ObjC 呼び出しゼロです。
+### 3. 100% ネイティブ C++ マルチモデル・トークナイザ / 推論ランナー / ローカル API (`app/Sources/Core/`)
+- **共通ネイティブ C++ トークナイザ (`LomTokenizer.h/.mm`)**: アーキテクチャごとにディスパッチする高速ネイティブトークナイザで、**Qwen4**（`tiktoken.model` + `encoding_qwen4.py` + XML Tool Calling, ~45 ms ロード）と **Muse-Glimmer-1.5**（28 MB `tokenizer.json` を直接パースする高速 JSON リーダー、202,048 語彙 + 439,802 明示 BPE マージ、公式 `chat_template.jinja` + ATEM Tool Calling 完全一致、~168 ms ロード）に対応。CJK・絵文字を絶対に破損しない `LomUTF8Stream` を内蔵します。
+- **モデル非依存の専用 P-Core スレッド + ロックフリー SPSC リング (`LomSessionRunner.h/.mm`)**: `lom_api.h` を介し `QOS_CLASS_USER_INTERACTIVE` 専用スレッド＋`.latencyCritical` アクティビティで実行。Qwen4 の `<think>...</think>` と Muse-Glimmer-1.5 の `to=self`/`to=user`/Tool Call 分離の双方を制御トークン漏洩ゼロで処理し、推論コールバック内はアトミック 16K リングバッファへの書き込み（~5 ns）のみでロック・メモリ確保・ObjC 呼び出しゼロです。
+- **インプロセス・ハーネス連携ブリッジ (`LomLocalAPIServer.swift`, `LomToolCallParser.swift`, `AgentHarnessRunner.swift`)**: `127.0.0.1` 上に Anthropic Messages / OpenAI Responses / OpenAI Chat Completions を公開して `LomSessionRunner`（3 スロット API KV キャッシュ付き）に直結し、`claude`・`codex`・`hermes` の CLI 実行と出力をネイティブタイムラインへ統合します。
 - **自動マルチターン・プレフィックス＆画像埋め込みキャッシュ**: 会話履歴の生のトークン列・画像キー・エンジン内状態（Slot-0 システムプロンプトキャッシュを含む 4 スロットスナップショット）を追跡し、再プリフィルと画像再エンコードを完全スキップ。
 
 ### 4. ゼロオーバーヘッド AppKit ネイティブ UI (`app/Sources/UI/`)
 - **AppKit + 30Hz コアレッシング描画 (`LOM.app`)**: 30Hz（設定で 15Hz / 60Hz 変更可）でリングバッファを一括ドレインして `NSTextStorage` へ `O(|delta|)` 追記。アイドル時はタイマー完全停止で **CPU 0.0%**。
-- **複数モデル自動検出 & ケイパビリティ連動 UI**: 変換済み LOM モデルディレクトリ（`Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B` 等）を自動検出し、`lom_detect_arch` でアーキテクチャと機能フラグを判別。モデル切替時に Reasoning Effort セレクタ（`Off/Low/High/XHigh` ↔ `Low/Med/High/XHigh`）・推奨サンプリング設定・4K〜32K コンテキスト選択を自動適応します。
-- **リッチなマルチモーダル UX・日本語 IME 完全対応・リアルタイムテレメトリ**: ドラッグ＆ドロップ／貼付、変換中 `Return` の `hasMarkedText()` ガード、シンタックスハイライト付きコードカード、折りたたみ可能な Thinking ブロック、リアルタイム帯域・速度表示、ワンクリック 100 トークンベンチマークを搭載。
+- **複数モデル × ハーネス連動ツールバー**: 変換済み LOM モデルディレクトリ（`Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B` 等）を自動検出し、`Direct Chat` / `Claude Code` / `Codex` / `Hermes Agent` と自由に組み合わせ可能。モデル切替時に Reasoning Effort セレクタ（`Off/Low/High/XHigh` ↔ `Low/Med/High/XHigh`）・推奨サンプリング設定・4K〜1M 動的コンテキスト選択・ワークスペース選択を自動適応します。
+- **リッチなマルチモーダル＆エージェント UX・日本語 IME 完全対応・リアルタイムテレメトリ**: ドラッグ＆ドロップ／貼付、折りたたみ可能な Thinking ブロック＆ツール実行カード、変換中 `Return` の `hasMarkedText()` ガード、シンタックスハイライト付きコードカード、リアルタイム帯域・速度表示、ワンクリック 100 トークンベンチマークを搭載。
 
 ---
 
@@ -165,17 +209,20 @@ lom/
 │       ├── convert_vision.py           # BF16 safetensors → ゼロコピー 3.85 GB FP16 muse_glimmer_vision.bin
 │       ├── verify_and_bench.py         # 全52層 BF16・50層 Vision 一致検証・帯域内訳・PLD 計測
 │       └── bench_q8.mm                 # Q8_sym_g64 GEMV / HMMA カーネルマイクロベンチマーク
-├── app/                                # LOM.app — 100% ネイティブ macOS AppKit チャットアプリ
+├── app/                                # LOM.app — 100% ネイティブ macOS AppKit チャット＆エージェントアプリ
 │   ├── Resources/                      # Info.plist, LOM AppIcon.icns 生成スクリプト
 │   ├── Sources/
-│   │   ├── Core/                       # LomBridge.h, LomTokenizer (C++), LomSessionRunner (P-core + SPSC)
-│   │   ├── Models/                     # AttachmentProcessor (PDFKit/CG), モデル検出, 設定, セッション保存
+│   │   ├── Core/                       # LomBridge.h, LomTokenizer (C++), LomSessionRunner (P-core + SPSC),
+│   │   │                               # LomLocalAPIServer (Anthropic/Responses/Chat), LomToolCallParser, AgentHarnessRunner
+│   │   ├── Models/                     # AttachmentProcessor (PDFKit/CG), モデル検出, ハーネス/アプリ設定, セッション保存
 │   │   ├── Rendering/                  # Markdown + シンタックスハイライト
-│   │   └── UI/                         # 純 AppKit ネイティブ UI (SplitView, Toolbar, DropView, Cards)
+│   │   └── UI/                         # 純 AppKit ネイティブ UI (SplitView, モデル×ハーネス Toolbar, DropView, Tool Cards)
 │   └── Tests/
-│       ├── test_lom_registry.mm        # マルチモデルレジストリ・自動検出・Vision グリッド単体テスト
+│       ├── test_lom_registry.mm        # マルチモデルレジストリ・1M メタデータ・自動検出・Vision グリッド単体テスト
 │       ├── test_tokenizer_parity.mm    # 公式トークナイザ / チャットテンプレート完全一致テスト
+│       ├── test_tool_templates.mm      # Muse-Glimmer ATEM (841/841) & Qwen4 XML ツールテンプレート完全一致テスト
 │       ├── test_engine_accuracy.mm     # ビット一致・マルチターン・キャンセル・GPUサンプル精度テスト
+│       ├── test_long_context.mm        # 1M GPU カーネル（Q64 RoPE + 262K QSA Top-512）＆実機動的 KV 拡張テスト
 │       └── bench_zero_overhead.mm      # Sync vs Pipelined vs LomSessionRunner 比較ベンチマーク
 └── training/
     └── qwen4/                          # Qwen4-35B-A3B 全40層 MLX QLoRA・BF16 Model Soup・評価一式
@@ -224,6 +271,7 @@ lom/
 - macOS 15 以降、Xcode Command Line Tools
 - `~/Models/` 配下の変換済み LOM モデルディレクトリ（例: `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`）および対応トークナイザ  
   ※ `~/Models/` 配下の全対応モデルは自動検出され、ツールバーから切り替え可能です。
+- オプションのエージェントハーネス CLI（該当ハーネス利用時のみ）: `claude`（Claude Code）、`codex`（OpenAI Codex）、`hermes`（Nous Research Hermes Agent）
 
 ```bash
 # 方法 A（推奨）: Hugging Face から変換済み Muse-Glimmer-1.5-30B Metal 重みを直接ダウンロード
@@ -261,23 +309,29 @@ make run
 # 全テスト・ベンチマークをビルド
 make tests
 
-# 1. マルチモデルレジストリ・アーキテクチャ自動検出・Vision グリッド検証（重み不要）
+# 1. マルチモデルレジストリ・1M メタデータ・アーキテクチャ自動検出・Vision グリッド検証（重み不要）
 ./build/test_lom_registry
 
-# 2. トークナイザ & チャットテンプレート検証（Qwen4・Muse-Glimmer-1.5）
+# 2. トークナイザ・チャットテンプレート & Tool Calling テンプレート完全一致検証（Qwen4・Muse-Glimmer-1.5）
 ./build/test_tokenizer_parity
+./build/test_tool_templates
 
-# 3. エンジン数値精度・マルチターン・キャンセル・GPUサンプリング検証
+# 3. 1M (1,048,576) GPU カーネル検証（Q64 RoPE + 262,144 グループ QSA Top-512）＆実機動的 KV 拡張検証
+./build/test_long_context
+./build/test_long_context --muse ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
+./build/test_long_context --qwen4 ~/Models/Qwen4-35B-A3B-metal
+
+# 4. エンジン数値精度・マルチターン・キャンセル・GPUサンプリング検証
 ./build/test_engine_accuracy
 python3 engine/muse_glimmer/verify_and_bench.py
 
-# 4. Sync vs GPUパイプライン vs LomSessionRunner ヘッドトゥヘッド計測
+# 5. Sync vs GPUパイプライン vs LomSessionRunner ヘッドトゥヘッド計測
 ./build/bench_zero_overhead
 
-# 5. ライブ GUI 自動テスト（モデル指定 / テキスト / 画像 / PDF 添付＆スクリーンショット保存対応）
+# 6. ライブ GUI 自動テスト（モデル × Direct Chat / Claude Code / Codex / Hermes Agent・画像/PDF 添付対応）
 ./build/LOM.app/Contents/MacOS/LOM --self-test-ui --effort off
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal --effort low --screenshot /tmp/ui_mg.png
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal --effort low --self-test-attach /path/to/sample.png --screenshot /tmp/ui_mg_vis.png
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8 --effort low --screenshot /tmp/ui_mg.png
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8 --harness claude --workspace . --self-test-prompt "List files in this directory"
 ```
 
 ---
