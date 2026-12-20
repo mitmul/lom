@@ -393,7 +393,7 @@ struct AppSettings: Codable {
     var topP: Float               = 0.95
     var topK: Int32               = 20
     var maxNewTokens: Int32       = 2048
-    var contextLength: Int32      = 16384
+    var contextLength: Int32      = 1_048_576
     var mtpK: Int32               = 0
     var preserveThinking: Bool    = true
     var systemPrompt: String      = ""
@@ -445,8 +445,9 @@ struct AppSettings: Codable {
         hermesYoloMode       = try c.decodeIfPresent(Bool.self, forKey: .hermesYoloMode) ?? d.hermesYoloMode
     }
 
-    private static let defaultsKey       = "LOM.AppSettings.v1"
-    private static let legacyDefaultsKey = "Qwen4MetalChat.AppSettings.v1"
+    private static let defaultsKey              = "LOM.AppSettings.v1"
+    private static let legacyDefaultsKey        = "Qwen4MetalChat.AppSettings.v1"
+    private static let migratedDynamic1MCtxKey  = "LOM.MigratedDynamic1MContext.v1"
 
     static func load() -> AppSettings {
         var settings: AppSettings?
@@ -462,6 +463,15 @@ struct AppSettings: Codable {
 
         let models = ModelDiscovery.discoverModels()
         var s = settings ?? AppSettings()
+        // One-time upgrade for existing installs from old static 16K/32K cap to dynamic 1M context
+        // (dynamic on-demand KV starts at 16K -> zero extra idle RAM!).
+        if !UserDefaults.standard.bool(forKey: migratedDynamic1MCtxKey) {
+            if s.contextLength == 16384 || s.contextLength == 32768 {
+                s.contextLength = 1_048_576
+                s.save()
+            }
+            UserDefaults.standard.set(true, forKey: migratedDynamic1MCtxKey)
+        }
         var switchedToDefault = (settings == nil)
         if !FileManager.default.fileExists(atPath: s.selectedModelPath),
            let preferred = models.first(where: { !$0.isTuned }) ?? models.first {

@@ -19,7 +19,7 @@
 
 ## Hardware-Limit Performance: `qwen4` Backend (Apple M1 Max 64 GB)
 
-Model: `Qwen4-35B-A3B-metal` (`qwen4_core.bin` 20.97 GB + `qwen4_ple_q4.bin` 10.56 GB, GPU allocated 32.54 GB / 64.42 GB, Context 16,384; optional `qwen4_vision.bin` 894 MB lazy-loaded on first image/PDF)  
+Model: `Qwen4-35B-A3B-metal` (`qwen4_core.bin` 20.97 GB + `qwen4_ple_q4.bin` 10.56 GB, GPU allocated ~32.5 GB / 64.42 GB at launch, Context up to **1,048,576 (1M)** with dynamic on-demand KV growth; optional `qwen4_vision.bin` 894 MB lazy-loaded on first image/PDF)  
 M1 Max raw DRAM read bandwidth ceiling: **356–362 GB/s** (theoretical bus 409.6 GB/s / 2.031 GB active traffic per decoded token / 2.2–3.3 µs Metal barrier drain)
 
 ### End-to-End Decode Throughput (Pure M=1 & Lossless MTP-1)
@@ -57,7 +57,7 @@ M1 Max raw DRAM read bandwidth ceiling: **356–362 GB/s** (theoretical bus 409.
 
 - **Pre-Converted Weights (Hugging Face, ready to run with `LOM.app`)**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8) (self-contained `muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50-layer ViT-G/14 + tokenizer + `manifest.json`)
 
-Model: `Muse-Glimmer-1.5-30B-metal` (GPU allocated 30.52 GB / 64.42 GB via `MTLResidencySet`, Context up to 32,768; Vision lazy-loaded on first image/PDF)  
+Model: `Muse-Glimmer-1.5-30B-metal` (GPU allocated ~30.5 GB / 64.42 GB via `MTLResidencySet` at launch, Context up to **1,048,576 (1M)** with dynamic on-demand KV growth; Vision lazy-loaded on first image/PDF)  
 Active traffic per decoded token: **27.343 GB/tok** (52 dense layers + 202,048-vocab untied `lm_head`) vs M1 Max raw DRAM read ceiling **356.23 GB/s**.
 
 ### Zero Benchmark Degradation & End-to-End Performance
@@ -125,7 +125,7 @@ No Python runtime, no external OCR tools, and zero impact on text-only speed. Fo
 
 ### 4. Zero-Overhead Native AppKit UI (`app/Sources/UI/`)
 - **AppKit + 30 Hz Coalesced Rendering (`LOM.app`)**: Drains the SPSC ring at 30 Hz (configurable to 15 Hz / 60 Hz) and appends `O(|delta|)` text into `NSTextStorage`. Timers stop completely when idle (**0.0% idle CPU**).
-- **Multi-Model Discovery & Capability-Aware Toolbar**: Auto-discovers converted LOM model directories (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5-30B`, etc.), identifies each model's architecture via `lom_detect_arch`, dynamically adapts toolbar controls (`Off/Low/High/XHigh` vs `Low/Med/High/XHigh` reasoning effort, 4K–32K context, recommended per-architecture sampling defaults), and switches models seamlessly.
+- **Multi-Model Discovery & Capability-Aware Toolbar**: Auto-discovers converted LOM model directories (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5-30B`, etc.), identifies each model's architecture via `lom_detect_arch`, dynamically adapts toolbar controls (`Off/Low/High/XHigh` vs `Low/Med/High/XHigh` reasoning effort, 4K–1M dynamic context, recommended per-architecture sampling defaults), and switches models seamlessly.
 - **Rich Multimodal UX, Full IME Support & Live Hardware Telemetry**: Drag-and-drop / clipboard paste for images & PDFs, `hasMarkedText()` CJK IME guard, syntax-highlighted code cards with copy buttons, collapsible Thinking blocks, live Wall/GPU tok/s & DRAM bandwidth telemetry, and a one-click 100-token hardware benchmark.
 
 ---

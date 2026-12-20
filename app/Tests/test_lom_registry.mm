@@ -51,6 +51,8 @@ int main() {
         assert(q4info.hidden_size == 2048);
         assert(q4info.vocab_size == 248320);
         assert(q4info.vision_patch_size == 16);
+        assert(q4info.max_context_limit == 1048576);
+        assert(q4info.max_context_default == 1048576);
         assert((q4info.capabilities & LOM_CAP_VISION) != 0);
         assert((q4info.capabilities & LOM_CAP_REASONING_EFFORT) != 0);
         assert((q4info.capabilities & LOM_CAP_MTP) != 0);
@@ -66,6 +68,8 @@ int main() {
         assert(mginfo.hidden_size == 6656);
         assert(mginfo.vocab_size == 202048);
         assert(mginfo.vision_patch_size == 14);
+        assert(mginfo.max_context_limit == 1048576);
+        assert(mginfo.max_context_default == 1048576);
         assert((mginfo.capabilities & LOM_CAP_VISION) != 0);
         assert((mginfo.capabilities & LOM_CAP_REASONING_EFFORT) != 0);
         assert((mginfo.capabilities & LOM_CAP_STATE_SNAPSHOT) != 0);

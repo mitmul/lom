@@ -58,6 +58,15 @@ inline float fast_silu(float x) {
     return x / (1.0f + exp(-x));
 }
 
+// Exact 64-bit fixed-point RoPE phase reduction (2.7e-7 max err vs FP64 up to 1M tokens,
+// 100% immune to MTLMathModeFast reassociation!).
+inline void mg_rope_sincos(uint pos, ulong turn_q64, thread float& c, thread float& s) {
+    ulong frac_q64 = (ulong)pos * turn_q64;
+    float ang = float((int)(frac_q64 >> 32)) * 1.4629180792671596e-9f; // 2*pi / 2^32 -> [-pi, pi)
+    c = precise::cos(ang);
+    s = precise::sin(ang);
+}
+
 // ============================================================================
 // 1. Embedding Lookup + Scaleless Embed RMSNorm + Layer 0 Input Norm (Fused!)
 // ============================================================================
@@ -805,19 +814,19 @@ kernel void mg_gemm_q8_hmma_64x64x64(
 // Grid: (34, M, 1) TGs of 128 threads (1 thread per head_dim!)
 // KV cache layout per layer: [2 (kv_heads), kv_cap, 128] FP16
 kernel void mg_qkv_prep(
-    device const float*      qkvg       [[buffer(0)]], // [M, 8704]
-    device const float*      inv_freq   [[buffer(1)]], // [64] FP32
-    device float*            Q_out      [[buffer(2)]], // [M, 32, 128] FP32
-    device half*             K_cache    [[buffer(3)]], // [2, kv_cap, 128] FP16
-    device half*             V_cache    [[buffer(4)]], // [2, kv_cap, 128] FP16
-    device const DecodeCtrl* ctrl       [[buffer(5)]],
-    constant uint&           pos_start  [[buffer(6)]],
-    constant uint&           kv_cap     [[buffer(7)]], // 4096 for local SWA, max_seq for global
-    constant uint&           is_local   [[buffer(8)]], // 1 => apply RoPE & ring buffer slot = pos & 4095
-    uint2 tg_id [[threadgroup_position_in_grid]],      // tg_id.x = 0..33, tg_id.y = 0..M-1
-    uint  tid   [[thread_index_in_threadgroup]],       // 0..127
-    uint  sg_id [[simdgroup_index_in_threadgroup]],    // 0..3
-    uint  lane  [[thread_index_in_simdgroup]]          // 0..31
+    device const float*      qkvg          [[buffer(0)]], // [M, 8704]
+    device const ulong*      rope_turn_q64 [[buffer(1)]], // [64] Q64 turns/pos
+    device float*            Q_out         [[buffer(2)]], // [M, 32, 128] FP32
+    device half*             K_cache       [[buffer(3)]], // [2, kv_cap, 128] FP16
+    device half*             V_cache       [[buffer(4)]], // [2, kv_cap, 128] FP16
+    device const DecodeCtrl* ctrl          [[buffer(5)]],
+    constant uint&           pos_start     [[buffer(6)]],
+    constant uint&           kv_cap        [[buffer(7)]], // 4096 for local SWA, dynamic kv_cap for global
+    constant uint&           is_local      [[buffer(8)]], // 1 => apply RoPE & ring buffer slot = pos & 4095
+    uint2 tg_id [[threadgroup_position_in_grid]],         // tg_id.x = 0..33, tg_id.y = 0..M-1
+    uint  tid   [[thread_index_in_threadgroup]],          // 0..127
+    uint  sg_id [[simdgroup_index_in_threadgroup]],       // 0..3
+    uint  lane  [[thread_index_in_simdgroup]]             // 0..31
 ) {
     if (ctrl->abort != 0) return;
     uint m = tg_id.y;
@@ -838,8 +847,8 @@ kernel void mg_qkv_prep(
             tg_vec[tid] = val;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint half_d = tid & 63u;
-            float ang = float(pos) * inv_freq[half_d];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            mg_rope_sincos(pos, rope_turn_q64[half_d], c, s);
             val = (tid < 64u) ? (tg_vec[tid] * c - tg_vec[tid + 64u] * s)
                               : (tg_vec[tid] * c + tg_vec[tid - 64u] * s);
         }
@@ -857,8 +866,8 @@ kernel void mg_qkv_prep(
             tg_vec[tid] = val;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint half_d = tid & 63u;
-            float ang = float(pos) * inv_freq[half_d];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            mg_rope_sincos(pos, rope_turn_q64[half_d], c, s);
             val = (tid < 64u) ? (tg_vec[tid] * c - tg_vec[tid + 64u] * s)
                               : (tg_vec[tid] * c + tg_vec[tid - 64u] * s);
         }

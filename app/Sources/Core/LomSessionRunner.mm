@@ -111,7 +111,7 @@ struct RunnerCmd {
     std::string tokenizer_dir;
     std::string shader_path;
     std::string cache_dir;
-    int32_t max_seq_len = 16384;
+    int32_t max_seq_len = 1048576;
     int32_t warm_weights = 1;
     // Generate
     int32_t gen_id = 0;
@@ -1196,7 +1196,7 @@ struct LomSessionRunner {
             if (n_target >= max_seq - 64) {
                 api_res.error_code = -2;
                 snprintf(api_res.error_msg, sizeof(api_res.error_msg),
-                         "Prompt (%d tokens) exceeds active context window (%d tokens). Increase Context Window in LOM Settings (e.g. 16K or 32K).",
+                         "Prompt (%d tokens) exceeds active context window (%d tokens). Increase Context Window in LOM Settings (up to 1M tokens).",
                          n_target, max_seq);
                 set_state(LOM_RUNNER_READY);
                 finish_sync(api_res);

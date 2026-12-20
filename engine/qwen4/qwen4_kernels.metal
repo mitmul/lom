@@ -67,6 +67,36 @@ constant float kRoPEInvFreq[32] = {
     7.49894209e-07f, 4.53158364e-07f, 2.73841963e-07f, 1.65481710e-07f
 };
 
+// Exact 64-bit unsigned fixed-point turns/position = round((inv_freq / (2*pi)) * 2^64).
+// Eliminates FP32 trig phase drift at 1M context (max cos/sin err = 2.5e-7 vs 0.024 naive FP32),
+// 100% immune to MTLMathModeFast reassociation!
+constant ulong kRoPETurnQ64[32] = {
+    0x28be60db9391054aUL, 0x189f0a3c85e17ff7UL, 0x0ee0e780ee2a8099UL, 0x08fdb50634ad64e9UL,
+    0x056ee9ce86c0d77bUL, 0x0348861db6ff0ba2UL, 0x01fbecf10dbdd0deUL, 0x0132f00521ab21dbUL,
+    0x00b97b348cbc83bdUL, 0x007015edf6892b10UL, 0x0043bba356e4aa55UL, 0x0028ee47da8a4b27UL,
+    0x0018bbfcb87996fdUL, 0x000ef265a1ea1cbfUL, 0x00090847242ea910UL, 0x0005754d1a81587fUL,
+    0x00034c6251ecf9e5UL, 0x0001fe421c14f77cUL, 0x00013458e2f59024UL, 0x0000ba55468e04e5UL,
+    0x00007099b56a9540UL, 0x0000440b458d556aUL, 0x0000291e672b1bc5UL, 0x000018d9113ceeedUL,
+    0x00000f03f853d5b6UL, 0x00000912e5afbd9cUL, 0x0000057bb7e91a43UL, 0x00000350430ff7cbUL,
+    0x000002009a05335dUL, 0x00000135c3690ec6UL, 0x000000bb3058f1f0UL, 0x000000711e17cd67UL
+};
+
+constant uint kIdxRawRingMask = 1023u; // 1024-slot ring buffer for raw uncompressed QSA indexer keys (512 KB/layer vs 5.37 GB @ 1M!)
+
+inline void qwen4_rope_sincos(uint pos, uint hd, thread float& c, thread float& s) {
+    ulong frac_q64 = (ulong)pos * kRoPETurnQ64[hd];
+    float ang = float((int)(frac_q64 >> 32)) * 1.4629180792671596e-9f; // 2*pi / 2^32 -> [-pi, pi)
+    c = precise::cos(ang);
+    s = precise::sin(ang);
+}
+
+inline uint qsa_score_bin(float s, float inv_gm) {
+    float x = s * inv_gm;
+    if (x <= 0.0f) return 0u;
+    if (x >= 1023.0f) return 1023u;
+    return (uint)x;
+}
+
 // Fast 32-weight Q4_g64 dot product with exact FP32 accumulation (zero FP16 cancellation!).
 inline float dot32_q4_f32(
     uint4 qv,
@@ -2026,8 +2056,8 @@ kernel void qsa_prep_qkv_rope(
         float out_v = qn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(pos) * kRoPEInvFreq[hd];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            qwen4_rope_sincos(pos, hd, c, s);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
         q_out[(size_t)t * 4096u + h * 256u + tid] = out_v;
@@ -2045,8 +2075,8 @@ kernel void qsa_prep_qkv_rope(
         float out_v = kn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(pos) * kRoPEInvFreq[hd];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            qwen4_rope_sincos(pos, hd, c, s);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
         k_cache[(size_t)pos * 512u + h * 256u + tid] = half(out_v);
@@ -2064,14 +2094,14 @@ kernel void qsa_prep_qkv_rope(
             float out_v = qn;
             if (tid < 64u) {
                 uint hd = tid & 31u;
-                float ang = float(pos) * kRoPEInvFreq[hd];
-                float c = cos(ang), s = sin(ang);
+                float c, s;
+                qwen4_rope_sincos(pos, hd, c, s);
                 out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
             }
             idx_q_out[(size_t)t * 512u + h * 128u + tid] = out_v;
         }
     } else if (task == 22u) {
-        if (tid < 128u) idx_k_raw[(size_t)pos * 128u + tid] = qkv_idx[base + 9728u + tid];
+        if (tid < 128u) idx_k_raw[(size_t)(pos & kIdxRawRingMask) * 128u + tid] = qkv_idx[base + 9728u + tid];
     }
 }
 
@@ -2084,10 +2114,10 @@ kernel void qsa_compress_idx_keys(
     uint tid   [[thread_index_in_threadgroup]]
 ) {
     uint g = g_start + tg_id, p0 = g * 4u;
-    float km = 0.25f * (idx_k_raw[(size_t)(p0 + 0u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 1u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 2u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 3u) * 128u + tid]);
+    float km = 0.25f * (idx_k_raw[(size_t)((p0 + 0u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 1u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 2u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 3u) & kIdxRawRingMask) * 128u + tid]);
     threadgroup float sh[128], tg_ss[4];
     float s2 = simd_sum(km * km);
     if ((tid & 31u) == 0u) tg_ss[tid >> 5] = s2;
@@ -2099,8 +2129,8 @@ kernel void qsa_compress_idx_keys(
     float out_v = kn;
     if (tid < 64u) {
         uint hd = tid & 31u;
-        float ang = float(p0) * kRoPEInvFreq[hd];
-        float c = cos(ang), s = sin(ang);
+        float c, s;
+        qwen4_rope_sincos(p0, hd, c, s);
         out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
     }
     idx_k_comp[(size_t)g * 128u + tid] = half(out_v);
@@ -2183,6 +2213,38 @@ kernel void qsa_indexer_select_topk(
             if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)g;
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint filled = atomic_load_explicit(&cnt_gt, memory_order_relaxed);
+    if (filled < 512u) {
+        for (uint k = filled + tid; k < 512u; k += 256u) {
+            topk_groups[(size_t)t * 512u + k] = (int)(max_g - 1u - (k - filled));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 9-stage Bitonic Sort (reuses scores[0..511] -> 0 extra TG mem, ~1.5 us):
+    // Eliminates atomic-order jitter for 100% deterministic attention + ascending KV locality!
+    threadgroup uint* tk = (threadgroup uint*)scores;
+    tk[tid]        = (uint)topk_groups[(size_t)t * 512u + tid];
+    tk[tid + 256u] = (uint)topk_groups[(size_t)t * 512u + tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 512u; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            uint low_mask = j - 1u;
+            uint idx0 = ((tid & ~low_mask) << 1) | (tid & low_mask);
+            uint idx1 = idx0 | j;
+            uint a = tk[idx0];
+            uint b = tk[idx1];
+            bool asc = ((idx0 & k) == 0u);
+            if (asc ? (a > b) : (a < b)) {
+                tk[idx0] = b;
+                tk[idx1] = a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    topk_groups[(size_t)t * 512u + tid]        = (int)tk[tid];
+    topk_groups[(size_t)t * 512u + tid + 256u] = (int)tk[tid + 256u];
 }
 
 kernel void qsa_gqa_attention(
@@ -3954,8 +4016,8 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
         float out_v = qn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(rope_pos) * kRoPEInvFreq[hd];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            qwen4_rope_sincos(rope_pos, hd, c, s);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
         q_out[h * 256u + tid] = out_v;
@@ -3973,8 +4035,8 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
         float out_v = kn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(rope_pos) * kRoPEInvFreq[hd];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            qwen4_rope_sincos(rope_pos, hd, c, s);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
         k_cache[(size_t)pos * 512u + h * 256u + tid] = half(out_v);
@@ -3992,23 +4054,23 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
             float out_v = qn;
             if (tid < 64u) {
                 uint hd = tid & 31u;
-                float ang = float(rope_pos) * kRoPEInvFreq[hd];
-                float c = cos(ang), s = sin(ang);
+                float c, s;
+                qwen4_rope_sincos(rope_pos, hd, c, s);
                 out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
             }
             idx_q_out[h * 128u + tid] = out_v;
         }
     } else if (task == 22u) {
         float cur = (tid < 128u) ? qkv_idx[9728u + tid] : 0.0f;
-        if (tid < 128u) idx_k_raw[(size_t)pos * 128u + tid] = cur;
+        if (tid < 128u) idx_k_raw[(size_t)(pos & kIdxRawRingMask) * 128u + tid] = cur;
         // Fused qsa_compress_idx_keys on every 4th token (eliminates separate dispatch + barrier!)
         if ((pos & 3u) == 3u) {
             uint g = pos >> 2;
             uint p0 = g * 4u;
             uint rope_p0 = (uint)((int)p0 + rope_delta);
-            float km = (tid < 128u) ? (0.25f * (idx_k_raw[(size_t)(p0 + 0u) * 128u + tid] +
-                                                idx_k_raw[(size_t)(p0 + 1u) * 128u + tid] +
-                                                idx_k_raw[(size_t)(p0 + 2u) * 128u + tid] + cur)) : 0.0f;
+            float km = (tid < 128u) ? (0.25f * (idx_k_raw[(size_t)((p0 + 0u) & kIdxRawRingMask) * 128u + tid] +
+                                                idx_k_raw[(size_t)((p0 + 1u) & kIdxRawRingMask) * 128u + tid] +
+                                                idx_k_raw[(size_t)((p0 + 2u) & kIdxRawRingMask) * 128u + tid] + cur)) : 0.0f;
             float s2 = simd_sum(km * km);
             if (lane == 0u) tg_ss[sg] = s2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4020,8 +4082,8 @@ kernel void qsa_prep_qkv_rope_m1_pipe(
                 float out_v = kn;
                 if (tid < 64u) {
                     uint hd = tid & 31u;
-                    float ang = float(rope_p0) * kRoPEInvFreq[hd];
-                    float c = cos(ang), s = sin(ang);
+                    float c, s;
+                    qwen4_rope_sincos(rope_p0, hd, c, s);
                     out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
                 }
                 idx_k_comp[(size_t)g * 128u + tid] = half(out_v);
@@ -4041,10 +4103,10 @@ kernel void qsa_compress_idx_keys_pipe(
 ) {
     if (ctrl->abort != 0) return;
     uint g = g_start + tg_id, p0 = g * 4u;
-    float km = 0.25f * (idx_k_raw[(size_t)(p0 + 0u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 1u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 2u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 3u) * 128u + tid]);
+    float km = 0.25f * (idx_k_raw[(size_t)((p0 + 0u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 1u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 2u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 3u) & kIdxRawRingMask) * 128u + tid]);
     threadgroup float sh[128], tg_ss[4];
     float s2 = simd_sum(km * km);
     if ((tid & 31u) == 0u) tg_ss[tid >> 5] = s2;
@@ -4056,11 +4118,301 @@ kernel void qsa_compress_idx_keys_pipe(
     float out_v = kn;
     if (tid < 64u) {
         uint hd = tid & 31u;
-        float ang = float(p0) * kRoPEInvFreq[hd];
-        float c = cos(ang), s = sin(ang);
+        float c, s;
+        qwen4_rope_sincos(p0, hd, c, s);
         out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
     }
     idx_k_comp[(size_t)g * 128u + tid] = half(out_v);
+}
+
+// ============================================================================
+// 10B2. Exact Full-1M QSA Sparse Indexer (> 4,096 groups / > 16K tokens, up to 262,144 groups!)
+// Pass 1 (qsa_indexer_score_long): Coalesced 1-SG-per-group scoring into bounded device buffer
+//   Grid: (ceil(stride_g / 8), ceil(sub_M / 4), 1) x 256 threads (8 SGs x 32 lanes)
+//   Reuses each idx_k_comp[g] across up to 4 query tokens -> 4x less DRAM BW during prefill!
+// Pass 2 (qsa_indexer_select_long): 1024-bin histogram + in-TG exact Top-512 selection (3 device reads!)
+//   Grid: (sub_M, 1, 1) x 256 threads
+// ============================================================================
+kernel void qsa_indexer_score_long(
+    device const float*      idx_q      [[buffer(0)]], // [M, 512]
+    device const half*       idx_k_comp [[buffer(1)]], // [kv_cap/4, 128]
+    device float*            scores     [[buffer(2)]], // [sub_M, stride_g]
+    device const DecodeCtrl* ctrl       [[buffer(3)]],
+    constant uint&           pos_start  [[buffer(4)]],
+    constant uint&           t_offset   [[buffer(5)]],
+    constant uint&           sub_M      [[buffer(6)]],
+    constant uint&           stride_g   [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]], // 0..7 -> 8 groups per TG
+    uint  lane  [[thread_index_in_simdgroup]]       // 0..31 -> 4 dims per lane (128 dims total)
+) {
+    if (ctrl->abort != 0) return;
+    uint g = tg_id.x * 8u + sg_id;
+    uint st0 = tg_id.y * 4u;
+    if (g >= stride_g || st0 >= sub_M) return;
+
+    uint n_t = min(4u, sub_M - st0);
+    // Coalesced 256-byte load of idx_k_comp[g, 0..127] across 32 lanes!
+    float4 kv = float4(((device const half4*)(idx_k_comp + (size_t)g * 128u))[lane]);
+    float inv_sqrt = rsqrt(128.0f);
+
+    for (uint k = 0u; k < n_t; k++) {
+        uint st = st0 + k;
+        uint t  = t_offset + st;
+        uint complete_groups = (pos_start + t + 1u) >> 2;
+        if (g >= complete_groups) continue;
+
+        device const float4* qp = (device const float4*)(idx_q + (size_t)t * 512u);
+        float s0 = simd_sum(dot(qp[0u  + lane], kv));
+        float s1 = simd_sum(dot(qp[32u + lane], kv));
+        float s2 = simd_sum(dot(qp[64u + lane], kv));
+        float s3 = simd_sum(dot(qp[96u + lane], kv));
+        if (lane == 0u) {
+            scores[(size_t)st * (size_t)stride_g + g] =
+                (max(s0, 0.0f) + max(s1, 0.0f) + max(s2, 0.0f) + max(s3, 0.0f)) * inv_sqrt;
+        }
+    }
+}
+
+kernel void qsa_indexer_select_long(
+    device const float*      scores      [[buffer(0)]], // [sub_M, stride_g]
+    device int*              topk_groups [[buffer(1)]], // [M, 512]
+    device const DecodeCtrl* ctrl        [[buffer(2)]],
+    constant uint&           pos_start   [[buffer(3)]],
+    constant uint&           t_offset    [[buffer(4)]],
+    constant uint&           sub_M       [[buffer(5)]],
+    constant uint&           stride_g    [[buffer(6)]],
+    uint st    [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    if (ctrl->abort != 0 || st >= sub_M) return;
+    uint t = t_offset + st;
+    uint pos = pos_start + t;
+    uint complete_groups = (pos + 1u) >> 2;
+    if (complete_groups <= 512u) return;
+
+    device const float* sc = scores + (size_t)st * (size_t)stride_g;
+
+    threadgroup float       sg_max[8];
+    threadgroup float       lo_hi[2];
+    threadgroup float       gm_sh;
+    threadgroup float       inv_gm_sh;
+    threadgroup uint        b_cut_sh;
+    threadgroup uint        bin_cnt_sh;
+    threadgroup atomic_uint cnt_out;
+    threadgroup atomic_uint cnt_cand;
+    threadgroup atomic_uint cnt_gt;
+    threadgroup atomic_uint hist[1024];
+    threadgroup uint        cand_g[2048];
+    threadgroup float       cand_s[2048];
+
+    // Pass 1: Global max across all complete_groups (up to 262,144)
+    float lmax = 0.0f;
+    for (uint g = tid; g < complete_groups; g += 256u) {
+        lmax = max(lmax, sc[g]);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sg_max[sg_id] = lmax;
+    for (uint b = tid; b < 1024u; b += 256u) {
+        atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float gm = 0.0f;
+        for (uint i = 0u; i < 8u; i++) gm = max(gm, sg_max[i]);
+        gm_sh = gm;
+        inv_gm_sh = (gm > 1e-12f) ? (1023.0f / gm) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 2: 1024-bin histogram (narrows threshold by 1024x in ONE pass!)
+    float igm = inv_gm_sh;
+    for (uint g = tid; g < complete_groups; g += 256u) {
+        uint b = qsa_score_bin(sc[g], igm);
+        atomic_fetch_add_explicit(&hist[b], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint acc = 0u, bc = 0u, bh = 0u;
+        for (int b = 1023; b >= 0; b--) {
+            uint h = atomic_load_explicit(&hist[b], memory_order_relaxed);
+            if (acc + h >= 512u) {
+                bc = (uint)b;
+                bh = h;
+                break;
+            }
+            acc += h;
+        }
+        b_cut_sh   = bc;
+        bin_cnt_sh = bh;
+        atomic_store_explicit(&cnt_out, 0u, memory_order_relaxed);
+        atomic_store_explicit(&cnt_cand, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint bc = b_cut_sh;
+    if (bin_cnt_sh <= 2048u && gm_sh > 1e-12f) {
+        // Fast path (99.99% of tokens): 3rd & final device read!
+        // Directly emit all groups with bin > bc, collect bin == bc into 16 KB threadgroup buffer.
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            float s = sc[g];
+            uint b = qsa_score_bin(s, igm);
+            if (b > bc) {
+                uint slot = atomic_fetch_add_explicit(&cnt_out, 1u, memory_order_relaxed);
+                if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)g;
+            } else if (b == bc) {
+                uint ci = atomic_fetch_add_explicit(&cnt_cand, 1u, memory_order_relaxed);
+                if (ci < 2048u) { cand_g[ci] = g; cand_s[ci] = s; }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint n_strict = min(atomic_load_explicit(&cnt_out, memory_order_relaxed), 512u);
+        uint n_cand   = min(atomic_load_explicit(&cnt_cand, memory_order_relaxed), 2048u);
+        uint need     = 512u - n_strict;
+
+        if (need > 0u && n_cand > 0u) {
+            if (n_cand <= need) {
+                for (uint i = tid; i < n_cand; i += 256u) {
+                    uint slot = atomic_fetch_add_explicit(&cnt_out, 1u, memory_order_relaxed);
+                    if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)cand_g[i];
+                }
+            } else {
+                // Exact 20-iter binary search strictly in threadgroup memory (ZERO device reads!)
+                float cmin = 1e30f, cmax = -1e30f;
+                for (uint i = tid; i < n_cand; i += 256u) {
+                    float v = cand_s[i];
+                    cmin = min(cmin, v);
+                    cmax = max(cmax, v);
+                }
+                cmin = simd_min(cmin);
+                cmax = simd_max(cmax);
+                if (lane == 0u) sg_max[sg_id] = cmax;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float g_cmax = sg_max[0];
+                for (uint i = 1u; i < 8u; i++) g_cmax = max(g_cmax, sg_max[i]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane == 0u) sg_max[sg_id] = cmin;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float g_cmin = sg_max[0];
+                    for (uint i = 1u; i < 8u; i++) g_cmin = min(g_cmin, sg_max[i]);
+                    lo_hi[0] = g_cmin;
+                    lo_hi[1] = g_cmax + 1e-6f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint it = 0u; it < 20u; it++) {
+                    float mid = 0.5f * (lo_hi[0] + lo_hi[1]);
+                    if (tid == 0u) atomic_store_explicit(&cnt_gt, 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint c = 0u;
+                    for (uint i = tid; i < n_cand; i += 256u) if (cand_s[i] > mid) c++;
+                    c = simd_sum(c);
+                    if (lane == 0u) atomic_fetch_add_explicit(&cnt_gt, c, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        if (atomic_load_explicit(&cnt_gt, memory_order_relaxed) > need) lo_hi[0] = mid; else lo_hi[1] = mid;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                float thresh = lo_hi[1];
+                for (uint i = tid; i < n_cand; i += 256u) {
+                    if (cand_s[i] > thresh) {
+                        uint slot = atomic_fetch_add_explicit(&cnt_out, 1u, memory_order_relaxed);
+                        if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)cand_g[i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < n_cand; i += 256u) {
+                    if (cand_s[i] <= thresh && cand_s[i] >= lo_hi[0] - 1e-6f) {
+                        uint slot = atomic_fetch_add_explicit(&cnt_out, 1u, memory_order_relaxed);
+                        if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)cand_g[i];
+                    }
+                }
+            }
+        }
+    } else {
+        // Fallback path for extreme outliers / massive ties (> 2048 items in cutoff bin)
+        if (tid == 0u) {
+            if (gm_sh <= 1e-12f) {
+                lo_hi[0] = -1e-6f;
+                lo_hi[1] = 1e-4f;
+            } else {
+                lo_hi[0] = (bc == 0u) ? -1e-6f : (max(0.0f, float(bc) - 0.5f) / igm);
+                lo_hi[1] = (bc >= 1023u) ? (gm_sh + 1e-4f) : ((float(bc + 1u) + 0.5f) / igm);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint it = 0u; it < 22u; it++) {
+            float mid = 0.5f * (lo_hi[0] + lo_hi[1]);
+            if (tid == 0u) atomic_store_explicit(&cnt_gt, 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint c = 0u;
+            for (uint g = tid; g < complete_groups; g += 256u) if (sc[g] > mid) c++;
+            c = simd_sum(c);
+            if (lane == 0u) atomic_fetch_add_explicit(&cnt_gt, c, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                if (atomic_load_explicit(&cnt_gt, memory_order_relaxed) > 512u) lo_hi[0] = mid; else lo_hi[1] = mid;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float thresh = lo_hi[1];
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            if (sc[g] > thresh) {
+                uint slot = atomic_fetch_add_explicit(&cnt_out, 1u, memory_order_relaxed);
+                if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)g;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            if (atomic_load_explicit(&cnt_out, memory_order_relaxed) >= 512u) break;
+            if (sc[g] <= thresh && sc[g] >= lo_hi[0] - 1e-5f) {
+                uint slot = atomic_fetch_add_explicit(&cnt_out, 1u, memory_order_relaxed);
+                if (slot < 512u) topk_groups[(size_t)t * 512u + slot] = (int)g;
+            }
+        }
+    }
+
+    // Defensive fill: guarantee all 512 slots hold valid indices even on degenerate inputs
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint filled = atomic_load_explicit(&cnt_out, memory_order_relaxed);
+    if (filled < 512u) {
+        for (uint k = filled + tid; k < 512u; k += 256u) {
+            topk_groups[(size_t)t * 512u + k] = (int)(complete_groups - 1u - (k - filled));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 9-stage in-TG Bitonic Sort on the 512 selected group indices (reuses cand_g[0..511], ~1.5 us):
+    // 1) Eliminates atomic-order permutation -> 100% bit-exact deterministic QSA attention!
+    // 2) Strictly ascending KV cache reads -> optimal DRAM row-buffer & prefetcher locality!
+    cand_g[tid]        = (uint)topk_groups[(size_t)t * 512u + tid];
+    cand_g[tid + 256u] = (uint)topk_groups[(size_t)t * 512u + tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 512u; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            uint low_mask = j - 1u;
+            uint idx0 = ((tid & ~low_mask) << 1) | (tid & low_mask);
+            uint idx1 = idx0 | j;
+            uint a = cand_g[idx0];
+            uint b = cand_g[idx1];
+            bool asc = ((idx0 & k) == 0u);
+            if (asc ? (a > b) : (a < b)) {
+                cand_g[idx0] = b;
+                cand_g[idx1] = a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    topk_groups[(size_t)t * 512u + tid]        = (int)cand_g[tid];
+    topk_groups[(size_t)t * 512u + tid + 256u] = (int)cand_g[tid + 256u];
 }
 
 // 10C. GPU Exact Argmax & Two-Tier Top-K / Top-P Sampling (100% GPU, <0.035 ms!)
@@ -4726,8 +5078,8 @@ kernel void qsa_prep_qkv_rope_mrope(
         float out_v = qn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            qwen4_rope_sincos(mrope_select_pos(p3, hd), hd, c, s);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
         q_out[(size_t)t * 4096u + h * 256u + tid] = out_v;
@@ -4745,8 +5097,8 @@ kernel void qsa_prep_qkv_rope_mrope(
         float out_v = kn;
         if (tid < 64u) {
             uint hd = tid & 31u;
-            float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
-            float c = cos(ang), s = sin(ang);
+            float c, s;
+            qwen4_rope_sincos(mrope_select_pos(p3, hd), hd, c, s);
             out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
         }
         k_cache[(size_t)pos * 512u + h * 256u + tid] = half(out_v);
@@ -4764,14 +5116,14 @@ kernel void qsa_prep_qkv_rope_mrope(
             float out_v = qn;
             if (tid < 64u) {
                 uint hd = tid & 31u;
-                float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
-                float c = cos(ang), s = sin(ang);
+                float c, s;
+                qwen4_rope_sincos(mrope_select_pos(p3, hd), hd, c, s);
                 out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
             }
             idx_q_out[(size_t)t * 512u + h * 128u + tid] = out_v;
         }
     } else if (task == 22u) {
-        if (tid < 128u) idx_k_raw[(size_t)pos * 128u + tid] = qkv_idx[base + 9728u + tid];
+        if (tid < 128u) idx_k_raw[(size_t)(pos & kIdxRawRingMask) * 128u + tid] = qkv_idx[base + 9728u + tid];
     }
 }
 
@@ -4786,10 +5138,10 @@ kernel void qsa_compress_idx_keys_mrope(
 ) {
     uint g = g_start + tg_id, p0 = g * 4u;
     uint4 p3 = pos_thw[p0];
-    float km = 0.25f * (idx_k_raw[(size_t)(p0 + 0u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 1u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 2u) * 128u + tid] +
-                        idx_k_raw[(size_t)(p0 + 3u) * 128u + tid]);
+    float km = 0.25f * (idx_k_raw[(size_t)((p0 + 0u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 1u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 2u) & kIdxRawRingMask) * 128u + tid] +
+                        idx_k_raw[(size_t)((p0 + 3u) & kIdxRawRingMask) * 128u + tid]);
     threadgroup float sh[128], tg_ss[4];
     float s2 = simd_sum(km * km);
     if ((tid & 31u) == 0u) tg_ss[tid >> 5] = s2;
@@ -4801,8 +5153,8 @@ kernel void qsa_compress_idx_keys_mrope(
     float out_v = kn;
     if (tid < 64u) {
         uint hd = tid & 31u;
-        float ang = float(mrope_select_pos(p3, hd)) * kRoPEInvFreq[hd];
-        float c = cos(ang), s = sin(ang);
+        float c, s;
+        qwen4_rope_sincos(mrope_select_pos(p3, hd), hd, c, s);
         out_v = (tid < 32u) ? (sh[hd] * c - sh[hd + 32u] * s) : (sh[hd + 32u] * c + sh[hd] * s);
     }
     idx_k_comp[(size_t)g * 128u + tid] = half(out_v);

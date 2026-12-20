@@ -152,7 +152,11 @@ final class TelemetryPopoverViewController: NSViewController {
         }
 
         let maxSeq = max(1, Int(t.max_seq))
-        kvValue.stringValue = "\(t.seq_pos) / \(maxSeq)"
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        let posStr = nf.string(from: NSNumber(value: t.seq_pos)) ?? "\(t.seq_pos)"
+        let maxStr = nf.string(from: NSNumber(value: maxSeq)) ?? "\(maxSeq)"
+        kvValue.stringValue = "\(posStr) / \(maxStr)"
         kvBar.doubleValue = min(100.0, 100.0 * Double(t.seq_pos) / Double(maxSeq))
 
         if t.gpu_alloc_gb > 0 {
@@ -188,13 +192,25 @@ final class SettingsPopoverViewController: NSViewController {
     var apiServerURL: String = ""
     var onSettingsChanged: ((AppSettings, Bool) -> Void)? // (newSettings, needsEngineReload)
 
+    private static let contextPresets: [(tokens: Int32, title: String)] = [
+        (4_096,     "4,096 tokens (4K)"),
+        (8_192,     "8,192 tokens (8K)"),
+        (16_384,    "16,384 tokens (16K)"),
+        (32_768,    "32,768 tokens (32K)"),
+        (65_536,    "65,536 tokens (64K)"),
+        (131_072,   "131,072 tokens (128K)"),
+        (262_144,   "262,144 tokens (256K)"),
+        (524_288,   "524,288 tokens (512K)"),
+        (1_048_576, "1,048,576 tokens (1M Max)")
+    ]
+
     private let tempSlider = NSSlider(value: 0.7, minValue: 0.0, maxValue: 1.5, target: nil, action: nil)
     private let tempLbl = NSTextField(labelWithString: "0.70")
     private let topPSlider = NSSlider(value: 0.95, minValue: 0.1, maxValue: 1.0, target: nil, action: nil)
     private let topPLbl = NSTextField(labelWithString: "0.95")
     private let topKSlider = NSSlider(value: 20, minValue: 0, maxValue: 100, target: nil, action: nil)
     private let topKLbl = NSTextField(labelWithString: "20")
-    private let maxTokSlider = NSSlider(value: 2048, minValue: 128, maxValue: 8192, target: nil, action: nil)
+    private let maxTokSlider = NSSlider(value: 2048, minValue: 128, maxValue: 32768, target: nil, action: nil)
     private let maxTokLbl = NSTextField(labelWithString: "2048")
 
     private let ctxPopup = NSPopUpButton()
@@ -278,12 +294,9 @@ final class SettingsPopoverViewController: NSViewController {
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        ctxPopup.addItems(withTitles: ["4,096 tokens", "8,192 tokens", "16,384 tokens", "32,768 tokens"])
-        let ctxIdx: Int
-        if settings.contextLength <= 4096 { ctxIdx = 0 }
-        else if settings.contextLength <= 8192 { ctxIdx = 1 }
-        else if settings.contextLength <= 16384 { ctxIdx = 2 }
-        else { ctxIdx = 3 }
+        ctxPopup.addItems(withTitles: Self.contextPresets.map { $0.title })
+        let ctxIdx = Self.contextPresets.firstIndex(where: { settings.contextLength <= $0.tokens })
+            ?? (Self.contextPresets.count - 1)
         ctxPopup.selectItem(at: ctxIdx)
         addPopupRow("Context Window", ctxPopup)
 
@@ -421,8 +434,8 @@ final class SettingsPopoverViewController: NSViewController {
     @objc private func popupChanged(_ sender: NSPopUpButton) {
         var needsReload = false
         if sender === ctxPopup {
-            let vals: [Int32] = [4096, 8192, 16384, 32768]
-            let newCtx = vals[max(0, min(3, ctxPopup.indexOfSelectedItem))]
+            let idx = max(0, min(Self.contextPresets.count - 1, ctxPopup.indexOfSelectedItem))
+            let newCtx = Self.contextPresets[idx].tokens
             if newCtx != settings.contextLength {
                 settings.contextLength = newCtx
                 needsReload = true

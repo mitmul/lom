@@ -35,12 +35,24 @@ static constexpr uint32_t kHidden          = 6656;
 static constexpr uint32_t kInterm          = 19968;
 static constexpr uint32_t kVocabSize       = 202048;
 static constexpr uint32_t kQKVG            = 8704;
-static constexpr uint32_t kSWABufLen       = 4096; // 2048 window + 2048 rollback headroom (1-cycle &4095 mask)
-static constexpr uint32_t kMaxSplits       = 32;
-static constexpr uint32_t kMaxBatchPrefill = 512;
-static constexpr uint32_t kMaxSpecDraft    = 7;    // verify batch <= 8 -> 1.63ms HMMA_8x64x64!
-static constexpr int      kNumSavedSlots   = 4;
-static constexpr double   kRefDramCeiling  = 356.23;
+static constexpr uint32_t kSWABufLen             = 4096; // 2048 window + 2048 rollback headroom (1-cycle &4095 mask)
+static constexpr uint32_t kMaxSplits             = 128;  // Up to 256 TGs for 1M global Split-KV decode (local SWA uses <=32)
+static constexpr uint32_t kMaxBatchPrefill       = 512;
+static constexpr uint32_t kMaxSpecDraft          = 7;    // verify batch <= 8 -> 1.63ms HMMA_8x64x64!
+static constexpr uint32_t kMuseGlimmerMaxContext = 1048576u; // Official Muse-Glimmer-1.5 1M context limit!
+static constexpr uint32_t kInitialGlobalKvCap    = 16384u;   // Dynamic global KV starts at 16K (218 MB), grows 2x on demand!
+static constexpr int      kNumSavedSlots         = 4;
+static constexpr double   kRefDramCeiling        = 356.23;
+
+static uint64_t mg_fnv1a_64(const void* data, size_t len, uint64_t seed = 14695981039346656037ULL) {
+    const uint8_t* p = (const uint8_t*)data;
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 struct TensorRef {
     size_t offset = 0;
@@ -284,20 +296,22 @@ struct MuseGlimmerEngine {
     MgLayerRefs layers[kNumLayers];
 
     // Runtime state
-    uint32_t max_seq = 16384;
-    uint32_t seq_pos = 0;
-    double   last_gpu_sec = 0.0;
+    uint32_t model_max_pos = kMuseGlimmerMaxContext;
+    uint32_t max_seq       = 16384;
+    uint32_t kv_cap        = 0; // Dynamic allocated global KV capacity (starts at min(max_seq, 16384), doubles on demand!)
+    uint32_t seq_pos       = 0;
+    double   last_gpu_sec  = 0.0;
     std::vector<int> token_hist;
 
     // KV Cache buffers (exact FP16!)
     // Local SWA (39 layers x 2 kv_heads x 4096 x 128 x 2B = 81.8 MB K + 81.8 MB V)
     id<MTLBuffer> buf_local_k  = nil;
     id<MTLBuffer> buf_local_v  = nil;
-    // Global Full (13 layers x 2 kv_heads x max_seq x 128 x 2B)
-    id<MTLBuffer> buf_global_k = nil;
-    id<MTLBuffer> buf_global_v = nil;
+    // Global Full (13 per-layer buffers, each [2, kv_cap, 128] FP16 -> max 536 MB/buffer at 1M!)
+    id<MTLBuffer> buf_global_k[kNumGlobalLayers] = {};
+    id<MTLBuffer> buf_global_v[kNumGlobalLayers] = {};
 
-    // Precomputed RoPE inv_freq [64] FP32
+    // Precomputed Q64 fixed-point RoPE turns/position [64] uint64_t
     id<MTLBuffer> buf_inv_freq = nil;
 
     // Activation scratch buffers (sized for kMaxBatchPrefill = 512)
@@ -333,6 +347,79 @@ struct MuseGlimmerEngine {
 };
 
 namespace {
+
+static bool mg_ensure_kv_capacity(MuseGlimmerEngine* eng, uint32_t needed) {
+    if (!eng) return false;
+    uint32_t req = std::min<uint32_t>(needed, eng->max_seq);
+    if (req <= eng->kv_cap) return true;
+    @autoreleasepool {
+        uint32_t new_cap = std::max<uint32_t>(eng->kv_cap ? eng->kv_cap : kInitialGlobalKvCap, 256u);
+        while (new_cap < req && new_cap < eng->max_seq) {
+            uint64_t doubled = (uint64_t)new_cap * 2ULL;
+            new_cap = (doubled >= eng->max_seq) ? eng->max_seq : (uint32_t)doubled;
+        }
+        new_cap = (new_cap + 63u) & ~63u;
+        if (new_cap > eng->max_seq) new_cap = eng->max_seq;
+
+        size_t per_layer_bytes = (size_t)2u * (size_t)new_cap * 128u * sizeof(uint16_t);
+        id<MTLBuffer> new_k[kNumGlobalLayers] = {};
+        id<MTLBuffer> new_v[kNumGlobalLayers] = {};
+        bool ok = true;
+        for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+            new_k[g] = [eng->dev newBufferWithLength:std::max<size_t>(per_layer_bytes, 256u) options:MTLResourceStorageModeShared];
+            new_v[g] = [eng->dev newBufferWithLength:std::max<size_t>(per_layer_bytes, 256u) options:MTLResourceStorageModeShared];
+            if (!new_k[g] || !new_v[g]) { ok = false; break; }
+        }
+        if (!ok) {
+            fprintf(stderr, "[MuseGlimmer] OOM growing global KV capacity %u -> %u tokens (%.2f GB)\n",
+                    eng->kv_cap, new_cap, (double)(per_layer_bytes * 2u * kNumGlobalLayers) / 1e9);
+            return false;
+        }
+
+        // Preserve live global KV prefix for BOTH heads (layout: [2, kv_cap, 128] FP16) via single GPU blit!
+        if (eng->seq_pos > 0u && eng->kv_cap > 0u) {
+            uint32_t live_pos       = std::min<uint32_t>(eng->seq_pos, eng->kv_cap);
+            size_t copy_bytes       = (size_t)live_pos * 128u * sizeof(uint16_t);
+            size_t old_head_stride  = (size_t)eng->kv_cap * 128u * sizeof(uint16_t);
+            size_t new_head_stride  = (size_t)new_cap * 128u * sizeof(uint16_t);
+            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+                if (eng->buf_global_k[g]) {
+                    [blit copyFromBuffer:eng->buf_global_k[g] sourceOffset:0               toBuffer:new_k[g] destinationOffset:0               size:copy_bytes];
+                    [blit copyFromBuffer:eng->buf_global_k[g] sourceOffset:old_head_stride toBuffer:new_k[g] destinationOffset:new_head_stride size:copy_bytes];
+                }
+                if (eng->buf_global_v[g]) {
+                    [blit copyFromBuffer:eng->buf_global_v[g] sourceOffset:0               toBuffer:new_v[g] destinationOffset:0               size:copy_bytes];
+                    [blit copyFromBuffer:eng->buf_global_v[g] sourceOffset:old_head_stride toBuffer:new_v[g] destinationOffset:new_head_stride size:copy_bytes];
+                }
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        if (@available(macOS 15.0, *)) {
+            if (eng->residency_set) {
+                for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+                    if (eng->buf_global_k[g]) [eng->residency_set removeAllocation:eng->buf_global_k[g]];
+                    if (eng->buf_global_v[g]) [eng->residency_set removeAllocation:eng->buf_global_v[g]];
+                    [eng->residency_set addAllocation:new_k[g]];
+                    [eng->residency_set addAllocation:new_v[g]];
+                }
+                [eng->residency_set commit];
+                [eng->residency_set requestResidency];
+            }
+        }
+
+        for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+            eng->buf_global_k[g] = new_k[g];
+            eng->buf_global_v[g] = new_v[g];
+        }
+        eng->kv_cap = new_cap;
+        return true;
+    }
+}
 
 static void encode_q8_gemm_batched(
     MuseGlimmerEngine* eng,
@@ -393,16 +480,15 @@ static void encode_m1_forward(
     barrier(enc);
 
     // 2. 52 Dense Transformer Layers (ONLY 7-8 dispatches/layer -> <1% barrier overhead!)
-    const size_t local_stride  = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
-    const size_t global_stride = (size_t)2u * eng->max_seq * 128u * sizeof(uint16_t);
+    const size_t local_stride = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
 
     for (uint32_t l = 0; l < kNumLayers; l++) {
         const MgLayerRefs& L = eng->layers[l];
         uint32_t is_local = L.is_local ? 1u : 0u;
-        uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->max_seq;
-        id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k;
-        id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v;
-        size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : ((size_t)L.global_idx * global_stride);
+        uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->kv_cap;
+        id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k[L.global_idx];
+        id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v[L.global_idx];
+        size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : 0u;
 
         // 2a. Fused QKVG [8704, 6656] (4lpg_nr2 -> 371 GB/s!)
         {
@@ -438,7 +524,8 @@ static void encode_m1_forward(
         // 2c. GQA-16 Shared-KV Attention + Fused Sigmoid Gate
         {
             uint32_t kv_len = L.is_local ? std::min<uint32_t>(pos + 1u, 2048u) : (pos + 1u);
-            uint32_t num_splits = (kv_len <= 64u) ? 1u : std::min<uint32_t>(kMaxSplits, (kv_len + 31u) / 32u);
+            uint32_t layer_max_splits = L.is_local ? 32u : kMaxSplits;
+            uint32_t num_splits = (kv_len <= 64u) ? 1u : std::min<uint32_t>(layer_max_splits, (kv_len + 31u) / 32u);
             uint32_t max_sp = kMaxSplits;
             [enc setComputePipelineState:eng->pso_gqa_dec_splitkv];
             [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
@@ -660,6 +747,7 @@ static void forward_chunk(
     const uint8_t* vis_mask = nullptr
 ) {
     if (M == 0) return;
+    if (!mg_ensure_kv_capacity(eng, pos_start + M)) return;
     memcpy(eng->buf_token_in.contents, tokens, (size_t)M * sizeof(int));
     bool has_vis = (vis_embeds != nullptr && vis_mask != nullptr);
     if (has_vis) {
@@ -686,16 +774,15 @@ static void forward_chunk(
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier(enc);
 
-        const size_t local_stride  = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
-        const size_t global_stride = (size_t)2u * eng->max_seq * 128u * sizeof(uint16_t);
+        const size_t local_stride = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
 
         for (uint32_t l = 0; l < kNumLayers; l++) {
             const MgLayerRefs& L = eng->layers[l];
             uint32_t is_local = L.is_local ? 1u : 0u;
-            uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->max_seq;
-            id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k;
-            id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v;
-            size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : ((size_t)L.global_idx * global_stride);
+            uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->kv_cap;
+            id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k[L.global_idx];
+            id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v[L.global_idx];
+            size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : 0u;
 
             // QKVG [M, 6656] @ [8704, 6656]^T -> buf_qkvg [M, 8704]
             encode_q8_gemm_batched(eng, enc, L.qkvg, eng->buf_H_norm, 0, eng->buf_qkvg, 0, eng->buf_mlp_act, 0, M, kQKVG, kHidden, 0u);
@@ -855,15 +942,24 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         eng->dev       = dev;
         eng->queue     = [dev newCommandQueue];
         eng->model_dir = model_dir;
-        eng->max_seq   = (uint32_t)std::clamp(max_seq_len > 0 ? max_seq_len : 16384, 2048, 131072);
 
         if (NSNumber* ab = manifest[@"active_bytes_per_tok"]) {
             if (ab.doubleValue > 1e9) eng->active_bytes_per_tok_gb = ab.doubleValue / 1e9;
         }
         NSDictionary* cfg = manifest[@"config"];
+        uint32_t model_max_pos = kMuseGlimmerMaxContext;
         if ([cfg isKindOfClass:[NSDictionary class]]) {
             if (NSNumber* rt = cfg[@"rope_theta"]) eng->rope_theta = rt.floatValue;
+            if (NSNumber* mp = cfg[@"max_position_embeddings"]) {
+                if (mp.unsignedIntValue >= 2048u) model_max_pos = mp.unsignedIntValue;
+            }
         }
+        eng->model_max_pos = model_max_pos;
+        int req_seq = (max_seq_len > 0) ? max_seq_len : (int)model_max_pos;
+        req_seq = std::clamp(req_seq, 2048, (int)model_max_pos);
+        eng->max_seq = (uint32_t)((req_seq + 63) & ~63);
+        if (eng->max_seq > model_max_pos) eng->max_seq = model_max_pos;
+        eng->kv_cap  = std::min<uint32_t>(eng->max_seq, kInitialGlobalKvCap);
 
         // 1. Zero-copy mmap of muse_glimmer_core.bin (~30.03 GB)
         report(0.15f, "Zero-copy mapping Q8_sym_g64 weights (30.0 GB)...");
@@ -968,7 +1064,13 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         if (cache_dir && cache_dir[0]) {
             NSString* cdir = [NSString stringWithUTF8String:cache_dir];
             [[NSFileManager defaultManager] createDirectoryAtPath:cdir withIntermediateDirectories:YES attributes:nil error:nil];
-            NSString* apath = [cdir stringByAppendingPathComponent:@"muse_glimmer_v3.metallib_cache"];
+            NSData* srcData = [src dataUsingEncoding:NSUTF8StringEncoding];
+            uint64_t sh = mg_fnv1a_64(srcData.bytes, srcData.length);
+            NSString* devKey = [NSString stringWithFormat:@"%@|%@", dev.name,
+                                [[NSProcessInfo processInfo] operatingSystemVersionString]];
+            NSData* devData = [devKey dataUsingEncoding:NSUTF8StringEncoding];
+            sh = mg_fnv1a_64(devData.bytes, devData.length, sh);
+            NSString* apath = [cdir stringByAppendingPathComponent:[NSString stringWithFormat:@"muse_glimmer_%016llx.metallib_cache", sh]];
             archiveURL = [NSURL fileURLWithPath:apath];
             MTLBinaryArchiveDescriptor* adesc = [MTLBinaryArchiveDescriptor new];
             if ([[NSFileManager defaultManager] fileExistsAtPath:apath]) adesc.url = archiveURL;
@@ -1011,17 +1113,27 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
             return [dev newBufferWithLength:std::max<size_t>(bytes, 256u) options:MTLResourceStorageModeShared];
         };
 
-        size_t local_kv_bytes  = (size_t)kNumLocalLayers * 2u * kSWABufLen * 128u * sizeof(uint16_t);
-        size_t global_kv_bytes = (size_t)kNumGlobalLayers * 2u * eng->max_seq * 128u * sizeof(uint16_t);
+        size_t local_kv_bytes      = (size_t)kNumLocalLayers * 2u * kSWABufLen * 128u * sizeof(uint16_t);
+        size_t global_layer_bytes  = (size_t)2u * (size_t)eng->kv_cap * 128u * sizeof(uint16_t);
         eng->buf_local_k  = mkbuf(local_kv_bytes);
         eng->buf_local_v  = mkbuf(local_kv_bytes);
-        eng->buf_global_k = mkbuf(global_kv_bytes);
-        eng->buf_global_v = mkbuf(global_kv_bytes);
+        for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+            eng->buf_global_k[g] = mkbuf(global_layer_bytes);
+            eng->buf_global_v[g] = mkbuf(global_layer_bytes);
+        }
 
-        eng->buf_inv_freq = mkbuf(64u * sizeof(float));
-        float* invf = (float*)eng->buf_inv_freq.contents;
+        // Exact 64-bit unsigned fixed-point turns/position = round((inv_freq / (2*pi)) * 2^64)
+        // Guarantees < 3e-7 cos/sin error vs FP64 all the way to pos = 1,048,575!
+        eng->buf_inv_freq = mkbuf(64u * sizeof(uint64_t));
+        uint64_t* tq64 = (uint64_t*)eng->buf_inv_freq.contents;
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
         for (int i = 0; i < 64; i++) {
-            invf[i] = (float)(1.0 / std::pow((double)eng->rope_theta, (2.0 * (double)i) / 128.0));
+            double inv_f = 1.0 / std::pow((double)eng->rope_theta, (2.0 * (double)i) / 128.0);
+            double turns = inv_f / kTwoPi;
+            double t32   = turns * 4294967296.0;
+            uint64_t hi32 = (uint64_t)std::floor(t32);
+            uint64_t lo32 = (uint64_t)std::llround((t32 - (double)hi32) * 4294967296.0);
+            tq64[i] = (hi32 << 32) + lo32;
         }
 
         eng->buf_X           = mkbuf((size_t)kMaxBatchPrefill * kHidden * sizeof(float));
@@ -1060,11 +1172,11 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
             report(0.85f, "Pinning 30.0 GB weights & KV into Metal ResidencySet...");
             MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
             rdesc.label = @"MuseGlimmerResidency";
-            rdesc.initialCapacity = 32;
+            rdesc.initialCapacity = 64;
             id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:nil];
             if (rset) {
                 id<MTLBuffer> bufs[] = {
-                    eng->buf_core, eng->buf_local_k, eng->buf_local_v, eng->buf_global_k, eng->buf_global_v,
+                    eng->buf_core, eng->buf_local_k, eng->buf_local_v,
                     eng->buf_inv_freq, eng->buf_X, eng->buf_H_norm, eng->buf_qkvg, eng->buf_Q,
                     eng->buf_attn_out, eng->buf_proj_out, eng->buf_mlp_act, eng->buf_logits,
                     eng->buf_part_m, eng->buf_part_l, eng->buf_part_o,
@@ -1074,6 +1186,10 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
                     eng->buf_samp_cand_p, eng->buf_samp_cand_i
                 };
                 for (id<MTLBuffer> b : bufs) if (b) [rset addAllocation:b];
+                for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+                    if (eng->buf_global_k[g]) [rset addAllocation:eng->buf_global_k[g]];
+                    if (eng->buf_global_v[g]) [rset addAllocation:eng->buf_global_v[g]];
+                }
                 [rset commit];
                 [rset requestResidency];
                 [eng->queue addResidencySet:rset];
@@ -1128,6 +1244,10 @@ void muse_glimmer_reset(MuseGlimmerEngine* eng) {
 const float* muse_glimmer_prefill(MuseGlimmerEngine* eng, const int* tokens, int n_tokens) {
     if (!eng || !tokens || n_tokens <= 0) return nullptr;
     @autoreleasepool {
+        uint32_t actual = (eng->seq_pos < eng->max_seq)
+            ? std::min<uint32_t>((uint32_t)n_tokens, eng->max_seq - eng->seq_pos)
+            : 0u;
+        if (actual > 0u && !mg_ensure_kv_capacity(eng, eng->seq_pos + actual)) return nullptr;
         int off = 0;
         while (off < n_tokens && eng->seq_pos < eng->max_seq) {
             uint32_t room  = eng->max_seq - eng->seq_pos;
@@ -1145,6 +1265,7 @@ const float* muse_glimmer_prefill(MuseGlimmerEngine* eng, const int* tokens, int
 const float* muse_glimmer_decode_one(MuseGlimmerEngine* eng, int token_id) {
     if (!eng || eng->seq_pos >= eng->max_seq) return nullptr;
     @autoreleasepool {
+        if (!mg_ensure_kv_capacity(eng, eng->seq_pos + 1u)) return nullptr;
         forward_chunk(eng, &token_id, 1, eng->seq_pos, true, false);
         eng->token_hist.push_back(token_id);
         eng->seq_pos += 1u;
@@ -1166,18 +1287,27 @@ int muse_glimmer_save_state(MuseGlimmerEngine* eng, int slot) {
     st.local_k.resize((size_t)kNumLocalLayers * 2u * loc_used_per_h);
     st.local_v.resize((size_t)kNumLocalLayers * 2u * loc_used_per_h);
     for (uint32_t h = 0; h < kNumLocalLayers * 2u; h++) {
-        memcpy(st.local_k.data() + (size_t)h * loc_used_per_h, (const uint8_t*)eng->buf_local_k.contents + (size_t)h * loc_cap_per_h, loc_used_per_h);
-        memcpy(st.local_v.data() + (size_t)h * loc_used_per_h, (const uint8_t*)eng->buf_local_v.contents + (size_t)h * loc_cap_per_h, loc_used_per_h);
+        if (loc_used_per_h > 0u) {
+            memcpy(st.local_k.data() + (size_t)h * loc_used_per_h, (const uint8_t*)eng->buf_local_k.contents + (size_t)h * loc_cap_per_h, loc_used_per_h);
+            memcpy(st.local_v.data() + (size_t)h * loc_used_per_h, (const uint8_t*)eng->buf_local_v.contents + (size_t)h * loc_cap_per_h, loc_used_per_h);
+        }
     }
 
-    // Save global KV caches (used prefix 0..seq_pos)
+    // Save per-layer global KV caches (used prefix 0..seq_pos)
     size_t glob_used_per_h = (size_t)eng->seq_pos * 128u * sizeof(uint16_t);
-    size_t glob_cap_per_h  = (size_t)eng->max_seq * 128u * sizeof(uint16_t);
+    size_t glob_cap_per_h  = (size_t)eng->kv_cap * 128u * sizeof(uint16_t);
     st.global_k.resize((size_t)kNumGlobalLayers * 2u * glob_used_per_h);
     st.global_v.resize((size_t)kNumGlobalLayers * 2u * glob_used_per_h);
-    for (uint32_t h = 0; h < kNumGlobalLayers * 2u; h++) {
-        memcpy(st.global_k.data() + (size_t)h * glob_used_per_h, (const uint8_t*)eng->buf_global_k.contents + (size_t)h * glob_cap_per_h, glob_used_per_h);
-        memcpy(st.global_v.data() + (size_t)h * glob_used_per_h, (const uint8_t*)eng->buf_global_v.contents + (size_t)h * glob_cap_per_h, glob_used_per_h);
+    for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+        const uint8_t* src_k = (const uint8_t*)eng->buf_global_k[g].contents;
+        const uint8_t* src_v = (const uint8_t*)eng->buf_global_v[g].contents;
+        for (uint32_t h = 0; h < 2u; h++) {
+            size_t flat_h = (size_t)g * 2u + h;
+            if (glob_used_per_h > 0u) {
+                memcpy(st.global_k.data() + flat_h * glob_used_per_h, src_k + (size_t)h * glob_cap_per_h, glob_used_per_h);
+                memcpy(st.global_v.data() + flat_h * glob_used_per_h, src_v + (size_t)h * glob_cap_per_h, glob_used_per_h);
+            }
+        }
     }
     return 0;
 }
@@ -1185,6 +1315,7 @@ int muse_glimmer_save_state(MuseGlimmerEngine* eng, int slot) {
 int muse_glimmer_restore_state(MuseGlimmerEngine* eng, int slot) {
     if (!eng || slot < 0 || slot >= kNumSavedSlots || !eng->saved_states[slot].valid) return -1;
     const SavedState& st = eng->saved_states[slot];
+    if (!mg_ensure_kv_capacity(eng, st.seq_pos)) return -1;
     eng->seq_pos    = st.seq_pos;
     eng->token_hist = st.token_hist;
 
@@ -1192,15 +1323,24 @@ int muse_glimmer_restore_state(MuseGlimmerEngine* eng, int slot) {
     size_t loc_used_per_h = (size_t)loc_slots * 128u * sizeof(uint16_t);
     size_t loc_cap_per_h  = (size_t)kSWABufLen * 128u * sizeof(uint16_t);
     for (uint32_t h = 0; h < kNumLocalLayers * 2u; h++) {
-        memcpy((uint8_t*)eng->buf_local_k.contents + (size_t)h * loc_cap_per_h, st.local_k.data() + (size_t)h * loc_used_per_h, loc_used_per_h);
-        memcpy((uint8_t*)eng->buf_local_v.contents + (size_t)h * loc_cap_per_h, st.local_v.data() + (size_t)h * loc_used_per_h, loc_used_per_h);
+        if (loc_used_per_h > 0u) {
+            memcpy((uint8_t*)eng->buf_local_k.contents + (size_t)h * loc_cap_per_h, st.local_k.data() + (size_t)h * loc_used_per_h, loc_used_per_h);
+            memcpy((uint8_t*)eng->buf_local_v.contents + (size_t)h * loc_cap_per_h, st.local_v.data() + (size_t)h * loc_used_per_h, loc_used_per_h);
+        }
     }
 
     size_t glob_used_per_h = (size_t)st.seq_pos * 128u * sizeof(uint16_t);
-    size_t glob_cap_per_h  = (size_t)eng->max_seq * 128u * sizeof(uint16_t);
-    for (uint32_t h = 0; h < kNumGlobalLayers * 2u; h++) {
-        memcpy((uint8_t*)eng->buf_global_k.contents + (size_t)h * glob_cap_per_h, st.global_k.data() + (size_t)h * glob_used_per_h, glob_used_per_h);
-        memcpy((uint8_t*)eng->buf_global_v.contents + (size_t)h * glob_cap_per_h, st.global_v.data() + (size_t)h * glob_used_per_h, glob_used_per_h);
+    size_t glob_cap_per_h  = (size_t)eng->kv_cap * 128u * sizeof(uint16_t);
+    for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
+        uint8_t* dst_k = (uint8_t*)eng->buf_global_k[g].contents;
+        uint8_t* dst_v = (uint8_t*)eng->buf_global_v[g].contents;
+        for (uint32_t h = 0; h < 2u; h++) {
+            size_t flat_h = (size_t)g * 2u + h;
+            if (glob_used_per_h > 0u) {
+                memcpy(dst_k + (size_t)h * glob_cap_per_h, st.global_k.data() + flat_h * glob_used_per_h, glob_used_per_h);
+                memcpy(dst_v + (size_t)h * glob_cap_per_h, st.global_v.data() + flat_h * glob_used_per_h, glob_used_per_h);
+            }
+        }
     }
     return 0;
 }
@@ -1255,6 +1395,10 @@ int muse_glimmer_generate_stream_mm(
         if (n_prompt > 0 && eng->seq_pos < eng->max_seq) {
             actual_prompt = std::min<int>(n_prompt, (int)(eng->max_seq - eng->seq_pos - 1));
             if (actual_prompt < 0) actual_prompt = 0;
+        }
+        if (actual_prompt > 0 && !mg_ensure_kv_capacity(eng, eng->seq_pos + (uint32_t)actual_prompt + 1u)) {
+            if (stats) memset(stats, 0, sizeof(*stats));
+            return 0;
         }
 
         // Map optional vision spans to per-prompt-token embedding pointers
@@ -1357,6 +1501,10 @@ int muse_glimmer_generate_stream_mm(
             int next_tok_seed = cur_tok;
 
             while (rem > 0 && !is_cancelled()) {
+                if (!mg_ensure_kv_capacity(eng, eng->seq_pos + 1u)) break;
+                int batch_rem = std::min<int>(rem, (int)(eng->kv_cap - eng->seq_pos));
+                if (batch_rem <= 0) break;
+
                 tin[0]           = next_tok_seed;
                 ctrl->abort      = 0;
                 ctrl->next_tok   = next_tok_seed;
@@ -1368,12 +1516,12 @@ int muse_glimmer_generate_stream_mm(
                 const uint32_t max_depth = 2u;
 
                 auto submit_next = [&]() {
-                    if ((int)submitted >= rem) return;
+                    if ((int)submitted >= batch_rem) return;
                     uint32_t idx = submitted++;
                     uint32_t pos = base_pos + idx;
                     uint32_t slot = idx & 15u;
                     uint32_t lslot = idx & 1u;
-                    uint32_t is_last = ((int)submitted >= rem) ? 1u : 0u;
+                    uint32_t is_last = ((int)submitted >= batch_rem) ? 1u : 0u;
                     float rval = u01(rng);
                     id<MTLCommandBuffer> cb = encode_decode_m1_pipelined_cb(
                         eng, pos, slot, lslot, is_last, temperature, top_p, top_k, rval
@@ -1381,7 +1529,7 @@ int muse_glimmer_generate_stream_mm(
                     q.push_back({cb, slot, lslot});
                 };
 
-                while (q.size() < max_depth && (int)submitted < rem) submit_next();
+                while (q.size() < max_depth && (int)submitted < batch_rem) submit_next();
 
                 // Track the input token fed to the first step so token_hist matches KV exactly!
                 std::vector<int> step_inputs;
@@ -1405,7 +1553,7 @@ int muse_glimmer_generate_stream_mm(
                         step_inputs.push_back(res.token_id);
                         n_gen++;
                         if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
-                        if (!is_cancelled() && (int)submitted < rem) submit_next();
+                        if (!is_cancelled() && (int)submitted < batch_rem) submit_next();
                     } else if (res.status == 1) {
                         bool cancelled_now = is_cancelled();
                         bool hit_stop = is_stop(res.token_id);
@@ -1421,7 +1569,14 @@ int muse_glimmer_generate_stream_mm(
                         for (uint32_t e = 0; e < executed && e < step_inputs.size(); e++) {
                             eng->token_hist.push_back(step_inputs[e]);
                         }
-                        rem = 0;
+                        // If we stopped solely because we reached current dynamic kv_cap boundary, grow & seamlessly continue!
+                        if (!cancelled_now && !hit_stop && n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq) {
+                            next_tok_seed = res.token_id;
+                            rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                            need_restart = (rem > 0);
+                        } else {
+                            rem = 0;
+                        }
                         break;
                     } else {
                         // Exact CPU tail fallback (status == 2)
@@ -1807,7 +1962,8 @@ static void mg_be_get_default_info(LomModelInfo* out) {
                         LOM_CAP_STATE_SNAPSHOT | LOM_CAP_BENCHMARK;
     out->hidden_size             = (int32_t)kHidden;
     out->vocab_size              = (int32_t)kVocabSize;
-    out->max_context_default     = 16384;
+    out->max_context_default     = (int32_t)kMuseGlimmerMaxContext;
+    out->max_context_limit       = (int32_t)kMuseGlimmerMaxContext;
     out->vision_patch_size       = 14;
     out->active_bytes_per_tok_gb = 27.343;
 }
@@ -1817,6 +1973,7 @@ static void mg_be_get_info(const void* impl, LomModelInfo* out) {
     if (impl && out) {
         const auto* eng = (const MuseGlimmerEngine*)impl;
         if (eng->max_seq > 0) out->max_context_default = (int32_t)eng->max_seq;
+        if (eng->model_max_pos > 0) out->max_context_limit = (int32_t)eng->model_max_pos;
         if (eng->active_bytes_per_tok_gb > 0.0) out->active_bytes_per_tok_gb = eng->active_bytes_per_tok_gb;
     }
 }

@@ -27,15 +27,21 @@ static double now_sec(void) {
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
 }
 
-static constexpr uint32_t kNumLayers       = 40;
-[[maybe_unused]] static constexpr uint32_t kHidden          = 2048;
-[[maybe_unused]] static constexpr uint32_t kHcCount         = 4;
-[[maybe_unused]] static constexpr uint32_t kHcHidden        = 8192;
-static constexpr uint32_t kVocabSize       = 248320;
-static constexpr int      kEosPleId        = 248044;
-static constexpr uint32_t kMaxBatchPrefill = 512;
-static constexpr uint32_t kMaxMtpK         = 6;
-static constexpr size_t   kDnStateBytes    = 2; // BF16 DeltaNet state storage (8-bit FP32 exp, 2x less BW!)
+static constexpr uint32_t kNumLayers           = 40;
+static constexpr uint32_t kNumFullAttnLayers   = 10;
+[[maybe_unused]] static constexpr uint32_t kHidden   = 2048;
+[[maybe_unused]] static constexpr uint32_t kHcCount  = 4;
+[[maybe_unused]] static constexpr uint32_t kHcHidden = 8192;
+static constexpr uint32_t kVocabSize           = 248320;
+static constexpr int      kEosPleId            = 248044;
+static constexpr uint32_t kMaxBatchPrefill     = 512;
+static constexpr uint32_t kMaxMtpK             = 6;
+static constexpr size_t   kDnStateBytes        = 2; // BF16 DeltaNet state storage (8-bit FP32 exp, 2x less BW!)
+static constexpr uint32_t kQwen4MaxContext     = 1048576u; // Official Qwen4-35B-A3B 1M native context limit!
+static constexpr uint32_t kQwen4InitialKvCap   = 16384u;   // Dynamic KV starts at 16K (~342 MB), grows 2x on demand!
+static constexpr uint32_t kIdxRawRingLen       = 1024u;    // Fixed 1024-slot ring buffer (512 KB/layer vs 5.37 GB @ 1M!)
+static constexpr uint32_t kIdxRawRingMask      = kIdxRawRingLen - 1u;
+static constexpr size_t   kMaxIdxScoreBufBytes = 64ULL << 20; // Bounded 64 MB scratch for >16K QSA top-k scoring
 
 struct TensorRef {
     size_t offset = 0;
@@ -178,6 +184,8 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_qsa_prep = nil;
     id<MTLComputePipelineState> pso_qsa_comp = nil;
     id<MTLComputePipelineState> pso_qsa_topk = nil;
+    id<MTLComputePipelineState> pso_qsa_score_long = nil;
+    id<MTLComputePipelineState> pso_qsa_select_long = nil;
     id<MTLComputePipelineState> pso_qsa_attn = nil;
     id<MTLComputePipelineState> pso_qsa_splitkv = nil;
     id<MTLComputePipelineState> pso_qsa_reduce = nil;
@@ -258,9 +266,12 @@ struct Qwen4Engine {
     TensorRef w_ple_q, w_ple_s;
 
     // Runtime state
-    uint32_t max_seq = 4096;
-    uint32_t seq_pos = 0;
-    uint32_t mtp_pos = 0;
+    uint32_t max_seq              = 16384;
+    uint32_t kv_cap               = 0;     // Dynamic allocated KV capacity (starts at min(max_seq, 16384), doubles on demand!)
+    uint32_t mtp_kv_cap           = 0;     // Lazy dynamic MTP KV capacity (0 bytes until MTP is actually used!)
+    size_t   idx_scores_cap_bytes = 0;
+    uint32_t seq_pos              = 0;
+    uint32_t mtp_pos              = 0;
 
     id<MTLBuffer> buf_token_hist   = nil;
     id<MTLBuffer> buf_token_in     = nil;
@@ -272,10 +283,12 @@ struct Qwen4Engine {
     id<MTLBuffer> buf_ple_conv     = nil;
     id<MTLBuffer> buf_ple_conv_bak = nil;
 
-    id<MTLBuffer> buf_kv_k       = nil;
-    id<MTLBuffer> buf_kv_v       = nil;
-    id<MTLBuffer> buf_idx_k_raw  = nil;
-    id<MTLBuffer> buf_idx_k_comp = nil;
+    // Per-layer QSA KV caches (avoids 10+ GB monolithic buffer overflow & supports seamless 1M growth!)
+    id<MTLBuffer> buf_kv_k[kNumFullAttnLayers]       = {};
+    id<MTLBuffer> buf_kv_v[kNumFullAttnLayers]       = {};
+    id<MTLBuffer> buf_idx_k_raw[kNumFullAttnLayers]  = {}; // Fixed 1024-slot ring [1024, 128] FP32
+    id<MTLBuffer> buf_idx_k_comp[kNumFullAttnLayers] = {}; // Dynamic [kv_cap / 4, 128] FP16
+    id<MTLBuffer> buf_idx_scores                     = nil; // Lazy scratch for complete_groups > 4096
     id<MTLBuffer> buf_qsa_part_m = nil;
     id<MTLBuffer> buf_qsa_part_l = nil;
     id<MTLBuffer> buf_qsa_part_o = nil;
@@ -814,6 +827,289 @@ static void encode_out_proj_and_hc_inject(
     }
 }
 
+static bool qwen4_ensure_idx_scores_buf(Qwen4Engine* eng, uint32_t cap_tokens, bool& rset_dirty) {
+    if (cap_tokens <= 16384u) return true;
+    size_t min_bytes  = (size_t)(cap_tokens / 4u) * sizeof(float);
+    size_t want_bytes = std::min<size_t>(kMaxIdxScoreBufBytes, (size_t)kMaxBatchPrefill * min_bytes);
+    want_bytes = std::max<size_t>(want_bytes, min_bytes);
+    if (eng->buf_idx_scores && eng->idx_scores_cap_bytes >= want_bytes) return true;
+
+    id<MTLBuffer> new_buf = [eng->dev newBufferWithLength:want_bytes options:MTLResourceStorageModeShared];
+    if (!new_buf) {
+        fprintf(stderr, "[Qwen4] Failed to allocate QSA long-context score buffer (%.1f MB)\n", want_bytes / 1e6);
+        return false;
+    }
+    if (@available(macOS 15.0, *)) {
+        if (eng->residency_set) {
+            if (eng->buf_idx_scores) [eng->residency_set removeAllocation:eng->buf_idx_scores];
+            [eng->residency_set addAllocation:new_buf];
+            rset_dirty = true;
+        }
+    }
+    eng->buf_idx_scores = new_buf;
+    eng->idx_scores_cap_bytes = want_bytes;
+    return true;
+}
+
+static bool qwen4_ensure_kv_capacity(Qwen4Engine* eng, uint32_t needed) {
+    if (!eng) return false;
+    uint32_t req = std::min<uint32_t>(needed, eng->max_seq);
+    if (req <= eng->kv_cap && (eng->kv_cap <= 16384u || eng->buf_idx_scores != nil)) {
+        return true;
+    }
+    @autoreleasepool {
+        bool rset_dirty = false;
+        if (req > eng->kv_cap) {
+            uint32_t new_cap = std::max<uint32_t>(eng->kv_cap ? eng->kv_cap : kQwen4InitialKvCap, 256u);
+            while (new_cap < req && new_cap < eng->max_seq) {
+                uint64_t doubled = (uint64_t)new_cap * 2ULL;
+                new_cap = (doubled >= eng->max_seq) ? eng->max_seq : (uint32_t)doubled;
+            }
+            new_cap = (new_cap + 63u) & ~63u;
+            if (new_cap > eng->max_seq) new_cap = eng->max_seq;
+
+            auto mkbuf = [&](size_t bytes) -> id<MTLBuffer> {
+                return [eng->dev newBufferWithLength:std::max<size_t>(bytes, 256u) options:MTLResourceStorageModeShared];
+            };
+
+            id<MTLBuffer> new_hist = mkbuf((size_t)(new_cap + 64u) * sizeof(int));
+            id<MTLBuffer> new_pthw = mkbuf((size_t)new_cap * 4u * sizeof(uint32_t));
+            id<MTLBuffer> new_k[kNumFullAttnLayers]  = {};
+            id<MTLBuffer> new_v[kNumFullAttnLayers]  = {};
+            id<MTLBuffer> new_ic[kNumFullAttnLayers] = {};
+            bool ok = (new_hist != nil && new_pthw != nil);
+            for (uint32_t l = 0; l < kNumFullAttnLayers && ok; l++) {
+                new_k[l]  = mkbuf((size_t)new_cap * 512u * sizeof(uint16_t));
+                new_v[l]  = mkbuf((size_t)new_cap * 512u * sizeof(uint16_t));
+                new_ic[l] = mkbuf((size_t)(new_cap / 4u) * 128u * sizeof(uint16_t));
+                if (!new_k[l] || !new_v[l] || !new_ic[l]) ok = false;
+            }
+            if (!ok) {
+                fprintf(stderr, "[Qwen4] OOM growing dynamic KV capacity %u -> %u tokens\n", eng->kv_cap, new_cap);
+                return false;
+            }
+
+            // Preserve live prefix on GPU via high-speed blit encoder (350+ GB/s!)
+            memset(new_pthw.contents, 0, new_pthw.length);
+            if (eng->buf_token_hist) {
+                size_t hist_copy = std::min<size_t>((size_t)(eng->seq_pos + 64u) * sizeof(int), eng->buf_token_hist.length);
+                memcpy(new_hist.contents, eng->buf_token_hist.contents, hist_copy);
+            }
+            if (eng->buf_pos_thw && eng->seq_pos > 0u) {
+                size_t pthw_copy = std::min<size_t>((size_t)eng->seq_pos * 4u * sizeof(uint32_t), eng->buf_pos_thw.length);
+                memcpy(new_pthw.contents, eng->buf_pos_thw.contents, pthw_copy);
+            }
+            if (eng->seq_pos > 0u) {
+                size_t kv_bytes = (size_t)eng->seq_pos * 512u * sizeof(uint16_t);
+                size_t ic_bytes = (size_t)(eng->seq_pos / 4u) * 128u * sizeof(uint16_t);
+                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+                    if (eng->buf_kv_k[l] && kv_bytes > 0u) {
+                        [blit copyFromBuffer:eng->buf_kv_k[l] sourceOffset:0 toBuffer:new_k[l] destinationOffset:0 size:kv_bytes];
+                    }
+                    if (eng->buf_kv_v[l] && kv_bytes > 0u) {
+                        [blit copyFromBuffer:eng->buf_kv_v[l] sourceOffset:0 toBuffer:new_v[l] destinationOffset:0 size:kv_bytes];
+                    }
+                    if (eng->buf_idx_k_comp[l] && ic_bytes > 0u) {
+                        [blit copyFromBuffer:eng->buf_idx_k_comp[l] sourceOffset:0 toBuffer:new_ic[l] destinationOffset:0 size:ic_bytes];
+                    }
+                }
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+
+            if (@available(macOS 15.0, *)) {
+                if (eng->residency_set) {
+                    if (eng->buf_token_hist) [eng->residency_set removeAllocation:eng->buf_token_hist];
+                    if (eng->buf_pos_thw)    [eng->residency_set removeAllocation:eng->buf_pos_thw];
+                    [eng->residency_set addAllocation:new_hist];
+                    [eng->residency_set addAllocation:new_pthw];
+                    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+                        if (eng->buf_kv_k[l])       [eng->residency_set removeAllocation:eng->buf_kv_k[l]];
+                        if (eng->buf_kv_v[l])       [eng->residency_set removeAllocation:eng->buf_kv_v[l]];
+                        if (eng->buf_idx_k_comp[l]) [eng->residency_set removeAllocation:eng->buf_idx_k_comp[l]];
+                        [eng->residency_set addAllocation:new_k[l]];
+                        [eng->residency_set addAllocation:new_v[l]];
+                        [eng->residency_set addAllocation:new_ic[l]];
+                    }
+                    rset_dirty = true;
+                }
+            }
+
+            eng->buf_token_hist = new_hist;
+            eng->buf_pos_thw    = new_pthw;
+            for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+                eng->buf_kv_k[l]       = new_k[l];
+                eng->buf_kv_v[l]       = new_v[l];
+                eng->buf_idx_k_comp[l] = new_ic[l];
+            }
+            eng->kv_cap = new_cap;
+        }
+
+        if (!qwen4_ensure_idx_scores_buf(eng, std::max<uint32_t>(eng->kv_cap, eng->mtp_kv_cap), rset_dirty)) {
+            return false;
+        }
+
+        if (@available(macOS 15.0, *)) {
+            if (rset_dirty && eng->residency_set) {
+                [eng->residency_set commit];
+                [eng->residency_set requestResidency];
+            }
+        }
+        return true;
+    }
+}
+
+static bool qwen4_ensure_mtp_kv_capacity(Qwen4Engine* eng, uint32_t needed) {
+    if (!eng) return false;
+    uint32_t req = std::min<uint32_t>(needed, eng->max_seq);
+    if (req <= eng->mtp_kv_cap && eng->buf_mtp_idx_k_raw != nil &&
+        (eng->mtp_kv_cap <= 16384u || eng->buf_idx_scores != nil)) {
+        return true;
+    }
+    @autoreleasepool {
+        bool rset_dirty = false;
+        auto mkbuf = [&](size_t bytes) -> id<MTLBuffer> {
+            return [eng->dev newBufferWithLength:std::max<size_t>(bytes, 256u) options:MTLResourceStorageModeShared];
+        };
+
+        if (!eng->buf_mtp_idx_k_raw) {
+            eng->buf_mtp_idx_k_raw = mkbuf((size_t)kIdxRawRingLen * 128u * sizeof(float));
+            if (!eng->buf_mtp_idx_k_raw) return false;
+            if (@available(macOS 15.0, *)) {
+                if (eng->residency_set) {
+                    [eng->residency_set addAllocation:eng->buf_mtp_idx_k_raw];
+                    rset_dirty = true;
+                }
+            }
+        }
+
+        if (req > eng->mtp_kv_cap) {
+            uint32_t new_cap = std::max<uint32_t>(eng->mtp_kv_cap ? eng->mtp_kv_cap : std::min<uint32_t>(eng->max_seq, kQwen4InitialKvCap), 256u);
+            while (new_cap < req && new_cap < eng->max_seq) {
+                uint64_t doubled = (uint64_t)new_cap * 2ULL;
+                new_cap = (doubled >= eng->max_seq) ? eng->max_seq : (uint32_t)doubled;
+            }
+            new_cap = (new_cap + 63u) & ~63u;
+            if (new_cap > eng->max_seq) new_cap = eng->max_seq;
+
+            id<MTLBuffer> new_k  = mkbuf((size_t)new_cap * 512u * sizeof(uint16_t));
+            id<MTLBuffer> new_v  = mkbuf((size_t)new_cap * 512u * sizeof(uint16_t));
+            id<MTLBuffer> new_ic = mkbuf((size_t)(new_cap / 4u) * 128u * sizeof(uint16_t));
+            if (!new_k || !new_v || !new_ic) {
+                fprintf(stderr, "[Qwen4] OOM growing MTP KV capacity %u -> %u tokens\n", eng->mtp_kv_cap, new_cap);
+                return false;
+            }
+
+            if (eng->mtp_kv_cap > 0u) {
+                uint32_t copy_pos = std::min<uint32_t>(eng->mtp_kv_cap, std::max<uint32_t>(eng->seq_pos + 16u, eng->mtp_pos + 16u));
+                size_t kv_bytes = (size_t)copy_pos * 512u * sizeof(uint16_t);
+                size_t ic_bytes = (size_t)(copy_pos / 4u) * 128u * sizeof(uint16_t);
+                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (eng->buf_mtp_k && kv_bytes > 0u) {
+                    [blit copyFromBuffer:eng->buf_mtp_k sourceOffset:0 toBuffer:new_k destinationOffset:0 size:kv_bytes];
+                }
+                if (eng->buf_mtp_v && kv_bytes > 0u) {
+                    [blit copyFromBuffer:eng->buf_mtp_v sourceOffset:0 toBuffer:new_v destinationOffset:0 size:kv_bytes];
+                }
+                if (eng->buf_mtp_idx_k_comp && ic_bytes > 0u) {
+                    [blit copyFromBuffer:eng->buf_mtp_idx_k_comp sourceOffset:0 toBuffer:new_ic destinationOffset:0 size:ic_bytes];
+                }
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+
+            if (@available(macOS 15.0, *)) {
+                if (eng->residency_set) {
+                    if (eng->buf_mtp_k)          [eng->residency_set removeAllocation:eng->buf_mtp_k];
+                    if (eng->buf_mtp_v)          [eng->residency_set removeAllocation:eng->buf_mtp_v];
+                    if (eng->buf_mtp_idx_k_comp) [eng->residency_set removeAllocation:eng->buf_mtp_idx_k_comp];
+                    [eng->residency_set addAllocation:new_k];
+                    [eng->residency_set addAllocation:new_v];
+                    [eng->residency_set addAllocation:new_ic];
+                    rset_dirty = true;
+                }
+            }
+            eng->buf_mtp_k          = new_k;
+            eng->buf_mtp_v          = new_v;
+            eng->buf_mtp_idx_k_comp = new_ic;
+            eng->mtp_kv_cap         = new_cap;
+        }
+
+        if (!qwen4_ensure_idx_scores_buf(eng, std::max<uint32_t>(eng->kv_cap, eng->mtp_kv_cap), rset_dirty)) {
+            return false;
+        }
+
+        if (@available(macOS 15.0, *)) {
+            if (rset_dirty && eng->residency_set) {
+                [eng->residency_set commit];
+                [eng->residency_set requestResidency];
+            }
+        }
+        return true;
+    }
+}
+
+static void encode_qsa_topk_dispatch(
+    Qwen4Engine* eng, id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> idx_comp, size_t idx_comp_off,
+    id<MTLBuffer> ctrl_buf,
+    uint32_t pos_start, uint32_t M
+) {
+    uint32_t max_complete_groups = (pos_start + M) >> 2;
+    if (max_complete_groups <= 4096u) {
+        // Fast single-TG in-threadgroup path (<= 16K context, zero regression!)
+        [enc setComputePipelineState:eng->pso_qsa_topk];
+        [enc setBuffer:eng->buf_idx_q offset:0 atIndex:0];
+        [enc setBuffer:idx_comp offset:idx_comp_off atIndex:1];
+        [enc setBuffer:eng->buf_topk_grp offset:0 atIndex:2];
+        [enc setBytes:&pos_start length:4 atIndex:3];
+        [enc setBytes:&M length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+        return;
+    }
+
+    // Exact full-1M 2-pass device-buffer Top-512 indexer (up to 262,144 groups = 1,048,576 tokens!)
+    size_t row_bytes = (size_t)max_complete_groups * sizeof(float);
+    uint32_t max_sub_m = (uint32_t)std::max<size_t>(1u, eng->idx_scores_cap_bytes / std::max<size_t>(row_bytes, 4u));
+    for (uint32_t t_off = 0u; t_off < M; ) {
+        uint32_t sub_M = std::min<uint32_t>(M - t_off, max_sub_m);
+        uint32_t stride_g = (pos_start + t_off + sub_M) >> 2;
+
+        [enc setComputePipelineState:eng->pso_qsa_score_long];
+        [enc setBuffer:eng->buf_idx_q offset:0 atIndex:0];
+        [enc setBuffer:idx_comp offset:idx_comp_off atIndex:1];
+        [enc setBuffer:eng->buf_idx_scores offset:0 atIndex:2];
+        [enc setBuffer:ctrl_buf offset:0 atIndex:3];
+        [enc setBytes:&pos_start length:4 atIndex:4];
+        [enc setBytes:&t_off length:4 atIndex:5];
+        [enc setBytes:&sub_M length:4 atIndex:6];
+        [enc setBytes:&stride_g length:4 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((stride_g + 7u) / 8u, (sub_M + 3u) / 4u, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_qsa_select_long];
+        [enc setBuffer:eng->buf_idx_scores offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_topk_grp offset:0 atIndex:1];
+        [enc setBuffer:ctrl_buf offset:0 atIndex:2];
+        [enc setBytes:&pos_start length:4 atIndex:3];
+        [enc setBytes:&t_off length:4 atIndex:4];
+        [enc setBytes:&sub_M length:4 atIndex:5];
+        [enc setBytes:&stride_g length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(sub_M, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(enc);
+
+        t_off += sub_M;
+    }
+}
+
 static void encode_full_attn_block(
     Qwen4Engine* eng, id<MTLComputeCommandEncoder> enc,
     const LayerRefs& L, id<MTLBuffer> H_buf,
@@ -883,14 +1179,7 @@ static void encode_full_attn_block(
     }
 
     if (need_sparse) {
-        [enc setComputePipelineState:eng->pso_qsa_topk];
-        [enc setBuffer:eng->buf_idx_q offset:0 atIndex:0];
-        [enc setBuffer:idx_comp offset:idx_comp_off atIndex:1];
-        [enc setBuffer:eng->buf_topk_grp offset:0 atIndex:2];
-        [enc setBytes:&pos_start length:4 atIndex:3];
-        [enc setBytes:&M length:4 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier(enc);
+        encode_qsa_topk_dispatch(eng, enc, idx_comp, idx_comp_off, eng->buf_zero_ctrl, pos_start, M);
     }
 
     if (M == 1 && pos_start >= 255u) {
@@ -1245,6 +1534,7 @@ static void forward_main_chunk(
     const uint8_t* chunk_vis_mask = nullptr,
     bool pos_thw_prepopulated = false
 ) {
+    if (!qwen4_ensure_kv_capacity(eng, pos_start + M)) return;
     int* tin = (int*)eng->buf_token_in.contents;
     int* hist = (int*)eng->buf_token_hist.contents;
     for (uint32_t t = 0; t < M; t++) {
@@ -1441,13 +1731,11 @@ static void forward_main_chunk(
             // out_proj + HC inject
             encode_out_proj_and_hc_inject(eng, enc, L.lin_out, eng->buf_core_out, eng->buf_H, M, 4096);
         } else {
-            size_t kv_off = (size_t)L.full_idx * eng->max_seq * 512u * sizeof(uint16_t);
-            size_t ir_off = (size_t)L.full_idx * eng->max_seq * 128u * sizeof(float);
-            size_t ic_off = (size_t)L.full_idx * (eng->max_seq / 4u) * 128u * sizeof(uint16_t);
+            int fl = L.full_idx;
             encode_full_attn_block(
                 eng, enc, L, eng->buf_H,
-                eng->buf_kv_k, kv_off, eng->buf_kv_v, kv_off,
-                eng->buf_idx_k_raw, ir_off, eng->buf_idx_k_comp, ic_off,
+                eng->buf_kv_k[fl], 0, eng->buf_kv_v[fl], 0,
+                eng->buf_idx_k_raw[fl], 0, eng->buf_idx_k_comp[fl], 0,
                 pos_start, M
             );
         }
@@ -1590,14 +1878,7 @@ static void encode_full_attn_block_m1_pipe(
 
     uint32_t M1 = 1u;
     if (need_sparse) {
-        [enc setComputePipelineState:eng->pso_qsa_topk];
-        [enc setBuffer:eng->buf_idx_q offset:0 atIndex:0];
-        [enc setBuffer:idx_comp offset:idx_comp_off atIndex:1];
-        [enc setBuffer:eng->buf_topk_grp offset:0 atIndex:2];
-        [enc setBytes:&pos length:4 atIndex:3];
-        [enc setBytes:&M1 length:4 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier(enc);
+        encode_qsa_topk_dispatch(eng, enc, idx_comp, idx_comp_off, eng->buf_decode_ctrl, pos, M1);
     }
 
     if (pos >= 255u) {
@@ -1751,13 +2032,11 @@ static id<MTLCommandBuffer> encode_decode_m1_pipelined_cb(
 
             encode_out_proj_and_hc_inject(eng, enc, L.lin_out, eng->buf_core_out, eng->buf_H, 1, 4096);
         } else {
-            size_t kv_off = (size_t)L.full_idx * eng->max_seq * 512u * sizeof(uint16_t);
-            size_t ir_off = (size_t)L.full_idx * eng->max_seq * 128u * sizeof(float);
-            size_t ic_off = (size_t)L.full_idx * (eng->max_seq / 4u) * 128u * sizeof(uint16_t);
+            int fl = L.full_idx;
             encode_full_attn_block_m1_pipe(
                 eng, enc, L, eng->buf_H,
-                eng->buf_kv_k, kv_off, eng->buf_kv_v, kv_off,
-                eng->buf_idx_k_raw, ir_off, eng->buf_idx_k_comp, ic_off,
+                eng->buf_kv_k[fl], 0, eng->buf_kv_v[fl], 0,
+                eng->buf_idx_k_raw[fl], 0, eng->buf_idx_k_comp[fl], 0,
                 pos
             );
         }
@@ -1895,6 +2174,8 @@ static void forward_mtp_step(
     int snap_idx = -1,
     float mtp_filter_temp = -1.0f
 ) {
+    if (!qwen4_ensure_mtp_kv_capacity(eng, pos_start + M)) return;
+    if (eng->use_mrope_active && !qwen4_ensure_kv_capacity(eng, pos_start + M)) return;
     int* tin = (int*)eng->buf_mtp_tok.contents;
     for (uint32_t t = 0; t < M; t++) tin[t] = tokens[t];
     if (eng->use_mrope_active) {
@@ -2252,7 +2533,11 @@ Qwen4Engine* qwen4_create_ex(
 
         auto* eng = new Qwen4Engine();
         eng->model_dir_str = model_dir ? std::string(model_dir) : std::string();
-        eng->max_seq = (uint32_t)((max_seq_len + 63) & ~63);
+        int req_seq = (max_seq_len > 0) ? max_seq_len : (int)kQwen4MaxContext;
+        req_seq = std::clamp(req_seq, 256, (int)kQwen4MaxContext);
+        eng->max_seq = (uint32_t)((req_seq + 63) & ~63);
+        if (eng->max_seq > kQwen4MaxContext) eng->max_seq = kQwen4MaxContext;
+        eng->kv_cap = std::min<uint32_t>(eng->max_seq, kQwen4InitialKvCap);
         eng->dev = MTLCreateSystemDefaultDevice();
         if (!eng->dev) { fprintf(stderr, "No Metal device!\n"); delete eng; return nullptr; }
         eng->queue = [eng->dev newCommandQueue];
@@ -2346,6 +2631,8 @@ Qwen4Engine* qwen4_create_ex(
         eng->pso_qsa_prep            = mkpso(@"qsa_prep_qkv_rope");
         eng->pso_qsa_comp            = mkpso(@"qsa_compress_idx_keys");
         eng->pso_qsa_topk            = mkpso(@"qsa_indexer_select_topk");
+        eng->pso_qsa_score_long      = mkpso(@"qsa_indexer_score_long");
+        eng->pso_qsa_select_long     = mkpso(@"qsa_indexer_select_long");
         eng->pso_qsa_attn            = mkpso(@"qsa_gqa_attention");
         eng->pso_qsa_splitkv         = mkpso(@"qsa_gqa_decode_splitkv");
         eng->pso_qsa_reduce          = mkpso(@"qsa_gqa_decode_reduce");
@@ -2520,9 +2807,9 @@ Qwen4Engine* qwen4_create_ex(
         auto mkbuf = [&](size_t bytes) {
             return [eng->dev newBufferWithLength:std::max<size_t>(bytes, 256) options:MTLResourceStorageModeShared];
         };
-        uint32_t MB = kMaxBatchPrefill, MS = eng->max_seq;
+        uint32_t MB = kMaxBatchPrefill, KC = eng->kv_cap;
 
-        eng->buf_token_hist   = mkbuf((MS + 64) * sizeof(int));
+        eng->buf_token_hist   = mkbuf((size_t)(KC + 64u) * sizeof(int));
         eng->buf_token_in     = mkbuf(MB * sizeof(int));
         eng->buf_dn_S         = mkbuf(30ULL * 32 * 128 * 128 * kDnStateBytes);
         eng->buf_dn_conv      = mkbuf(30ULL * 3 * 8192 * sizeof(float));
@@ -2532,18 +2819,18 @@ Qwen4Engine* qwen4_create_ex(
         eng->buf_ple_conv     = mkbuf(9ULL * 8192 * sizeof(float));
         eng->buf_ple_conv_bak = mkbuf((kMaxMtpK + 1) * 9ULL * 8192 * sizeof(float));
 
-        eng->buf_kv_k       = mkbuf(10ULL * MS * 512 * sizeof(uint16_t));
-        eng->buf_kv_v       = mkbuf(10ULL * MS * 512 * sizeof(uint16_t));
-        eng->buf_idx_k_raw  = mkbuf(10ULL * MS * 128 * sizeof(float));
-        eng->buf_idx_k_comp = mkbuf(10ULL * (MS / 4) * 128 * sizeof(uint16_t));
+        for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+            eng->buf_kv_k[l]       = mkbuf((size_t)KC * 512u * sizeof(uint16_t));
+            eng->buf_kv_v[l]       = mkbuf((size_t)KC * 512u * sizeof(uint16_t));
+            eng->buf_idx_k_raw[l]  = mkbuf((size_t)kIdxRawRingLen * 128u * sizeof(float));
+            eng->buf_idx_k_comp[l] = mkbuf((size_t)(KC / 4u) * 128u * sizeof(uint16_t));
+        }
         eng->buf_qsa_part_m = mkbuf(16ULL * 16 * sizeof(float));
         eng->buf_qsa_part_l = mkbuf(16ULL * 16 * sizeof(float));
         eng->buf_qsa_part_o = mkbuf(16ULL * 16 * 256 * sizeof(float));
 
-        eng->buf_mtp_k          = mkbuf((size_t)MS * 512 * sizeof(uint16_t));
-        eng->buf_mtp_v          = mkbuf((size_t)MS * 512 * sizeof(uint16_t));
-        eng->buf_mtp_idx_k_raw  = mkbuf((size_t)MS * 128 * sizeof(float));
-        eng->buf_mtp_idx_k_comp = mkbuf((size_t)(MS / 4) * 128 * sizeof(uint16_t));
+        // MTP KV buffers are lazily allocated on first mtp_k > 0 call (0 bytes when MTP is off!)
+        eng->mtp_kv_cap = 0;
 
         eng->buf_H          = mkbuf((size_t)MB * 8192 * sizeof(float));
         eng->buf_H_norm     = mkbuf((size_t)MB * 8192 * sizeof(uint16_t));
@@ -2597,7 +2884,7 @@ Qwen4Engine* qwen4_create_ex(
         eng->buf_samp_cand_i = mkbuf((size_t)(kMaxMtpK + 1) * 2048 * sizeof(int));
         eng->buf_mtp_meta    = mkbuf((size_t)(kMaxMtpK + 1) * sizeof(MtpFilterMetaHost));
         eng->buf_zero_ctrl   = mkbuf(sizeof(DecodeCtrlHost));
-        eng->buf_pos_thw     = mkbuf((size_t)MS * 4u * sizeof(uint32_t));
+        eng->buf_pos_thw     = mkbuf((size_t)KC * 4u * sizeof(uint32_t));
         eng->buf_vis_embeds  = mkbuf((size_t)MB * 2048u * sizeof(float));
         eng->buf_vis_mask    = mkbuf((size_t)MB);
         memset(eng->buf_decode_ctrl.contents, 0, eng->buf_decode_ctrl.length);
@@ -2612,7 +2899,7 @@ Qwen4Engine* qwen4_create_ex(
             report(0.94f, "Pinning weights & state into Metal Residency Set...");
             MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
             rdesc.label = @"Qwen4EngineResidency";
-            rdesc.initialCapacity = 64;
+            rdesc.initialCapacity = 128;
             NSError* rerr = nil;
             id<MTLResidencySet> rset = [eng->dev newResidencySetWithDescriptor:rdesc error:&rerr];
             if (rset) {
@@ -2622,9 +2909,7 @@ Qwen4Engine* qwen4_create_ex(
                     eng->buf_dn_S, eng->buf_dn_conv, eng->buf_dn_conv_alt,
                     eng->buf_dn_S_snap, eng->buf_dn_conv_snap,
                     eng->buf_ple_conv, eng->buf_ple_conv_bak,
-                    eng->buf_kv_k, eng->buf_kv_v, eng->buf_idx_k_raw, eng->buf_idx_k_comp,
                     eng->buf_qsa_part_m, eng->buf_qsa_part_l, eng->buf_qsa_part_o,
-                    eng->buf_mtp_k, eng->buf_mtp_v, eng->buf_mtp_idx_k_raw, eng->buf_mtp_idx_k_comp,
                     eng->buf_H, eng->buf_H_norm, eng->buf_hc_mid_f32, eng->buf_hc_mid,
                     eng->buf_mixed, eng->buf_inj_part, eng->buf_inj_w,
                     eng->buf_qkvz, eng->buf_ab, eng->buf_qkv_act, eng->buf_dn_raw_out,
@@ -2642,6 +2927,12 @@ Qwen4Engine* qwen4_create_ex(
                 };
                 for (id<MTLBuffer> b : all_bufs) {
                     if (b) [rset addAllocation:b];
+                }
+                for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+                    if (eng->buf_kv_k[l])       [rset addAllocation:eng->buf_kv_k[l]];
+                    if (eng->buf_kv_v[l])       [rset addAllocation:eng->buf_kv_v[l]];
+                    if (eng->buf_idx_k_raw[l])  [rset addAllocation:eng->buf_idx_k_raw[l]];
+                    if (eng->buf_idx_k_comp[l]) [rset addAllocation:eng->buf_idx_k_comp[l]];
                 }
                 [rset commit];
                 [rset requestResidency];
@@ -2705,10 +2996,14 @@ void qwen4_reset(Qwen4Engine* eng) {
 }
 
 const float* qwen4_prefill(Qwen4Engine* eng, const int* tokens, int n_tokens) {
+    if (!eng || !tokens || n_tokens <= 0 || eng->seq_pos >= eng->max_seq) return nullptr;
     @autoreleasepool {
+        int actual = std::min<int>(n_tokens, (int)(eng->max_seq - eng->seq_pos));
+        if (actual <= 0) return (const float*)eng->buf_logits.contents;
+        if (!qwen4_ensure_kv_capacity(eng, eng->seq_pos + (uint32_t)actual)) return nullptr;
         int off = 0;
-        while (off < n_tokens) {
-            uint32_t chunk = (uint32_t)std::min<int>(n_tokens - off, (int)kMaxBatchPrefill);
+        while (off < actual) {
+            uint32_t chunk = (uint32_t)std::min<int>(actual - off, (int)kMaxBatchPrefill);
             forward_main_chunk(eng, tokens + off, chunk, eng->seq_pos, false, false);
             eng->seq_pos += chunk;
             off += (int)chunk;
@@ -2718,7 +3013,9 @@ const float* qwen4_prefill(Qwen4Engine* eng, const int* tokens, int n_tokens) {
 }
 
 const float* qwen4_decode_one(Qwen4Engine* eng, int token_id) {
+    if (!eng || eng->seq_pos >= eng->max_seq) return nullptr;
     @autoreleasepool {
+        if (!qwen4_ensure_kv_capacity(eng, eng->seq_pos + 1u)) return nullptr;
         forward_main_chunk(eng, &token_id, 1, eng->seq_pos, false, false);
         eng->seq_pos += 1;
         return (const float*)eng->buf_logits.contents;
@@ -2783,26 +3080,41 @@ int qwen4_save_state(Qwen4Engine* eng, int slot) {
     copy_buf(st.ple_conv, eng->buf_ple_conv, eng->buf_ple_conv.length);
 
     size_t kv_used = (size_t)eng->seq_pos * 512u * sizeof(uint16_t);
-    size_t kv_str  = (size_t)eng->max_seq * 512u * sizeof(uint16_t);
-    st.kv_k.resize(10 * kv_used); st.kv_v.resize(10 * kv_used);
-    for (int l = 0; l < 10; l++) {
-        memcpy(st.kv_k.data() + l * kv_used, (uint8_t*)eng->buf_kv_k.contents + l * kv_str, kv_used);
-        memcpy(st.kv_v.data() + l * kv_used, (uint8_t*)eng->buf_kv_v.contents + l * kv_str, kv_used);
+    st.kv_k.resize(kNumFullAttnLayers * kv_used);
+    st.kv_v.resize(kNumFullAttnLayers * kv_used);
+    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+        if (kv_used > 0u) {
+            memcpy(st.kv_k.data() + (size_t)l * kv_used, eng->buf_kv_k[l].contents, kv_used);
+            memcpy(st.kv_v.data() + (size_t)l * kv_used, eng->buf_kv_v[l].contents, kv_used);
+        }
     }
-    size_t ir_used = (size_t)eng->seq_pos * 128u * sizeof(float);
-    size_t ir_str  = (size_t)eng->max_seq * 128u * sizeof(float);
-    st.idx_k_raw.resize(10 * ir_used);
-    for (int l = 0; l < 10; l++) memcpy(st.idx_k_raw.data() + l * ir_used, (uint8_t*)eng->buf_idx_k_raw.contents + l * ir_str, ir_used);
+    // Only the active partial 4-token uncompressed tail group in the 1024-slot ring buffer is ever needed!
+    // Saves 5.37 GB -> 20 KB per snapshot at 1M context!
+    size_t ir_slot_bytes = 128u * sizeof(float);
+    st.idx_k_raw.resize(kNumFullAttnLayers * 4u * ir_slot_bytes);
+    uint32_t tail_base = eng->seq_pos & ~3u;
+    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+        const uint8_t* src_ring = (const uint8_t*)eng->buf_idx_k_raw[l].contents;
+        for (uint32_t j = 0; j < 4u; j++) {
+            uint32_t rslot = (tail_base + j) & kIdxRawRingMask;
+            memcpy(st.idx_k_raw.data() + ((size_t)l * 4u + j) * ir_slot_bytes,
+                   src_ring + (size_t)rslot * ir_slot_bytes, ir_slot_bytes);
+        }
+    }
     size_t ic_used = (size_t)(eng->seq_pos / 4u) * 128u * sizeof(uint16_t);
-    size_t ic_str  = (size_t)(eng->max_seq / 4u) * 128u * sizeof(uint16_t);
-    st.idx_k_comp.resize(10 * ic_used);
-    for (int l = 0; l < 10; l++) memcpy(st.idx_k_comp.data() + l * ic_used, (uint8_t*)eng->buf_idx_k_comp.contents + l * ic_str, ic_used);
+    st.idx_k_comp.resize(kNumFullAttnLayers * ic_used);
+    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+        if (ic_used > 0u) {
+            memcpy(st.idx_k_comp.data() + (size_t)l * ic_used, eng->buf_idx_k_comp[l].contents, ic_used);
+        }
+    }
     return 0;
 }
 
 int qwen4_restore_state(Qwen4Engine* eng, int slot) {
     if (slot < 0 || slot >= kNumSavedSlots || !eng->saved_states[slot].valid) return -1;
     const SavedState& st = eng->saved_states[slot];
+    if (!qwen4_ensure_kv_capacity(eng, st.seq_pos)) return -1;
     eng->seq_pos = st.seq_pos;
     eng->mtp_pos = st.mtp_pos;
     eng->mrope_delta = st.mrope_delta;
@@ -2814,17 +3126,28 @@ int qwen4_restore_state(Qwen4Engine* eng, int slot) {
     memcpy(eng->buf_ple_conv.contents, st.ple_conv.data(), st.ple_conv.size());
 
     size_t kv_used = (size_t)eng->seq_pos * 512u * sizeof(uint16_t);
-    size_t kv_str  = (size_t)eng->max_seq * 512u * sizeof(uint16_t);
-    for (int l = 0; l < 10; l++) {
-        memcpy((uint8_t*)eng->buf_kv_k.contents + l * kv_str, st.kv_k.data() + l * kv_used, kv_used);
-        memcpy((uint8_t*)eng->buf_kv_v.contents + l * kv_str, st.kv_v.data() + l * kv_used, kv_used);
+    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+        if (kv_used > 0u) {
+            memcpy(eng->buf_kv_k[l].contents, st.kv_k.data() + (size_t)l * kv_used, kv_used);
+            memcpy(eng->buf_kv_v[l].contents, st.kv_v.data() + (size_t)l * kv_used, kv_used);
+        }
     }
-    size_t ir_used = (size_t)eng->seq_pos * 128u * sizeof(float);
-    size_t ir_str  = (size_t)eng->max_seq * 128u * sizeof(float);
-    for (int l = 0; l < 10; l++) memcpy((uint8_t*)eng->buf_idx_k_raw.contents + l * ir_str, st.idx_k_raw.data() + l * ir_used, ir_used);
+    size_t ir_slot_bytes = 128u * sizeof(float);
+    uint32_t tail_base = eng->seq_pos & ~3u;
+    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+        uint8_t* dst_ring = (uint8_t*)eng->buf_idx_k_raw[l].contents;
+        for (uint32_t j = 0; j < 4u; j++) {
+            uint32_t rslot = (tail_base + j) & kIdxRawRingMask;
+            memcpy(dst_ring + (size_t)rslot * ir_slot_bytes,
+                   st.idx_k_raw.data() + ((size_t)l * 4u + j) * ir_slot_bytes, ir_slot_bytes);
+        }
+    }
     size_t ic_used = (size_t)(eng->seq_pos / 4u) * 128u * sizeof(uint16_t);
-    size_t ic_str  = (size_t)(eng->max_seq / 4u) * 128u * sizeof(uint16_t);
-    for (int l = 0; l < 10; l++) memcpy((uint8_t*)eng->buf_idx_k_comp.contents + l * ic_str, st.idx_k_comp.data() + l * ic_used, ic_used);
+    for (uint32_t l = 0; l < kNumFullAttnLayers; l++) {
+        if (ic_used > 0u) {
+            memcpy(eng->buf_idx_k_comp[l].contents, st.idx_k_comp.data() + (size_t)l * ic_used, ic_used);
+        }
+    }
     return 0;
 }
 
@@ -2887,21 +3210,33 @@ int qwen4_generate(
 
         double t0 = now_sec();
         const float* logits = nullptr;
-        std::vector<float> prefill_H_all;
-        if (mtp_k > 0 && n_prompt > 0) {
-            eng->mtp_pos = eng->seq_pos;
-            prefill_H_all.resize((size_t)n_prompt * 8192u);
-            int off = 0;
-            while (off < n_prompt) {
-                uint32_t chunk = (uint32_t)std::min<int>(n_prompt - off, (int)kMaxBatchPrefill);
-                forward_main_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, false, false);
-                memcpy(prefill_H_all.data() + (size_t)off * 8192u, eng->buf_H.contents, (size_t)chunk * 8192u * sizeof(float));
-                eng->seq_pos += chunk;
-                off += (int)chunk;
+        int mtp_last_chunk_off = 0;
+        uint32_t mtp_last_chunk_len = 0;
+        if (n_prompt > 0 && eng->seq_pos < eng->max_seq) {
+            int actual = std::min<int>(n_prompt, (int)(eng->max_seq - eng->seq_pos));
+            if (!qwen4_ensure_kv_capacity(eng, eng->seq_pos + (uint32_t)actual)) return 0;
+            if (mtp_k > 0) {
+                if (!qwen4_ensure_mtp_kv_capacity(eng, eng->seq_pos + (uint32_t)actual + 1u)) return 0;
+                eng->mtp_pos = eng->seq_pos;
+                int off = 0;
+                while (off < actual) {
+                    uint32_t chunk = (uint32_t)std::min<int>(actual - off, (int)kMaxBatchPrefill);
+                    forward_main_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, false, false);
+                    eng->seq_pos += chunk;
+                    if (off + (int)chunk < actual) {
+                        // Zero-copy interleaved MTP prefill: avoids 32 GB prefill_H_all at 1M context!
+                        forward_mtp_step(eng, prompt_tokens + off + 1, eng->buf_H, 0, chunk,
+                                         eng->mtp_pos + 1u + (uint32_t)off, false);
+                    } else {
+                        mtp_last_chunk_off = off;
+                        mtp_last_chunk_len = chunk;
+                    }
+                    off += (int)chunk;
+                }
+                logits = (const float*)eng->buf_logits.contents;
+            } else {
+                logits = qwen4_prefill(eng, prompt_tokens, actual);
             }
-            logits = (const float*)eng->buf_logits.contents;
-        } else if (n_prompt > 0) {
-            logits = qwen4_prefill(eng, prompt_tokens, n_prompt);
         } else {
             logits = (const float*)eng->buf_logits.contents;
         }
@@ -2930,29 +3265,24 @@ int qwen4_generate(
                 if (is_stop(cur_tok)) break;
             }
         } else {
-            if (n_prompt > 0) {
-                std::vector<int> mtp_in(n_prompt);
-                for (int i = 0; i < n_prompt - 1; i++) mtp_in[i] = prompt_tokens[i + 1];
-                mtp_in[n_prompt - 1] = cur_tok;
-                int off = 0;
-                while (off < n_prompt) {
-                    uint32_t chunk = (uint32_t)std::min<int>(n_prompt - off, (int)kMaxBatchPrefill);
-                    memcpy(eng->buf_mtp_prev_H.contents, prefill_H_all.data() + (size_t)off * 8192u, (size_t)chunk * 8192u * sizeof(float));
-                    bool last_chunk = (off + (int)chunk == n_prompt);
-                    forward_mtp_step(eng, mtp_in.data() + off, eng->buf_mtp_prev_H, 0, chunk, eng->mtp_pos + 1 + (uint32_t)off, last_chunk);
-                    off += (int)chunk;
+            if (mtp_last_chunk_len > 0u) {
+                std::vector<int> mtp_in(mtp_last_chunk_len);
+                for (uint32_t i = 0; i + 1u < mtp_last_chunk_len; i++) {
+                    mtp_in[i] = prompt_tokens[mtp_last_chunk_off + (int)i + 1];
                 }
+                mtp_in[mtp_last_chunk_len - 1u] = cur_tok;
+                forward_mtp_step(eng, mtp_in.data(), eng->buf_H, 0, mtp_last_chunk_len,
+                                 eng->mtp_pos + 1u + (uint32_t)mtp_last_chunk_off, true);
                 eng->mtp_pos = eng->seq_pos;
             }
 
             SparseDist draft_probs[kMaxMtpK], target_probs;
             int draft_toks[kMaxMtpK], verify_in[kMaxMtpK + 1];
             std::vector<float> main_H_saved((kMaxMtpK + 1) * 8192u), last_mtp_H(8192u);
-            {
-                uint32_t last_chunk = (uint32_t)((n_prompt - 1) % kMaxBatchPrefill);
-                memcpy(last_mtp_H.data(), (const float*)eng->buf_mtp_H.contents + (size_t)last_chunk * 8192u, 8192u * sizeof(float));
+            if (mtp_last_chunk_len > 0u) {
+                memcpy(last_mtp_H.data(), (const float*)eng->buf_mtp_H.contents + (size_t)(mtp_last_chunk_len - 1u) * 8192u, 8192u * sizeof(float));
             }
-            bool have_first_draft_logits = true;
+            bool have_first_draft_logits = (mtp_last_chunk_len > 0u);
 
             while (n_gen < max_new_tokens && eng->seq_pos + (uint32_t)mtp_k + 2 < eng->max_seq) {
                 mtp_rounds++;
@@ -3086,12 +3416,23 @@ int qwen4_generate_stream_mm(
 
         double t0 = now_sec();
         const float* logits = nullptr;
-        std::vector<float> prefill_H_all;
         int actual_prompt = 0;
+        int mtp_last_chunk_off = 0;
+        uint32_t mtp_last_chunk_len = 0;
 
         if (n_prompt > 0 && eng->seq_pos < eng->max_seq) {
             actual_prompt = std::min<int>(n_prompt, (int)(eng->max_seq - eng->seq_pos - 1));
             if (actual_prompt < 0) actual_prompt = 0;
+        }
+        if (actual_prompt > 0) {
+            if (!qwen4_ensure_kv_capacity(eng, eng->seq_pos + (uint32_t)actual_prompt + 1u)) {
+                if (stats) memset(stats, 0, sizeof(*stats));
+                return 0;
+            }
+            if (mtp_k > 0 && !qwen4_ensure_mtp_kv_capacity(eng, eng->seq_pos + (uint32_t)actual_prompt + 1u)) {
+                if (stats) memset(stats, 0, sizeof(*stats));
+                return 0;
+            }
         }
 
         // Prepare exact 3D interleaved M-RoPE positions & vision span index map if multimodal
@@ -3194,14 +3535,20 @@ int qwen4_generate_stream_mm(
 
         if (mtp_k > 0 && actual_prompt > 0) {
             eng->mtp_pos = eng->seq_pos;
-            prefill_H_all.resize((size_t)actual_prompt * 8192u);
             int off = 0;
             while (off < actual_prompt) {
                 if (is_cancelled()) break;
                 uint32_t chunk = (uint32_t)std::min<int>(actual_prompt - off, (int)kMaxBatchPrefill);
                 run_prefill_chunk(off, chunk);
-                memcpy(prefill_H_all.data() + (size_t)off * 8192u, eng->buf_H.contents, (size_t)chunk * 8192u * sizeof(float));
                 eng->seq_pos += chunk;
+                if (off + (int)chunk < actual_prompt) {
+                    // Zero-copy interleaved MTP prefill (eliminates 32 GB prefill_H_all at 1M!)
+                    forward_mtp_step(eng, prompt_tokens + off + 1, eng->buf_H, 0, chunk,
+                                     eng->mtp_pos + 1u + (uint32_t)off, false, -1, -1.0f);
+                } else {
+                    mtp_last_chunk_off = off;
+                    mtp_last_chunk_len = chunk;
+                }
                 off += (int)chunk;
             }
             logits = (const float*)eng->buf_logits.contents;
@@ -3252,7 +3599,6 @@ int qwen4_generate_stream_mm(
             DecodeCtrlHost* ctrl = (DecodeCtrlHost*)eng->buf_decode_ctrl.contents;
             StepResultHost* sres = (StepResultHost*)eng->buf_step_res.contents;
             int* tin  = (int*)eng->buf_token_in.contents;
-            int* hist = (int*)eng->buf_token_hist.contents;
 
             ctrl->n_stop_ids = (uint32_t)std::min<int>(n_stop_ids, 8);
             for (uint32_t s = 0; s < ctrl->n_stop_ids; s++) ctrl->stop_ids[s] = stop_ids[s];
@@ -3268,6 +3614,11 @@ int qwen4_generate_stream_mm(
             int next_tok_seed = cur_tok;
 
             while (rem > 0 && !is_cancelled()) {
+                if (!qwen4_ensure_kv_capacity(eng, eng->seq_pos + 1u)) break;
+                int* hist = (int*)eng->buf_token_hist.contents;
+                int batch_rem = std::min<int>(rem, (int)(eng->kv_cap - eng->seq_pos));
+                if (batch_rem <= 0) break;
+
                 tin[0] = next_tok_seed;
                 hist[eng->seq_pos + 2u] = next_tok_seed;
                 ctrl->abort      = 0;
@@ -3280,13 +3631,13 @@ int qwen4_generate_stream_mm(
                 const uint32_t max_depth = 2u;
 
                 auto submit_next = [&]() {
-                    if ((int)submitted >= rem) return;
+                    if ((int)submitted >= batch_rem) return;
                     uint32_t idx = submitted++;
                     uint32_t pos = base_pos + idx;
                     uint32_t conv_parity = idx & 1u;
                     uint32_t slot = idx & 15u;
                     uint32_t lslot = idx & 1u;
-                    uint32_t is_last = ((int)submitted >= rem) ? 1u : 0u;
+                    uint32_t is_last = ((int)submitted >= batch_rem) ? 1u : 0u;
                     float rval = u01(rng);
                     id<MTLCommandBuffer> cb = encode_decode_m1_pipelined_cb(
                         eng, pos, conv_parity, slot, lslot, is_last,
@@ -3296,7 +3647,7 @@ int qwen4_generate_stream_mm(
                 };
 
                 // Prime pipeline to depth 2!
-                while (q.size() < max_depth && (int)submitted < rem) {
+                while (q.size() < max_depth && (int)submitted < batch_rem) {
                     submit_next();
                 }
 
@@ -3318,7 +3669,7 @@ int qwen4_generate_stream_mm(
                     if (res.status == 0) {
                         n_gen++;
                         if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
-                        if (!is_cancelled() && (int)submitted < rem) {
+                        if (!is_cancelled() && (int)submitted < batch_rem) {
                             submit_next();
                         }
                     } else if (res.status == 1) {
@@ -3338,7 +3689,14 @@ int qwen4_generate_stream_mm(
                         uint32_t executed = ctrl->step_count;
                         eng->seq_pos += executed;
                         if (executed & 1u) std::swap(eng->buf_dn_conv, eng->buf_dn_conv_alt);
-                        rem = 0;
+                        // If we stopped solely because we reached current dynamic kv_cap boundary, grow & seamlessly continue!
+                        if (!cancelled_now && !hit_stop && n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq) {
+                            next_tok_seed = res.token_id;
+                            rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                            need_restart = (rem > 0);
+                        } else {
+                            rem = 0;
+                        }
                         break;
                     } else {
                         // Rare CPU tail fallback (status == 2): drain trailing no-op CB, sync exact state, sample on CPU!
@@ -3391,30 +3749,24 @@ int qwen4_generate_stream_mm(
         } else {
             // Streaming MTP speculative decode (exact rejection sampling + GPU-filtered zero-CPU-scan!)
             float gpu_filt_t = (temperature > 1e-6f) ? temperature : 0.0f;
-            if (actual_prompt > 0) {
-                std::vector<int> mtp_in(actual_prompt);
-                for (int i = 0; i < actual_prompt - 1; i++) mtp_in[i] = prompt_tokens[i + 1];
-                mtp_in[actual_prompt - 1] = cur_tok;
-                int off = 0;
-                while (off < actual_prompt) {
-                    uint32_t chunk = (uint32_t)std::min<int>(actual_prompt - off, (int)kMaxBatchPrefill);
-                    memcpy(eng->buf_mtp_prev_H.contents, prefill_H_all.data() + (size_t)off * 8192u, (size_t)chunk * 8192u * sizeof(float));
-                    bool last_chunk = (off + (int)chunk == actual_prompt);
-                    forward_mtp_step(eng, mtp_in.data() + off, eng->buf_mtp_prev_H, 0, chunk,
-                                     eng->mtp_pos + 1 + (uint32_t)off, last_chunk, -1, last_chunk ? gpu_filt_t : -1.0f);
-                    off += (int)chunk;
+            if (mtp_last_chunk_len > 0u) {
+                std::vector<int> mtp_in(mtp_last_chunk_len);
+                for (uint32_t i = 0; i + 1u < mtp_last_chunk_len; i++) {
+                    mtp_in[i] = prompt_tokens[mtp_last_chunk_off + (int)i + 1];
                 }
+                mtp_in[mtp_last_chunk_len - 1u] = cur_tok;
+                forward_mtp_step(eng, mtp_in.data(), eng->buf_H, 0, mtp_last_chunk_len,
+                                 eng->mtp_pos + 1u + (uint32_t)mtp_last_chunk_off, true, -1, gpu_filt_t);
                 eng->mtp_pos = eng->seq_pos;
             }
 
             SparseDist draft_probs[kMaxMtpK], target_probs;
             int draft_toks[kMaxMtpK], verify_in[kMaxMtpK + 1];
             std::vector<float> last_mtp_H(8192u);
-            if (actual_prompt > 0) {
-                uint32_t last_chunk = (uint32_t)((actual_prompt - 1) % kMaxBatchPrefill);
-                memcpy(last_mtp_H.data(), (const float*)eng->buf_mtp_H.contents + (size_t)last_chunk * 8192u, 8192u * sizeof(float));
+            if (mtp_last_chunk_len > 0u) {
+                memcpy(last_mtp_H.data(), (const float*)eng->buf_mtp_H.contents + (size_t)(mtp_last_chunk_len - 1u) * 8192u, 8192u * sizeof(float));
             }
-            bool have_first_draft_logits = (actual_prompt > 0);
+            bool have_first_draft_logits = (mtp_last_chunk_len > 0u);
 
             while (n_gen < max_new_tokens && eng->seq_pos + (uint32_t)mtp_k + 2 < eng->max_seq && !is_cancelled()) {
                 mtp_rounds++;
@@ -3828,11 +4180,9 @@ void qwen4_profile_breakdown(Qwen4Engine* eng, int n_iters) {
         time_gpu("10x Full Attn (pos=100, SplitKV)", 164.0, ^(id<MTLComputeCommandEncoder> enc) {
             for (int i = 0; i < 40; i++) if (eng->layers[i].is_full_attn) {
                 const LayerRefs& L = eng->layers[i];
-                size_t kv_off = (size_t)L.full_idx * eng->max_seq * 512u * sizeof(uint16_t);
-                size_t ir_off = (size_t)L.full_idx * eng->max_seq * 128u * sizeof(float);
-                size_t ic_off = (size_t)L.full_idx * (eng->max_seq / 4u) * 128u * sizeof(uint16_t);
-                encode_full_attn_block(eng, enc, L, eng->buf_H, eng->buf_kv_k, kv_off, eng->buf_kv_v, kv_off,
-                                       eng->buf_idx_k_raw, ir_off, eng->buf_idx_k_comp, ic_off, 100, 1);
+                int fl = L.full_idx;
+                encode_full_attn_block(eng, enc, L, eng->buf_H, eng->buf_kv_k[fl], 0, eng->buf_kv_v[fl], 0,
+                                       eng->buf_idx_k_raw[fl], 0, eng->buf_idx_k_comp[fl], 0, 100, 1);
             }
         });
         time_gpu("  -> 10x attn_qkv_idx only", 113.5, ^(id<MTLComputeCommandEncoder> enc) {
@@ -3845,9 +4195,7 @@ void qwen4_profile_breakdown(Qwen4Engine* eng, int n_iters) {
             uint32_t pos = 100, M1 = 1;
             for (int i = 0; i < 40; i++) if (eng->layers[i].is_full_attn) {
                 const LayerRefs& L = eng->layers[i];
-                size_t kv_off = (size_t)L.full_idx * eng->max_seq * 512u * sizeof(uint16_t);
-                size_t ir_off = (size_t)L.full_idx * eng->max_seq * 128u * sizeof(float);
-                size_t ic_off = (size_t)L.full_idx * (eng->max_seq / 4u) * 128u * sizeof(uint16_t);
+                int fl = L.full_idx;
                 [enc setComputePipelineState:eng->pso_qsa_prep_m1_pipe];
                 [enc setBuffer:eng->buf_qkvz offset:0 atIndex:0];
                 [enc setBuffer:eng->buf_core offset:L.attn_q_norm.offset atIndex:1];
@@ -3856,11 +4204,11 @@ void qwen4_profile_breakdown(Qwen4Engine* eng, int n_iters) {
                 [enc setBuffer:eng->buf_core offset:L.attn_idx_k_norm.offset atIndex:4];
                 [enc setBuffer:eng->buf_q offset:0 atIndex:5];
                 [enc setBuffer:eng->buf_gate offset:0 atIndex:6];
-                [enc setBuffer:eng->buf_kv_k offset:kv_off atIndex:7];
-                [enc setBuffer:eng->buf_kv_v offset:kv_off atIndex:8];
+                [enc setBuffer:eng->buf_kv_k[fl] offset:0 atIndex:7];
+                [enc setBuffer:eng->buf_kv_v[fl] offset:0 atIndex:8];
                 [enc setBuffer:eng->buf_idx_q offset:0 atIndex:9];
-                [enc setBuffer:eng->buf_idx_k_raw offset:ir_off atIndex:10];
-                [enc setBuffer:eng->buf_idx_k_comp offset:ic_off atIndex:11];
+                [enc setBuffer:eng->buf_idx_k_raw[fl] offset:0 atIndex:10];
+                [enc setBuffer:eng->buf_idx_k_comp[fl] offset:0 atIndex:11];
                 int32_t rd0 = 0;
                 [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:12];
                 [enc setBytes:&pos length:4 atIndex:13];
@@ -3870,8 +4218,8 @@ void qwen4_profile_breakdown(Qwen4Engine* eng, int n_iters) {
                 [enc setComputePipelineState:eng->pso_qsa_attn];
                 [enc setBuffer:eng->buf_q offset:0 atIndex:0];
                 [enc setBuffer:eng->buf_gate offset:0 atIndex:1];
-                [enc setBuffer:eng->buf_kv_k offset:kv_off atIndex:2];
-                [enc setBuffer:eng->buf_kv_v offset:kv_off atIndex:3];
+                [enc setBuffer:eng->buf_kv_k[fl] offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_kv_v[fl] offset:0 atIndex:3];
                 [enc setBuffer:eng->buf_topk_grp offset:0 atIndex:4];
                 [enc setBuffer:eng->buf_core_out offset:0 atIndex:5];
                 [enc setBytes:&pos length:4 atIndex:6];
@@ -4115,11 +4463,9 @@ void qwen4_profile_detailed(Qwen4Engine* eng) {
         time_gpu_once("Prefill512: 10x Full Attn", 1, ^(id<MTLComputeCommandEncoder> enc) {
             for (int i = 0; i < 40; i++) if (eng->layers[i].is_full_attn) {
                 const LayerRefs& L = eng->layers[i];
-                size_t kv_off = (size_t)L.full_idx * eng->max_seq * 512u * sizeof(uint16_t);
-                size_t ir_off = (size_t)L.full_idx * eng->max_seq * 128u * sizeof(float);
-                size_t ic_off = (size_t)L.full_idx * (eng->max_seq / 4u) * 128u * sizeof(uint16_t);
-                encode_full_attn_block(eng, enc, L, eng->buf_H, eng->buf_kv_k, kv_off, eng->buf_kv_v, kv_off,
-                                       eng->buf_idx_k_raw, ir_off, eng->buf_idx_k_comp, ic_off, 0, M);
+                int fl = L.full_idx;
+                encode_full_attn_block(eng, enc, L, eng->buf_H, eng->buf_kv_k[fl], 0, eng->buf_kv_v[fl], 0,
+                                       eng->buf_idx_k_raw[fl], 0, eng->buf_idx_k_comp[fl], 0, 0, M);
             }
         });
         {
@@ -4187,7 +4533,8 @@ static void qwen4_be_get_default_info(LomModelInfo* out) {
                         LOM_CAP_STATE_SNAPSHOT | LOM_CAP_BENCHMARK;
     out->hidden_size             = (int32_t)kHidden;
     out->vocab_size              = (int32_t)kVocabSize;
-    out->max_context_default     = 16384;
+    out->max_context_default     = (int32_t)kQwen4MaxContext;
+    out->max_context_limit       = (int32_t)kQwen4MaxContext;
     out->vision_patch_size       = 16;
     out->active_bytes_per_tok_gb = 2.031;
 }

@@ -103,7 +103,7 @@ $(APP_MACOS)/$(APP_NAME): $(OBJ_FILES) $(SWIFT_SOURCES) app/Sources/Core/LomBrid
 	codesign --force --deep --sign - $(APP_DIR) >/dev/null 2>&1 || true
 	@echo "Built native app bundle: $(APP_DIR)"
 
-tests: $(BUILD_DIR)/test_lom_registry $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_tool_templates $(BUILD_DIR)/test_engine_accuracy $(BUILD_DIR)/bench_zero_overhead
+tests: $(BUILD_DIR)/test_lom_registry $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_tool_templates $(BUILD_DIR)/test_engine_accuracy $(BUILD_DIR)/test_long_context $(BUILD_DIR)/bench_zero_overhead
 
 $(BUILD_DIR)/test_lom_registry: app/Tests/test_lom_registry.mm $(ENGINE_OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
@@ -120,6 +120,10 @@ $(BUILD_DIR)/test_tool_templates: app/Tests/test_tool_templates.mm $(OBJ_DIR)/Lo
 $(BUILD_DIR)/test_engine_accuracy: app/Tests/test_engine_accuracy.mm $(ENGINE_OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(ENGINE_OBJ_FILES) -o $@
+
+$(BUILD_DIR)/test_long_context: app/Tests/test_long_context.mm $(ENGINE_OBJ_FILES) $(OBJ_DIR)/LomTokenizer.o
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(ENGINE_OBJ_FILES) $(OBJ_DIR)/LomTokenizer.o -o $@
 
 $(BUILD_DIR)/bench_zero_overhead: app/Tests/bench_zero_overhead.mm $(OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
