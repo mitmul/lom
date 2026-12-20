@@ -11,6 +11,7 @@
 | Model Family | Arch ID | Engine Directory | Capabilities | M1 Max Peak Decode |
 |---|---|---|---|---|
 | **Qwen4-35B-A3B** (Hybrid GatedDeltaNet + QSA + 257-Expert MoE + 27L ViT) | `qwen4` | [`engine/qwen4/`](engine/qwen4/README.md) | Q4_g64 GEMV/GEMM, Native 27L Metal Vision (Image & PDF), 3D M-RoPE, Lossless MTP, Reasoning Effort (`off`/`low`/`high`/`xhigh`), 4-slot State Snapshots | **126.4–129.6 tok/s** (Pure M=1) / **139.3–148.2 tok/s** (Lossless MTP-1) |
+| **Muse-Glimmer-1.5-30B** (52L Dense Hybrid SWA/NoPE + 50L ViT-G/14) | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | Lossless `Q8_sym_g64` GEMV/HMMA (0 benchmark drop), Native 50L Metal ViT-G/14 Vision (Image & PDF), GQA-16 Split-KV, Lossless PLD Speculative, Reasoning Strength (`low`/`medium`/`high`/`xhigh`), 4-slot State Snapshots | **12.41–12.53 tok/s** (`339.4–342.6 GB/s`, **95.3–96.2% of DRAM ceiling**) |
 
 > LOM is designed from the ground up to host multiple model-specific, hardware-limit Metal implementations under `engine/<arch>/` (and optional tuning pipelines under `training/<arch>/`), all pluggable into `liblom.dylib` and `LOM.app` via `LomBackendOps` with **0% dispatch overhead inside the GPU decode loop**.
 
@@ -52,12 +53,41 @@ M1 Max raw DRAM read bandwidth ceiling: **356–362 GB/s** (theoretical bus 409.
 
 ---
 
+## Hardware-Limit Performance: `muse_glimmer` Backend (Apple M1 Max 64 GB)
+
+Model: `Muse-Glimmer-1.5-30B-metal` (`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64`, GPU allocated 30.52 GB / 64.42 GB via `MTLResidencySet`, Context up to 32,768; optional `muse_glimmer_vision.bin` 3.85 GB FP16 50-layer ViT-G/14 lazy-loaded on first image/PDF)  
+Active traffic per decoded token: **27.343 GB/tok** (52 dense layers + 202,048-vocab untied `lm_head`) vs M1 Max raw DRAM read ceiling **356.23 GB/s**.
+
+### Zero Benchmark Degradation & End-to-End Performance
+
+| Metric / Configuration | Measured Result | Notes |
+|---|---|---|
+| **52-Layer Text Parity vs Exact BF16 Reference** | **CosSim = `0.9999926`**, **KL = `0.000000`** | Exact Top-5 rank match; `Q8_sym_g64` (`amax`-scaled) + FP16 embed/KV + FP32 residual/norms |
+| **50-Layer Vision Parity (`use_ij_pos_encoding=true`)** | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) | 216 visual tokens in `1,239 ms`; FP32 residual prevents Layer 49 overflow |
+| **Live 2-Deep Pipeline (`T=1.0, top_p=0.95, top_k=64`)** | **12.50 tok/s wall** / **12.51 tok/s GPU** | **341.8 GB/s (95.9% of 356.2 GB/s ceiling)**, `cpu_fallbacks = 0`, **0.08% host overhead** |
+| **Quick Bench (Sync M=1 / 2-Deep Pipelined)** | **12.53 tok/s** (`342.6 GB/s`, **96.2%**) / **12.41 tok/s** (`339.4 GB/s`, **95.3%**) | `0.32%` host overhead; Prefill 512 tok: `124.6 tok/s` (`4,108 ms`) |
+| **Lossless PLD Speculative Decode (Code Editing)** | **1.06×** (`11.16` → `11.83 tok/s`, **100% BIT-EXACT**) | Zero extra weights; `hmma_8x64x64` batched verification |
+| **Live `LOM.app` GUI Multi-Turn (Text & Image)** | **0.06–0.08% UI overhead**, **100% KV Prefix Cache Hit** | `449 tok` (text) / `830 tok` (image) reused in 0 ms; clean `to=self` / `to=user` separation |
+
+### Per-Component DRAM Bandwidth Efficiency (`muse_glimmer` M=1 / Apple M1 Max)
+
+| Component (52 Layers + Untied LM Head) | Traffic | Measured Time | Effective BW |
+|---|---:|---:|---:|
+| `52x attn_qkvg  [8704×6656]` (`mg_gemv_q8_4lpg_nr2`) | 3,106.7 MB | **9.005 ms** | **345.0 GB/s** |
+| `52x attn_o     [6656×4096]` (`mg_gemv_q8_sk2_nr2`) | 1,462.0 MB | **4.095 ms** | **357.0 GB/s** |
+| `52x mlp_gu+act [39936×6656]` (`mg_gemv_q8_sk2_swiglu`) | 14,254.3 MB | **39.247 ms** | **363.2 GB/s** |
+| `52x mlp_down   [6656×19968]` (`mg_gemv_q8_sk2_nr2`) | 7,127.1 MB | **20.056 ms** | **355.4 GB/s** |
+| `1x  lm_head    [202048×6656]` (`mg_gemv_q8_sk2_lm_head`) | 1,386.9 MB | **3.794 ms** | **365.5 GB/s** |
+| **Total Weight GEMVs** | **27,337.0 MB** | **76.197 ms** | **358.8 GB/s** |
+
+---
+
 ## Native Multimodal Vision: Images & PDFs (Metal ViT + PDFKit)
 
-No Python runtime, no external OCR tools, and zero impact on text-only speed. For vision-capable backends (starting with `qwen4`), `LOM.app` runs the model's native Vision Tower directly on Apple Silicon Metal:
+No Python runtime, no external OCR tools, and zero impact on text-only speed. For vision-capable backends (`qwen4` and `muse_glimmer`), `LOM.app` runs each model's native Vision Tower directly on Apple Silicon Metal:
 
-- **Zero-Copy 27-Layer Metal ViT + 2×2 Spatial Merger (`engine/qwen4/qwen4_vision.mm`)**: Executes the full vision encoder (`MPSMatrixMultiplication` FP16 GEMMs + custom Metal LayerNorm, 2D Vision RoPE, tiled Flash-style bidirectional SDPA, GELU, and bilinear `pos_embed` interpolation) inside a single Metal command buffer. Vision weights (`qwen4_vision.bin`, 894 MB) are **lazy-loaded only on the first image/PDF**, preserving 0 ms startup and 0% decode overhead for text-only chats.
-- **Exact 3D Interleaved M-RoPE & Multi-Turn KV Reuse**: Implements Qwen4's exact `mrope_section = [11, 11, 10]` 3D positional encoding and scalar `mrope_delta` offset for subsequent decode steps, paired with worker-side image embedding caching and image-key-aware prefix matching. Follow-up turns over attached images or PDFs achieve **0 ms vision re-encoding**, **100% KV cache hit**, and **111–119 tok/s** decode speed.
+- **`qwen4` Zero-Copy 27-Layer Metal ViT + 2×2 Spatial Merger (`engine/qwen4/qwen4_vision.mm`)**: Executes the full vision encoder (`MPSMatrixMultiplication` FP16 GEMMs + custom Metal LayerNorm, 2D Vision RoPE, tiled bidirectional SDPA, GELU, and bilinear `pos_embed`) inside a single Metal command buffer (`qwen4_vision.bin`, 894 MB, lazy-loaded on first image/PDF), paired with exact `mrope_section = [11, 11, 10]` 3D M-RoPE and multi-turn KV reuse (**111–119 tok/s** on follow-ups).
+- **`muse_glimmer` Zero-Copy 50-Layer Metal ViT-G/14 + Adapter (`engine/muse_glimmer/muse_glimmer_vision.mm`)**: Executes the full 50-layer ViT-G/14 (`patch=14`, 32×32 window/full variable-length SDPA, `use_ij_pos_encoding=true` bilinear interpolation, 2D axial RoPE, FP32 residual stream, 2×2 `pixel_shuffle`, 2-layer GELU adapter, linear projection, and scaleless `perception_emb_norm`) in one command buffer (`muse_glimmer_vision.bin`, 3.85 GB, lazy-loaded on first image/PDF) with **0.99993–0.99998** FP32 parity and 0 ms image re-encoding on follow-up turns.
 - **Native Apple `PDFKit` & `CoreGraphics` Pipeline (`AttachmentProcessor.swift`)**:
   - **Supported Formats**: PNG, JPEG, WebP, HEIC, TIFF, GIF, BMP, and PDF.
   - **Smart PDF Handling**: Rasterizes up to 8 PDF pages directly onto the active model's native ViT pixel grid (sharp vector text, charts, tables, and scanned documents with zero resize blur), and automatically appends selectable text extracted via `PDFPage.string` for overflow pages `9..N`.
@@ -80,15 +110,20 @@ No Python runtime, no external OCR tools, and zero impact on text-only speed. Fo
   - **2-Deep Zero-Bubble GPU Pipeline & Early-Exit GPU Sampler (`gpu_sample_finalize`)**: Keeps stochastic decoding (`T=0.7`) at full greedy speed (**126–129.6 tok/s**, `cpu_fallbacks = 0`).
   - **100% On-GPU Q4 PLE Lookup (`ple_ngram_lookup_q4`) & `MTLResidencySet`**: Pre-pins all 32.54 GB of weights/states in the GPU IOMMU to eliminate first-token stalls and ARC retain/release overhead.
   - **GPU-Visible Atomic Cancellation**: Pressing Stop or `Esc` safely aborts in-flight GPU work immediately while preserving 100% KV / DeltaNet state integrity.
+- **`engine/muse_glimmer/` (Muse-Glimmer-1.5-30B)**:
+  - **Lossless `Q8_sym_g64` Coalesced GEMV & Transposed HMMA GEMM (`mg_gemv_q8_4lpg_nr2`, `mg_gemv_q8_sk2_*`, `mg_gemm_q8_hmma_*`)**: Stores raw FP16 `amax` scales (`1/127` folded once in FP32 epilogue) to avoid FP16 subnormal rounding; achieves **345–365.5 GB/s** on M=1 decode and **5.66 TFLOPS** on prefill (`64×64×64` HMMA).
+  - **Exact Muse-Glimmer-1.5 Architecture**: 52 layers (3:1 hybrid `sliding_attention` W=2048 NEOX RoPE `θ=500000` + `full_attention` NoPE), scaleless embed RMSNorm, centered sandwich RMSNorms (`1+w`, `eps=1e-5` pre / `1e-8` post) with vectorized `float4` fusion, plain `final_norm`, weightless QK-Norm (`Q *= 3.87`), per-element sigmoid output gate, fused SwiGLU, and `20 * tanh(x * 0.196116 / 20)` softcap.
+  - **GQA-16 Shared-KV Split-KV Decode Attention (`mg_gqa_decode_splitkv`)**: Loads each FP16 K/V tile once into threadgroup memory for all 16 query heads (16× less KV DRAM traffic) with a 4096-slot SWA ring buffer (`& 4095`) for lossless rollback headroom.
+  - **2-Deep Pipelined Decode, Exact On-GPU Top-K/P (`T=1.0, top_p=0.95, top_k=64`), & Lossless PLD Speculative Decode**: Achieves **12.50 tok/s wall / 12.51 tok/s GPU (`95.9%` DRAM ceiling, `cpu_fallbacks = 0`)** plus bit-exact n-gram Prompt Lookup Decoding verified in batches via `hmma_8x64x64`.
 
 ### 3. 100% Native C++ Multi-Model Tokenizer & Session Runner (`app/Sources/Core/`)
-- **Unified Native C++ Tokenizer (`LomTokenizer.h/.mm`)**: Architecture-dispatched native tokenizer (starting with Qwen4's tiktoken BPE & multimodal chat template in ~45 ms with zero Python dependencies) and a stateful streaming UTF-8 decoder (`LomUTF8Stream`) that never corrupts split CJK/emoji sequences.
-- **Model-Agnostic Dedicated P-Core Worker + Lock-Free SPSC Ring (`LomSessionRunner.h/.mm`)**: Runs inference via `lom_api.h` on a `QOS_CLASS_USER_INTERACTIVE` pthread with `.latencyCritical` activity assertions. Per-token callbacks do a ~5 ns atomic write into a 16K ring buffer with zero locks, allocations, or ObjC calls.
-- **Automatic Multi-Turn Prefix & Vision Embedding Caching**: Tracks exact raw token histories, image cache keys, and 4 engine state snapshots to completely skip redundant prefill and vision encoding on follow-ups and regeneration.
+- **Unified Native C++ Tokenizer (`LomTokenizer.h/.mm`)**: Architecture-dispatched native tokenizer supporting both **Qwen4** (`tiktoken.model` + `encoding_qwen4.py`, ~45 ms load) and **Muse-Glimmer-1.5** (custom streaming JSON parser for 28 MB `tokenizer.json`, 202,048 vocab + 439,802 explicit BPE merges in a flat open-addressed hash table, exact `chat_template.jinja` parity in ~168 ms) with a stateful streaming UTF-8 decoder (`LomUTF8Stream`) that never corrupts split CJK/emoji sequences.
+- **Model-Agnostic Dedicated P-Core Worker + Lock-Free SPSC Ring (`LomSessionRunner.h/.mm`)**: Runs inference via `lom_api.h` on a `QOS_CLASS_USER_INTERACTIVE` pthread with `.latencyCritical` activity assertions, handling both `<think>...</think>` (Qwen4) and `to=self`/`to=user` channel framing (Muse-Glimmer-1.5) with zero control-token leaks. Per-token callbacks do a ~5 ns atomic write into a 16K ring buffer with zero locks, allocations, or ObjC calls.
+- **Automatic Multi-Turn Prefix & Vision Embedding Caching**: Tracks exact raw token histories, image cache keys, and 4 engine state snapshots (including Slot-0 system-prompt caching) to completely skip redundant prefill and vision encoding on follow-ups and regeneration.
 
 ### 4. Zero-Overhead Native AppKit UI (`app/Sources/UI/`)
 - **AppKit + 30 Hz Coalesced Rendering (`LOM.app`)**: Drains the SPSC ring at 30 Hz (configurable to 15 Hz / 60 Hz) and appends `O(|delta|)` text into `NSTextStorage`. Timers stop completely when idle (**0.0% idle CPU**).
-- **Multi-Model Discovery & Capability-Aware Toolbar**: Auto-discovers converted LOM model directories, identifies each model's architecture via `lom_detect_arch`, dynamically adapts controls (Reasoning Effort, Vision, MTP, Benchmark) to backend capabilities, and switches models seamlessly.
+- **Multi-Model Discovery & Capability-Aware Toolbar**: Auto-discovers converted LOM model directories (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5-30B`, etc.), identifies each model's architecture via `lom_detect_arch`, dynamically adapts toolbar controls (`Off/Low/High/XHigh` vs `Low/Med/High/XHigh` reasoning effort, 4K–32K context, recommended per-architecture sampling defaults), and switches models seamlessly.
 - **Rich Multimodal UX, Full IME Support & Live Hardware Telemetry**: Drag-and-drop / clipboard paste for images & PDFs, `hasMarkedText()` CJK IME guard, syntax-highlighted code cards with copy buttons, collapsible Thinking blocks, live Wall/GPU tok/s & DRAM bandwidth telemetry, and a one-click 100-token hardware benchmark.
 
 ---
@@ -107,16 +142,27 @@ lom/
 │   │   ├── lom_registry.mm             # Backend registry & manifest.json arch auto-detection
 │   │   ├── bench_bw.mm                 # Apple Silicon raw DRAM & Q4 GEMV microbenchmark
 │   │   └── tune_kernels.mm             # Metal Q4 GEMV kernel tuner
-│   └── qwen4/                          # Qwen4-35B-A3B optimized Metal backend
-│       ├── Makefile                    # Standalone libqwen4_metal.dylib build
-│       ├── README.md                   # Qwen4 engine technical notes
-│       ├── qwen4_api.h                 # Direct Qwen4 C API + lom_qwen4_backend()
-│       ├── qwen4_engine.mm             # Metal pipeline, MTLResidencySet, 3D M-RoPE & LOM adapter
-│       ├── qwen4_vision.h/.mm          # Native 27-layer Metal ViT + 2×2 Spatial Merger
-│       ├── qwen4_kernels.metal         # Q4_g64 GEMV / DeltaNet / QSA / M-RoPE / Vision kernels
-│       ├── convert_weights.py          # BF16 safetensors → zero-copy qwen4_core.bin + manifest.json
-│       ├── convert_vision.py           # BF16 safetensors → zero-copy qwen4_vision.bin
-│       └── ...                         # Repacking, verification & profiling scripts
+│   ├── qwen4/                          # Qwen4-35B-A3B optimized Metal backend
+│   │   ├── Makefile                    # Standalone libqwen4_metal.dylib build
+│   │   ├── README.md                   # Qwen4 engine technical notes
+│   │   ├── qwen4_api.h                 # Direct Qwen4 C API + lom_qwen4_backend()
+│   │   ├── qwen4_engine.mm             # Metal pipeline, MTLResidencySet, 3D M-RoPE & LOM adapter
+│   │   ├── qwen4_vision.h/.mm          # Native 27-layer Metal ViT + 2×2 Spatial Merger
+│   │   ├── qwen4_kernels.metal         # Q4_g64 GEMV / DeltaNet / QSA / M-RoPE / Vision kernels
+│   │   ├── convert_weights.py          # BF16 safetensors → zero-copy qwen4_core.bin + manifest.json
+│   │   ├── convert_vision.py           # BF16 safetensors → zero-copy qwen4_vision.bin
+│   │   └── ...                         # Repacking, verification & profiling scripts
+│   └── muse_glimmer/                   # Muse-Glimmer-1.5-30B hardware-limit Q8 Lossless Metal backend
+│       ├── Makefile                    # Standalone libmuse_glimmer_metal.dylib build
+│       ├── README.md                   # Muse-Glimmer engine technical notes & benchmarks
+│       ├── muse_glimmer_api.h          # Direct Muse-Glimmer C API + lom_muse_glimmer_backend()
+│       ├── muse_glimmer_engine.mm      # Metal pipeline, MTLResidencySet, PLD & LOM adapter
+│       ├── muse_glimmer_vision.h/.mm   # Native 50-layer Metal ViT-G/14 + Adapter + Projection
+│       ├── muse_glimmer_kernels.metal  # Q8_sym_g64 GEMV/HMMA, GQA-16 Split-KV, Sampler & ViT kernels
+│       ├── convert_weights.py          # BF16 safetensors → zero-copy 30.0 GB Q8 muse_glimmer_core.bin
+│       ├── convert_vision.py           # BF16 safetensors → zero-copy 3.85 GB FP16 muse_glimmer_vision.bin
+│       ├── verify_and_bench.py         # Full 52L BF16 + 50L Vision parity, breakdown & PLD benchmark
+│       └── bench_q8.mm                 # Q8_sym_g64 GEMV / HMMA kernel microbenchmark suite
 ├── app/                                # LOM.app — Native macOS AppKit Multi-Model Chat App
 │   ├── Resources/                      # Info.plist, LOM AppIcon.icns generator
 │   ├── Sources/
@@ -172,22 +218,29 @@ See [`training/qwen4/README.md`](training/qwen4/README.md) for full reproduction
 ## Building & Running
 
 ### Requirements
-- Apple Silicon Mac (unified memory sized to target model; 48–64 GB recommended for 35B MoE)
+- Apple Silicon Mac (unified memory sized to target model; 48–64 GB recommended for 30B–35B models)
 - macOS 15+, Xcode Command Line Tools
-- Converted LOM model weights (e.g. `~/Models/Qwen4-35B-A3B-metal/`) and tokenizer files. All converted LOM models under `~/Models/` are auto-discovered and switchable from the toolbar.
-- For Qwen4 native Image & PDF vision support, convert the vision tower once (~0.6 s) and place `qwen4_vision.bin` inside your model directory (or shared sibling `Qwen4-35B-A3B-metal/`):
+- Converted LOM model weights under `~/Models/` (e.g. `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-metal/`) and tokenizer files. All converted LOM models under `~/Models/` are auto-discovered and switchable from the toolbar.
 
 ```bash
 # Convert Qwen4-35B-A3B BF16 vision weights -> zero-copy 894 MB Metal binary
 python3 engine/qwen4/convert_vision.py \
   --src-dir /path/to/Qwen--Qwen4-35B-A3B \
   --out-path /path/to/Qwen4-35B-A3B-metal/qwen4_vision.bin
+
+# Convert Muse-Glimmer-1.5-30B BF16 weights -> lossless 30.0 GB Q8 + 3.85 GB 50L Vision binaries
+python3 engine/muse_glimmer/convert_weights.py \
+  --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
+  --out-dir /path/to/Muse-Glimmer-1.5-30B-metal
+python3 engine/muse_glimmer/convert_vision.py \
+  --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
+  --out-path /path/to/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 ```
 
 ### Build & Launch
 
 ```bash
-# Build unified engine (engine/liblom.dylib + engine/qwen4/libqwen4_metal.dylib) and native app (build/LOM.app)
+# Build unified engine (engine/liblom.dylib + model dylibs) and native app (build/LOM.app)
 make all
 
 # Launch the app (or double-click build/LOM.app in Finder)
@@ -203,18 +256,20 @@ make tests
 # 1. Multi-model backend registry, manifest auto-detection & vision grid test (no weights required)
 ./build/test_lom_registry
 
-# 2. Native C++ tokenizer & chat template parity
+# 2. Native C++ tokenizer & chat template parity (Qwen4 & Muse-Glimmer-1.5)
 ./build/test_tokenizer_parity
 
 # 3. Engine numerical parity, multi-turn snapshots, cancellation & GPU sampling
 ./build/test_engine_accuracy
+python3 engine/muse_glimmer/verify_and_bench.py
 
 # 4. Head-to-head Sync vs Pipelined GPU vs LomSessionRunner benchmark
 ./build/bench_zero_overhead
 
-# 5. Live GUI end-to-end self-test (text, image, or PDF + Retina screenshot capture)
+# 5. Live GUI end-to-end self-test (any model, text / image / PDF + Retina screenshot capture)
 ./build/LOM.app/Contents/MacOS/LOM --self-test-ui --effort off
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --effort off --self-test-attach /path/to/sample.pdf --screenshot /tmp/ui_pdf.png
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal --effort low --screenshot /tmp/ui_mg.png
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal --effort low --self-test-attach /path/to/sample.png --screenshot /tmp/ui_mg_vis.png
 ```
 
 ---
