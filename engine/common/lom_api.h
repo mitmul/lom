@@ -31,6 +31,7 @@ typedef struct {
     int32_t  hidden_size;             // Model hidden dimension (also vision embedding dim)
     int32_t  vocab_size;              // Vocabulary size
     int32_t  max_context_default;     // Default context window length
+    int32_t  max_context_limit;       // Official maximum native context length supported by the model
     int32_t  vision_patch_size;       // Vision patch stride in pixels (0 if no vision)
     double   active_bytes_per_tok_gb; // Active weight/state traffic per decoded token (GB)
 } LomModelInfo;

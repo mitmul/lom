@@ -362,6 +362,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         workspaceBtn.sizeToFit()
     }
 
+    private static func fmtTok(_ n: Int32) -> String {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        return nf.string(from: NSNumber(value: n)) ?? "\(n)"
+    }
+
     private func updateHarnessUIState() {
         rebuildHarnessMenu()
         updateWorkspaceButton()
@@ -820,7 +826,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         updateTelemetryPill(tel)
         let cancelTag = cancelled ? " · Stopped" : ""
         let toolsTag = activeToolActivities.isEmpty ? "" : " · \(activeToolActivities.count) tool\(activeToolActivities.count == 1 ? "" : "s")"
-        chatVC.setGenerating(false, kvHint: "\(harness.displayName)\(toolsTag) · KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens\(cancelTag)")
+        chatVC.setGenerating(false, kvHint: "\(harness.displayName)\(toolsTag) · KV Cache: \(Self.fmtTok(tel.seq_pos)) / \(Self.fmtTok(tel.max_seq)) tokens\(cancelTag)")
         refreshSidebar()
 
         if selfTestMode {
@@ -1120,9 +1126,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
             let visTag = (tel.vision_available != 0) ? " · Native Vision" : ""
             let qTag = quantDesc.isEmpty ? "Metal" : quantDesc
-            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · %@%@ · %dK Ctx",
+            let ctxTag = (tel.max_seq >= 1_048_576) ? "1M Ctx" : "\(Int(tel.max_seq / 1024))K Ctx"
+            let hwLine = String(format: "%@ · %.1f / %.0f GB Unified Memory · %@%@ · %@",
                                 devName.isEmpty ? "Apple Silicon" : devName,
-                                tel.gpu_alloc_gb, tel.gpu_max_gb, qTag, visTag, Int(tel.max_seq / 1024))
+                                tel.gpu_alloc_gb, tel.gpu_max_gb, qTag, visTag, ctxTag)
             let harnessSuffix = settings.selectedHarness == .direct ? "" : " × \(settings.selectedHarness.displayName)"
             let subtitle: String
             if !modelName.isEmpty {
@@ -1134,7 +1141,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             updateHarnessUIState()
             sidebarVC.updateHardwareCaption("\(devName.isEmpty ? "Apple Silicon" : devName) · \(String(format: "%.1f GB", tel.gpu_alloc_gb))")
             updateTelemetryPill(tel)
-            chatVC.updateFooterHint("KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens · Ready")
+            chatVC.updateFooterHint("KV Cache: \(Self.fmtTok(tel.seq_pos)) / \(Self.fmtTok(tel.max_seq)) tokens · Ready")
             if telemetryPopover?.isShown != true {
                 statusTimer?.cancel(); statusTimer = nil
             }
@@ -1261,7 +1268,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         activeAssistantMsgId = nil
         updateTelemetryPill(tel)
         let cancelTag = cancelled ? " · Stopped" : ""
-        chatVC.setGenerating(false, kvHint: "KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens\(cancelTag)")
+        chatVC.setGenerating(false, kvHint: "KV Cache: \(Self.fmtTok(tel.seq_pos)) / \(Self.fmtTok(tel.max_seq)) tokens\(cancelTag)")
         refreshSidebar()
 
         if selfTestMode {
@@ -1403,7 +1410,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         chatVC.setEngineReady(tel.state == LOM_RUNNER_READY.rawValue, hardwareLine: "", modelSubtitle: sub)
 
         if chosen == .direct {
-            chatVC.updateFooterHint("KV Cache: \(tel.seq_pos) / \(tel.max_seq) tokens · Direct Chat")
+            chatVC.updateFooterHint("KV Cache: \(Self.fmtTok(tel.seq_pos)) / \(Self.fmtTok(tel.max_seq)) tokens · Direct Chat")
         } else {
             let folderName = (settings.workspacePath as NSString).lastPathComponent
             chatVC.updateFooterHint("\(chosen.displayName) × \(modelName) · Workspace: \(folderName)")
