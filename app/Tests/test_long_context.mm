@@ -615,8 +615,16 @@ static int test_live_muse_glimmer_1m(const char* model_dir) {
     }
     std::string final_body = haystack;
     for (int r = 0; r < best_rep; r++) final_body += filler;
-    final_body += question;
-    std::vector<int> prompt_ids = build_prompt_ids(final_body);
+    // Fine-pad with single-token words so prompt lands tightly in [16375, 16381] (< 16,384)
+    // guaranteeing even concise passkey replies (~15 tok) cross the 16,384 -> 32,768 growth boundary!
+    std::vector<int> prompt_ids = build_prompt_ids(final_body + question);
+    while ((int)prompt_ids.size() < 16376) {
+        std::string cand = final_body + " note";
+        auto cand_ids = build_prompt_ids(cand + question);
+        if ((int)cand_ids.size() >= 16382) break;
+        final_body = std::move(cand);
+        prompt_ids = std::move(cand_ids);
+    }
     int n_prompt = (int)prompt_ids.size();
     assert(n_prompt > 16300 && n_prompt < 16384);
     printf("  Built real Needle-in-a-Haystack prompt: %d tokens (< 16,384 -> stream will cross dynamic KV growth!)\n", n_prompt);

@@ -550,10 +550,14 @@ enum ModelDiscovery {
                 continue
             }
 
-            // Sum weight file sizes listed in manifest.json (works across any LOM architecture!)
+            // Sum weight file sizes & read optional model_name / quant_scheme from manifest.json
             var totalBytes: UInt64 = 0
+            var manifestModelName: String? = nil
+            var manifestQuantScheme: String? = nil
             if let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let mn = json["model_name"] as? String, !mn.isEmpty { manifestModelName = mn }
+                if let qs = json["quant_scheme"] as? String, !qs.isEmpty { manifestQuantScheme = qs }
                 let fileKeys = ["core_file", "weights_file", "ple_q4_file", "ple_file"]
                 var counted = Set<String>()
                 for key in fileKeys {
@@ -568,7 +572,7 @@ enum ModelDiscovery {
                 }
             }
             let totalGB = Double(totalBytes) / 1e9
-            let isTuned = entry.localizedCaseInsensitiveContains("tuned")
+            let isTuned = entry.localizedCaseInsensitiveContains("tuned") || entry.localizedCaseInsensitiveContains("abliterated")
             let hasVision = arch.withCString { aPtr in
                 fullPath.withCString { pPtr in
                     lom_probe_vision_available(aPtr, pPtr) != 0
@@ -576,6 +580,14 @@ enum ModelDiscovery {
             }
             let info = archInfo(for: arch)
             let archDisplay = info.map { lomCString($0.display_name) } ?? arch
+
+            let quantTag: String? = {
+                guard let qs = manifestQuantScheme?.lowercased() else { return nil }
+                if qs.contains("q4") && qs.contains("q8") { return "Q4/Q8 Mixed" }
+                if qs.contains("q4") { return "Q4 Ultra-Fast" }
+                if qs.contains("q8") { return "Q8 Lossless" }
+                return manifestQuantScheme
+            }()
 
             let friendlyName: String
             if entry == "Qwen4-35B-A3B-metal" {
@@ -586,6 +598,14 @@ enum ModelDiscovery {
                 friendlyName = "Qwen4-35B-A3B (Tuned v4 Q4)"
             } else if entry == "Muse-Glimmer-1.5-30B-metal" {
                 friendlyName = "Muse-Glimmer-1.5-30B (Q8 Lossless)"
+            } else if entry == "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4" {
+                friendlyName = "Muse-Glimmer-1.5-30B CHiPS-Abliterated (Q4)"
+            } else if entry == "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal" {
+                friendlyName = "Muse-Glimmer-1.5-30B CHiPS-Abliterated (Q8)"
+            } else if let mn = manifestModelName, let qt = quantTag {
+                friendlyName = "\(mn) (\(qt))"
+            } else if let mn = manifestModelName {
+                friendlyName = mn
             } else {
                 friendlyName = entry
             }

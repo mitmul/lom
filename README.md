@@ -11,7 +11,7 @@
 | Model Family | Arch ID | Engine Directory | Official Max Context | Capabilities | M1 Max Peak Decode |
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** (Hybrid GatedDeltaNet + QSA + 257-Expert MoE + 27L ViT) | `qwen4` | [`engine/qwen4/`](engine/qwen4/README.md) | **1,048,576 (1M)** (dynamic 16K→1M KV, Q64 RoPE, 262K-group QSA) | Q4_g64 GEMV/GEMM, Native 27L Metal Vision (Image & PDF), 3D M-RoPE, Lossless MTP, XML Tool Calling, Reasoning Effort (`off`/`low`/`high`/`xhigh`), 4-slot State Snapshots | **126.4–129.6 tok/s** (Pure M=1) / **139.3–148.2 tok/s** (Lossless MTP-1) |
-| **Muse-Glimmer-1.5-30B** (52L Dense Hybrid SWA/NoPE + 50L ViT-G/14) | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | **1,048,576 (1M)** (dynamic 16K→1M KV, Q64 RoPE, 128-split Split-KV) | Lossless `Q8_sym_g64` GEMV/HMMA (0 benchmark drop), Native 50L Metal ViT-G/14 Vision (Image & PDF), GQA-16 Split-KV, Lossless PLD Speculative, ATEM Tool Calling, Reasoning Strength (`low`/`medium`/`high`/`xhigh`), 4-slot State Snapshots | **12.41–12.53 tok/s** (`339.4–342.6 GB/s`, **95.3–96.2% of DRAM ceiling**) |
+| **Muse-Glimmer-1.5-30B** & **CHiPS-Abliterated** (52L Dense Hybrid SWA/NoPE + 50L ViT-G/14) | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | **1,048,576 (1M)** (dynamic 16K→1M KV, Q64 RoPE, 128-split Split-KV) | Ultra-Fast `Q4_g64_span` (17.6 GB) & Lossless `Q8_sym_g64` (30.0 GB) GEMV/HMMA, Direct HF Safetensors & GGUF Conversion, Native 50L Metal ViT-G/14 Vision (Image & PDF), GQA-16 Split-KV + Short-Ctx Fast Path, Lossless PLD Speculative, ATEM Tool Calling, Reasoning Strength (`low`/`medium`/`high`/`xhigh`), 4-slot State Snapshots | **22.30–22.43 tok/s** (`Q4_g64`, `332.6 GB/s`, **93.4% ceiling**) / **12.41–12.53 tok/s** (`Q8_sym_g64`, `339.4–342.6 GB/s`, **95.3–96.2% ceiling**) |
 
 > LOM is designed from the ground up to host multiple model-specific, hardware-limit Metal implementations under `engine/<arch>/` (and optional tuning pipelines under `training/<arch>/`), all pluggable into `liblom.dylib` and `LOM.app` via `LomBackendOps` with **0% dispatch overhead inside the GPU decode loop**.
 
@@ -55,32 +55,35 @@ M1 Max raw DRAM read bandwidth ceiling: **356–362 GB/s** (theoretical bus 409.
 
 ## Hardware-Limit Performance: `muse_glimmer` Backend (Apple M1 Max 64 GB)
 
+- **Supported Models**: `Muse-Glimmer-1.5-30B` (HF BF16 safetensors) and `Muse-Glimmer-1.5-30B-CHiPS-Abliterated` (direct GGUF → Metal conversion with automatic interleaved-RoPE Q/K unpermutation & pre-centered norm detection). Both support **Ultra-Fast `Q4_g64_span` (17.61 GB, 14.917 GB/tok)** and **Lossless `Q8_sym_g64` (30.03 GB, 27.343 GB/tok)** transparently from `manifest.json`, sharing the 50-layer ViT-G/14 Vision Encoder (`muse_glimmer_vision.bin`, 3.85 GB) and full **1,048,576 (1M)** dynamic context.
 - **Pre-Converted Weights (Hugging Face, ready to run with `LOM.app`)**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8) (self-contained `muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50-layer ViT-G/14 + tokenizer + `manifest.json`)
 
-Model: `Muse-Glimmer-1.5-30B-metal` (GPU allocated ~30.5 GB / 64.42 GB via `MTLResidencySet` at launch, Context up to **1,048,576 (1M)** with dynamic on-demand KV growth; Vision lazy-loaded on first image/PDF)  
-Active traffic per decoded token: **27.343 GB/tok** (52 dense layers + 202,048-vocab untied `lm_head`) vs M1 Max raw DRAM read ceiling **356.23 GB/s**.
+M1 Max raw DRAM read ceiling: **356.23 GB/s**.
 
-### Zero Benchmark Degradation & End-to-End Performance
+### Precision & End-to-End Performance (`Q4_g64_span` Ultra-Fast vs `Q8_sym_g64` Lossless)
 
-| Metric / Configuration | Measured Result | Notes |
+| Metric / Configuration | `Q4_g64_span` Ultra-Fast (17.6 GB, `14.917 GB/tok`) | `Q8_sym_g64` Lossless (30.0 GB, `27.343 GB/tok`) |
 |---|---|---|
-| **52-Layer Text Parity vs Exact BF16 Reference** | **CosSim = `0.9999926`**, **KL = `0.000000`** | Exact Top-5 rank match; `Q8_sym_g64` (`amax`-scaled) + FP16 embed/KV + FP32 residual/norms |
-| **50-Layer Vision Parity (`use_ij_pos_encoding=true`)** | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) | 216 visual tokens in `1,239 ms`; FP32 residual prevents Layer 49 overflow |
-| **Live 2-Deep Pipeline (`T=1.0, top_p=0.95, top_k=64`)** | **12.50 tok/s wall** / **12.51 tok/s GPU** | **341.8 GB/s (95.9% of 356.2 GB/s ceiling)**, `cpu_fallbacks = 0`, **0.08% host overhead** |
-| **Quick Bench (Sync M=1 / 2-Deep Pipelined)** | **12.53 tok/s** (`342.6 GB/s`, **96.2%**) / **12.41 tok/s** (`339.4 GB/s`, **95.3%**) | `0.32%` host overhead; Prefill 512 tok: `124.6 tok/s` (`4,108 ms`) |
-| **Lossless PLD Speculative Decode (Code Editing)** | **1.06×** (`11.16` → `11.83 tok/s`, **100% BIT-EXACT**) | Zero extra weights; `hmma_8x64x64` batched verification |
-| **Live `LOM.app` GUI Multi-Turn (Text & Image)** | **0.06–0.08% UI overhead**, **100% KV Prefix Cache Hit** | `449 tok` (text) / `830 tok` (image) reused in 0 ms; clean `to=self` / `to=user` separation |
+| **52-Layer Text Parity vs Exact BF16 Reference** | **CosSim = `0.9983555`**, **KL = `0.000001`** (Top-1 exact) | **CosSim = `0.9999908–0.9999926`**, **KL = `0.000000`** (Top-5 exact) |
+| **State Snapshot Save/Restore Parity** | **`max\|diff\| = 0.00000000`** (bit-exact) | **`max\|diff\| = 0.00000000`** (bit-exact) |
+| **Live 2-Deep Pipeline (`T=1.0, top_p=0.95, top_k=64`)** | **22.30 tok/s wall** / **22.36 tok/s GPU** (`332.6 GB/s`, **93.4%**, `fb=0`) | **12.45–12.50 tok/s wall** / **12.46–12.51 tok/s GPU** (`340.4–341.8 GB/s`, **95.6–95.9%**, `fb=0`) |
+| **Quick Bench (Sync M=1 / 2-Deep GPU Peak)** | **22.18 tok/s wall** / **22.43 tok/s GPU** (`44.59 ms`) | **12.50–12.53 tok/s wall** / **12.59–12.61 tok/s GPU** (`79.44 ms`) |
+| **Prefill 512 tokens / 16.38K Needle-in-a-Haystack** | `122.1 tok/s` (512) / **`91.7 tok/s`** (16.38K, `19.31 tok/s` decode, `"749281"` recalled) | `121.3–124.6 tok/s` (512) / `85.4 tok/s` (16.35K, `11.76 tok/s` decode, `"749281"` recalled) |
+| **Lossless PLD Speculative Decode (Greedy)** | **100% BIT-EXACT** (`hmma_8x64x64` Q4 verification) | **1.04–1.06×** (`11.83–12.92 tok/s`, **100% BIT-EXACT**) |
+| **Live `LOM.app` GUI Direct Chat (Multi-Turn)** | **21.61–21.64 tok/s** (`0.11–0.13%` UI overhead, `408 tok` KV hit) | **12.50 tok/s** (`0.06–0.08%` UI overhead, `449–830 tok` KV hit) |
+| **Live `LOM.app` × Hermes Agent (2 Live Tools)** | **20.14 tok/s** (`300.4 GB/s`, `5,473 tok` KV hit) | **11.67–12.18 tok/s** (`319.0–333.1 GB/s`, `5,635–5,720 tok` KV hit) |
+| **50-Layer Vision Parity (`use_ij_pos_encoding=true`)** | **Shared 50L ViT-G/14** (`1,239 ms` / 216 vis tok) | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
 
 ### Per-Component DRAM Bandwidth Efficiency (`muse_glimmer` M=1 / Apple M1 Max)
 
-| Component (52 Layers + Untied LM Head) | Traffic | Measured Time | Effective BW |
-|---|---:|---:|---:|
-| `52x attn_qkvg  [8704×6656]` (`mg_gemv_q8_4lpg_nr2`) | 3,106.7 MB | **9.005 ms** | **345.0 GB/s** |
-| `52x attn_o     [6656×4096]` (`mg_gemv_q8_sk2_nr2`) | 1,462.0 MB | **4.095 ms** | **357.0 GB/s** |
-| `52x mlp_gu+act [39936×6656]` (`mg_gemv_q8_sk2_swiglu`) | 14,254.3 MB | **39.247 ms** | **363.2 GB/s** |
-| `52x mlp_down   [6656×19968]` (`mg_gemv_q8_sk2_nr2`) | 7,127.1 MB | **20.056 ms** | **355.4 GB/s** |
-| `1x  lm_head    [202048×6656]` (`mg_gemv_q8_sk2_lm_head`) | 1,386.9 MB | **3.794 ms** | **365.5 GB/s** |
-| **Total Weight GEMVs** | **27,337.0 MB** | **76.197 ms** | **358.8 GB/s** |
+| Component (52 Layers + Untied LM Head) | `Q4_g64_span` Traffic / Time / BW | `Q8_sym_g64` Traffic / Time / BW |
+|---|---:|---:|
+| `52x attn_qkvg  [8704×6656]` (`q4_4lpg_nr4` / `q8_4lpg_nr2`) | 1,694.6 MB / **5.005 ms** / **338.6 GB/s** | 3,106.7 MB / **8.940–9.005 ms** / **345.0–347.5 GB/s** |
+| `52x attn_o     [6656×4096]` (`q4_sk2_4lpg_nr2` / `q8_sk2_nr2`) | 797.4 MB / **2.437 ms** / **327.2 GB/s** | 1,462.0 MB / **4.095–4.283 ms** / **341.3–357.0 GB/s** |
+| `52x mlp_gu+act [39936×6656]` (`q4_4lpg_swiglu` / `q8_sk2_swiglu`) | 7,775.1 MB / **21.557 ms** / **360.7 GB/s** | 14,254.3 MB / **39.247–40.357 ms** / **353.2–363.2 GB/s** |
+| `52x mlp_down   [6656×19968]` (`q4_sk2_4lpg_nr2` / `q8_sk2_nr2`) | 3,887.5 MB / **11.506 ms** / **337.9 GB/s** | 7,127.1 MB / **20.056–20.646 ms** / **345.2–355.4 GB/s** |
+| `1x  lm_head    [202048×6656]` (`q4_4lpg_lm_head` / `q8_sk2_lm_head`) | 756.5 MB / **2.070–2.215 ms** / **341.5–365.4 GB/s** | 1,386.9 MB / **3.794–3.854 ms** / **359.8–365.5 GB/s** |
+| **Total Weight GEMVs** | **14,911.1 MB / 42.720 ms / 349.0 GB/s (98.0%)** | **27,337.0 MB / 76.197 ms / 358.8 GB/s (100%)** |
 
 ---
 
@@ -155,11 +158,12 @@ No Python runtime, no external OCR tools, and zero impact on text-only speed. Fo
   - **100% On-GPU Q4 PLE Lookup (`ple_ngram_lookup_q4`) & `MTLResidencySet`**: Pre-pins all 32.54 GB of weights/states in the GPU IOMMU to eliminate first-token stalls and ARC retain/release overhead.
   - **Dynamic 1M Context & Exact QSA/RoPE (`qsa_indexer_score_long`, `qsa_indexer_select_long`, `qwen4_rope_sincos`)**: Per-layer on-demand KV growth (`16K`→`1M`), Q64 fixed-point RoPE (`2.81e-7` err at `pos=1,048,575`), deterministic 262,144-group Top-512 indexer with Bitonic Sort, 1,024-slot `idx_k_raw` ring buffer, and lazy dynamic MTP KV.
   - **GPU-Visible Atomic Cancellation**: Pressing Stop or `Esc` safely aborts in-flight GPU work immediately while preserving 100% KV / DeltaNet state integrity.
-- **`engine/muse_glimmer/` (Muse-Glimmer-1.5-30B)**:
-  - **Lossless `Q8_sym_g64` Coalesced GEMV & Transposed HMMA GEMM (`mg_gemv_q8_4lpg_nr2`, `mg_gemv_q8_sk2_*`, `mg_gemm_q8_hmma_*`)**: Stores raw FP16 `amax` scales (`1/127` folded once in FP32 epilogue) to avoid FP16 subnormal rounding; achieves **345–365.5 GB/s** on M=1 decode and **5.66 TFLOPS** on prefill (`64×64×64` HMMA).
-  - **Exact Muse-Glimmer-1.5 Architecture**: 52 layers (3:1 hybrid `sliding_attention` W=2048 NEOX RoPE `θ=500000` with Q64 fixed-point precision + `full_attention` NoPE), scaleless embed RMSNorm, centered sandwich RMSNorms (`1+w`, `eps=1e-5` pre / `1e-8` post) with vectorized `float4` fusion, plain `final_norm`, weightless QK-Norm (`Q *= 3.87`), per-element sigmoid output gate, fused SwiGLU, and `20 * tanh(x * 0.196116 / 20)` softcap.
+- **`engine/muse_glimmer/` (Muse-Glimmer-1.5-30B & CHiPS-Abliterated)**:
+  - **Hardware-Limit `Q4_g64_span` (17.6 GB) & Lossless `Q8_sym_g64` (30.0 GB) GEMV / HMMA**: Auto-dispatches per tensor from `manifest.json` with zero overhead. `Q4_g64_span` stores raw FP16 `span` & `bias` (`1/15` pre-folded into shift-free IEEE-754 `kS` to eliminate FP16 subnormal rounding), reaching **349.0 GB/s aggregate GEMV (98.0% DRAM ceiling)** and **22.30–22.43 tok/s** (`mlp_gu+SwiGLU` **360.7 GB/s**, `lm_head` **365.4 GB/s**); `Q8_sym_g64` stores raw FP16 `amax` scales (`1/127` folded in FP32 epilogue), reaching **358.8 GB/s aggregate GEMV** and **12.50–12.53 tok/s**.
+  - **Exact Muse-Glimmer-1.5 Architecture & Fast Non-GEMV Kernels**: 52 layers (3:1 hybrid `sliding_attention` W=2048 NEOX RoPE `θ=500000` with Q64 fixed-point precision + `full_attention` NoPE), scaleless embed RMSNorm, 1024-thread (32-SG) fused `mg_post_norm_res_prenorm` (`0.607 ms` for 104 calls/tok — 4.5× faster), 32-TG short-context `mg_gqa_decode_short` (`0.455 ms` for 52 layers at `kv_len <= 96` — 2.6× faster), weightless QK-Norm (`Q *= 3.87`), per-element sigmoid output gate, fused SwiGLU, and `20 * tanh(x * 0.196116 / 20)` softcap.
+  - **Direct HF Safetensors & GGUF Conversion (`convert_weights.py`)**: Reads BF16 safetensors or GGUF (`BF16`/`F16`/`F32`/`Q8_0`) directly, automatically unpermuting GGUF interleaved-RoPE Q/K weights to HF NEOX (`0.00e+00` diff), preserving GGUF pre-centered `(1+w)` norms, emitting `--quant q4|q8|q4_q8head`, and symlinking compatible tokenizer & 50L vision binaries.
   - **GQA-16 Shared-KV Split-KV Decode Attention & Dynamic 1M Global KV (`mg_gqa_decode_splitkv`)**: Loads each FP16 K/V tile once into threadgroup memory for all 16 query heads (16× less KV DRAM traffic), scales up to `128` splits on long global layers with per-layer on-demand `16K`→`1M` GPU blit KV growth, and keeps a 4,096-slot SWA ring buffer (`& 4095`) for lossless rollback headroom.
-  - **2-Deep Pipelined Decode, Exact On-GPU Top-K/P (`T=1.0, top_p=0.95, top_k=64`), & Lossless PLD Speculative Decode**: Achieves **12.50 tok/s wall / 12.51 tok/s GPU (`95.9%` DRAM ceiling, `cpu_fallbacks = 0`)** plus bit-exact n-gram Prompt Lookup Decoding verified in batches via `hmma_8x64x64`.
+  - **2-Deep Pipelined Decode, Exact On-GPU Top-K/P (`T=1.0, top_p=0.95, top_k=64`), & Lossless PLD Speculative Decode**: Achieves **22.30 tok/s (Q4, 93.4%)** / **12.50 tok/s (Q8, 95.9%)** with `cpu_fallbacks = 0` plus bit-exact n-gram Prompt Lookup Decoding verified in batches via `hmma_8x64x64`.
 
 ### 3. 100% Native C++ Multi-Model Tokenizer, Session Runner & Local Agent API (`app/Sources/Core/`)
 - **Unified Native C++ Tokenizer (`LomTokenizer.h/.mm`)**: Architecture-dispatched native tokenizer supporting both **Qwen4** (`tiktoken.model` + `encoding_qwen4.py`, ~45 ms load, including XML tool calling) and **Muse-Glimmer-1.5** (custom streaming JSON parser for 28 MB `tokenizer.json`, 202,048 vocab + 439,802 explicit BPE merges, exact `chat_template.jinja` + ATEM tool-calling parity in ~168 ms) with a stateful streaming UTF-8 decoder (`LomUTF8Stream`) that never corrupts split CJK/emoji sequences.
@@ -198,16 +202,17 @@ lom/
 │   │   ├── convert_weights.py          # BF16 safetensors → zero-copy qwen4_core.bin + manifest.json
 │   │   ├── convert_vision.py           # BF16 safetensors → zero-copy qwen4_vision.bin
 │   │   └── ...                         # Repacking, verification & profiling scripts
-│   └── muse_glimmer/                   # Muse-Glimmer-1.5-30B hardware-limit Q8 Lossless Metal backend
+│   └── muse_glimmer/                   # Muse-Glimmer-1.5-30B & CHiPS-Abliterated Q4/Q8 Metal backend
 │       ├── Makefile                    # Standalone libmuse_glimmer_metal.dylib build
 │       ├── README.md                   # Muse-Glimmer engine technical notes & benchmarks
 │       ├── muse_glimmer_api.h          # Direct Muse-Glimmer C API + lom_muse_glimmer_backend()
-│       ├── muse_glimmer_engine.mm      # Metal pipeline, MTLResidencySet, PLD & LOM adapter
+│       ├── muse_glimmer_engine.mm      # Metal pipeline, Q4/Q8 auto-dispatch, MTLResidencySet, PLD & LOM adapter
 │       ├── muse_glimmer_vision.h/.mm   # Native 50-layer Metal ViT-G/14 + Adapter + Projection
-│       ├── muse_glimmer_kernels.metal  # Q8_sym_g64 GEMV/HMMA, GQA-16 Split-KV, Sampler & ViT kernels
-│       ├── convert_weights.py          # BF16 safetensors → zero-copy 30.0 GB Q8 muse_glimmer_core.bin
+│       ├── muse_glimmer_kernels.metal  # Q4_g64_span & Q8_sym_g64 GEMV/HMMA, GQA-16 Split-KV, Sampler & ViT kernels
+│       ├── convert_weights.py          # HF safetensors / GGUF → zero-copy Q4 (17.6 GB) or Q8 (30.0 GB) Metal weights
 │       ├── convert_vision.py           # BF16 safetensors → zero-copy 3.85 GB FP16 muse_glimmer_vision.bin
-│       ├── verify_and_bench.py         # Full 52L BF16 + 50L Vision parity, breakdown & PLD benchmark
+│       ├── verify_and_bench.py         # Full 52L BF16 (HF/GGUF) + 50L Vision parity, breakdown & PLD benchmark
+│       ├── bench_q4.mm                 # DRAM-streaming Q4_g64_span GEMV / HMMA kernel microbenchmark suite
 │       └── bench_q8.mm                 # Q8_sym_g64 GEMV / HMMA kernel microbenchmark suite
 ├── app/                                # LOM.app — Native macOS AppKit Multi-Model Chat & Agent App
 │   ├── Resources/                      # Info.plist, LOM AppIcon.icns generator
@@ -290,6 +295,14 @@ python3 engine/muse_glimmer/convert_weights.py \
 python3 engine/muse_glimmer/convert_vision.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --out-path /path/to/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# Muse-Glimmer-1.5-30B-CHiPS-Abliterated GGUF -> Ultra-Fast 17.6 GB Q4 (or Lossless 30.0 GB Q8)
+python3 engine/muse_glimmer/convert_weights.py \
+  --src-dir /path/to/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
+  --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
+  --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
+  --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 ```
 
 ### Build & Launch
