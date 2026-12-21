@@ -55,7 +55,7 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
 
 ## ハードウェア限界性能：`muse_glimmer` バックエンド（Apple M1 Max 64GB 実測値）
 
-- **対応モデル**: `Muse-Glimmer-1.5-30B`（HF BF16 safetensors）および `Muse-Glimmer-1.5-30B-CHiPS-Abliterated`（GGUF → Metal 直接変換対応：GGUF 固有のインターリーブ RoPE Q/K 自動逆置換・事前中心化 Norm 自動処理）。`manifest.json` により **超高速 `Q4_g64_span`（17.61 GB, 14.917 GB/tok）** と **劣化ゼロ `Q8_sym_g64`（30.03 GB, 27.343 GB/tok）** を自動判別し、50層 ViT-G/14 Vision Encoder（3.85 GB）およびフル **1,048,576 (1M)** 動的コンテキストを共通サポートします。
+- **対応モデル**: [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（HF BF16 safetensors）および [`Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF`](https://huggingface.co/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF)（GGUF → Metal 直接変換対応：GGUF 固有のインターリーブ RoPE Q/K 自動逆置換・事前中心化 Norm 自動処理）。`manifest.json` により **超高速 `Q4_g64_span`（17.61 GB, 14.917 GB/tok）** と **劣化ゼロ `Q8_sym_g64`（30.03 GB, 27.343 GB/tok）** を自動判別し、50層 ViT-G/14 Vision Encoder（3.85 GB）およびフル **1,048,576 (1M)** 動的コンテキストを共通サポートします。
 - **公開済み変換モデル（Hugging Face・変換不要で `LOM.app` から即実行可能）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50層 ViT-G/14 + トークナイザ + `manifest.json` 同梱）
 
 M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
@@ -104,14 +104,15 @@ M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 | **Qwen4 フル 1M QSA Top-512 (`262,144` グループ)** | **512/512 完全一致ソート想起**（通常・極端外れ値フォールバック・因果境界検証済み）, **`1.973 ms/layer`** (`score 0.461 + select 1.512 ms`) |
 | **Muse-Glimmer Q64 RoPE (`pos = 1,048,575`)** | FP64 参照比 `max_q_err = 1.839e-06` (FP32), `max_k_err = 8.536e-04` (FP16) |
 | **Qwen4-35B-A3B 実機 (`max_seq = 1,048,576`)** | 初期 GPU **`32.42 GB`** → `16,380` tok prefill (`400.6 tok/s`) → 生成途中で `16,384 → 32,768` 動的拡張 (`33.13 GB`, `82.97 tok/s`)、**24/24 bit-exact greedy 一致**、Save/Restore `max_logit_diff = 0.000000` (`cos_sim = 1.00000000`) |
-| **Muse-Glimmer-1.5-30B 実機 (`max_seq = 1,048,576`)** | 初期 GPU **`30.52 GB`** → `16,350` tok の Needle-in-a-Haystack (`85.4 tok/s`) → 生成途中で `16,384 → 32,768` 動的拡張 (`30.96 GB`, `11.76 tok/s`)、**16.3K トークン先のパスキー `"749281"` を正確に想起**、Save/Restore `max_logit_diff = 0.000000` |
-| **ライブ `LOM.app` GUI (`1,048,576` Ctx)** | **`12.50 tok/s` wall / `12.51 tok/s` GPU**（遅延 `0.07%`, **`341.7 GB/s` = DRAM 天井の 95.9%**）、GPU 確保 `30.5 GB` |
+| **Muse-Glimmer-1.5-30B (`Q8`) 実機 (`max_seq = 1,048,576`)** | 初期 GPU **`30.52 GB`** → `16,350` tok の Needle-in-a-Haystack (`85.4 tok/s`) → 生成途中で `16,384 → 32,768` 動的拡張 (`30.96 GB`, `11.76 tok/s`)、**16.3K トークン先のパスキー `"749281"` を正確に想起**、Save/Restore `max_logit_diff = 0.000000` |
+| **Muse-Glimmer-1.5-30B-CHiPS-Abliterated (`Q4`) 実機 (`max_seq = 1,048,576`)** | 初期 GPU **`18.10 GB`** → `16,376` tok の Needle-in-a-Haystack (`91.7 tok/s`) → 生成途中で `16,384 → 32,768` 動的拡張 (`18.53 GB`, `19.31 tok/s`)、**16.3K トークン先のパスキー `"749281"` を正確に想起**、Save/Restore `max_logit_diff = 0.000000` |
+| **ライブ `LOM.app` GUI (`1,048,576` Ctx, `Q4` / `Q8`)** | **`21.61–21.64 tok/s`**（遅延 `0.11–0.13%`, GPU `18.1 GB`, `Q4`） / **`12.50 tok/s`**（遅延 `0.07%`, **`341.7 GB/s` = 95.9%**, GPU `30.5 GB`, `Q8`） |
 
 ---
 
 ## エージェントハーネス対応（Claude Code / OpenAI Codex / Hermes Agent × 任意ローカルモデル）
 
-`LOM.app` はツールバー上で **モデル** と **エージェントハーネス** を直交に組み合わせ可能で、任意のローカル Metal モデル（`Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B` 等）を任意のワークスペースディレクトリ上でコーディングエージェントとして動かせます。
+`LOM.app` はツールバー上で **モデル** と **エージェントハーネス** を直交に組み合わせ可能で、任意のローカル Metal モデル（`Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B`、`Muse-Glimmer-1.5-30B-CHiPS-Abliterated` Q4/Q8 等）を任意のワークスペースディレクトリ上でコーディングエージェントとして動かせます。
 
 | ハーネス | 連携 CLI | LOM アプリ内 API サーバー対応プロトコル | 主な設定・機能 |
 |---|---|---|---|
@@ -122,10 +123,11 @@ M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 
 - **インプロセス Loopback API サーバー (`LomLocalAPIServer.swift`)**: ハーネス実行時のみ `127.0.0.1` で遅延起動し、既に GPU 常駐済みの `LomSessionRunner` から直接 3 プロトコルを配信（モデルの二重ロード・外部プロキシ不要）。**3 スロット API KV Prefix Cache**（Slot 0: System+Tools / Slot 1: Pre-Delta / Slot 2: Pre-Assistant）と自動コンテキスト圧縮を搭載。
 - **公式準拠ネイティブ Tool Calling テンプレート & パーサ (`LomTokenizer.mm`, `LomToolCallParser.swift`)**: Muse-Glimmer ATEM 形式（HF `AutoTokenizer` と **841/841 トークン完全一致**）および Qwen4 公式 `encoding_qwen4.py` XML 形式をネイティブ C++ で生成・解析し、ライブ思考表示＋折りたたみ可能な **ツール実行カード (`ToolActivityCardView`)** をタイムラインへ描画します。
-- **実機 E2E 動作検証（`LOM.app` 内 × `Muse-Glimmer-1.5-30B Q8 Lossless`）**:
-  - **× Claude Code**: `Bash` ツール 2 回実行、**`12.22–12.35 tok/s`**（`334–338 GB/s`）、KV キャッシュヒット `1,545–1,965 tok`
-  - **× OpenAI Codex**: `Shell` ツール 2 回実行、**`11.93 tok/s`**（`326.2 GB/s`）、Slot-2 KV キャッシュヒット `6,275 tok`
-  - **× Hermes Agent**: `terminal` ツール 2 回実行、**`12.18 tok/s`**（`333.1 GB/s`）、KV キャッシュヒット `5,720 tok`
+- **実機 E2E 動作検証（`LOM.app` 内）**:
+  - **`Muse-Glimmer-1.5-30B-CHiPS-Abliterated (Q4 超高速)` × Hermes Agent**: 実ツール 2 回実行（`terminal` + `read_file`）、**`20.14 tok/s`**（`300.4 GB/s`）、KV キャッシュヒット `5,473 tok`
+  - **`Muse-Glimmer-1.5-30B (Q8 Lossless)` × Claude Code**: `Bash` ツール 2 回実行、**`12.22–12.35 tok/s`**（`334–338 GB/s`）、KV キャッシュヒット `1,545–1,965 tok`
+  - **`Muse-Glimmer-1.5-30B (Q8 Lossless)` × OpenAI Codex**: `Shell` ツール 2 回実行、**`11.93 tok/s`**（`326.2 GB/s`）、Slot-2 KV キャッシュヒット `6,275 tok`
+  - **`Muse-Glimmer-1.5-30B / CHiPS-Abliterated (Q8 Lossless)` × Hermes Agent**: 実ツール 2 回実行（`terminal` / `read_file`）、**`11.67–12.18 tok/s`**（`319.0–333.1 GB/s`）、KV キャッシュヒット `5,635–5,720 tok`
 
 ---
 
@@ -173,7 +175,7 @@ M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 
 ### 4. ゼロオーバーヘッド AppKit ネイティブ UI (`app/Sources/UI/`)
 - **AppKit + 30Hz コアレッシング描画 (`LOM.app`)**: 30Hz（設定で 15Hz / 60Hz 変更可）でリングバッファを一括ドレインして `NSTextStorage` へ `O(|delta|)` 追記。アイドル時はタイマー完全停止で **CPU 0.0%**。
-- **複数モデル × ハーネス連動ツールバー**: 変換済み LOM モデルディレクトリ（`Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B` 等）を自動検出し、`Direct Chat` / `Claude Code` / `Codex` / `Hermes Agent` と自由に組み合わせ可能。モデル切替時に Reasoning Effort セレクタ（`Off/Low/High/XHigh` ↔ `Low/Med/High/XHigh`）・推奨サンプリング設定・4K〜1M 動的コンテキスト選択・ワークスペース選択を自動適応します。
+- **複数モデル × ハーネス連動ツールバー**: `manifest.json`（`model_name` / `quant_scheme` / `arch`）を読み取り、`~/Models/` 配下の変換済み LOM モデル（`Muse-Glimmer-1.5-30B CHiPS-Abliterated (Q4)` / `(Q8)`、`Muse-Glimmer-1.5-30B (Q8 Lossless)`、`Qwen4-35B-A3B` 等）を自動検出して `Direct Chat` / `Claude Code` / `Codex` / `Hermes Agent` と自由に組み合わせ可能。モデル切替時に Reasoning Effort セレクタ（`Off/Low/High/XHigh` ↔ `Low/Med/High/XHigh`）・推奨サンプリング設定・4K〜1M 動的コンテキスト選択・ワークスペース選択を自動適応します。
 - **リッチなマルチモーダル＆エージェント UX・日本語 IME 完全対応・リアルタイムテレメトリ**: ドラッグ＆ドロップ／貼付、折りたたみ可能な Thinking ブロック＆ツール実行カード、変換中 `Return` の `hasMarkedText()` ガード、シンタックスハイライト付きコードカード、リアルタイム帯域・速度表示、ワンクリック 100 トークンベンチマークを搭載。
 
 ---
@@ -272,10 +274,9 @@ lom/
 ## ビルドと起動
 
 ### 必要環境
-- Apple Silicon Mac（対象モデルに応じたユニファイドメモリ容量。30B–35B クラスは 48–64GB 推奨）
+- Apple Silicon Mac（対象モデルに応じたユニファイドメモリ容量：`Q4_g64` 30B は **24–32GB+** で動作（1M 動的 KV 起動時 ~18.1 GB）、`Q8` 30B / `Qwen4-35B` は **48–64GB** 推奨）
 - macOS 15 以降、Xcode Command Line Tools
-- `~/Models/` 配下の変換済み LOM モデルディレクトリ（例: `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`）および対応トークナイザ  
-  ※ `~/Models/` 配下の全対応モデルは自動検出され、ツールバーから切り替え可能です。
+- `~/Models/` 配下の変換済み LOM モデルディレクトリ（例: `~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`, `~/Models/Qwen4-35B-A3B-metal/`）および対応トークナイザ（`~/Models/` 配下の全対応モデルは自動検出され、ツールバーから切り替え可能です）
 - オプションのエージェントハーネス CLI（該当ハーネス利用時のみ）: `claude`（Claude Code）、`codex`（OpenAI Codex）、`hermes`（Nous Research Hermes Agent）
 
 ```bash
@@ -283,23 +284,26 @@ lom/
 hf download mitmul/Muse-Glimmer-1.5-30B-Metal-Q8 \
   --local-dir ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
 
-# 方法 B: 元の BF16 safetensors からローカル変換
+# 方法 B: 元の HF BF16 safetensors または GGUF からローカル変換
 # Qwen4-35B-A3B ネイティブ Metal Vision 重み (894 MB) 変換
 python3 engine/qwen4/convert_vision.py \
   --src-dir /path/to/Qwen--Qwen4-35B-A3B \
   --out-path /path/to/Qwen4-35B-A3B-metal/qwen4_vision.bin
 
-# Muse-Glimmer-1.5-30B 劣化ゼロ Q8 重み (30.0 GB) + 50層 Vision 重み (3.85 GB) 変換
+# Muse-Glimmer-1.5-30B BF16 safetensors → 劣化ゼロ Q8 (30.0 GB; --quant q4 で 17.6 GB) + 50層 Vision (3.85 GB) 変換
 python3 engine/muse_glimmer/convert_weights.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
-  --out-dir /path/to/Muse-Glimmer-1.5-30B-metal
+  --out-dir ~/Models/Muse-Glimmer-1.5-30B-metal
 python3 engine/muse_glimmer/convert_vision.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
-  --out-path /path/to/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+  --out-path ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 
-# Muse-Glimmer-1.5-30B-CHiPS-Abliterated GGUF → 超高速 17.6 GB Q4（または劣化ゼロ 30.0 GB Q8）変換
+# Muse-Glimmer-1.5-30B-CHiPS-Abliterated GGUF → 超高速 17.6 GB Q4（--quant q8 で劣化ゼロ 30.0 GB Q8）変換
+hf download Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf \
+  --local-dir ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
 python3 engine/muse_glimmer/convert_weights.py \
-  --src-dir /path/to/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  --src-dir ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
   --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
   --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
@@ -331,19 +335,23 @@ make tests
 
 # 3. 1M (1,048,576) GPU カーネル検証（Q64 RoPE + 262,144 グループ QSA Top-512）＆実機動的 KV 拡張検証
 ./build/test_long_context
+./build/test_long_context --muse ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4
 ./build/test_long_context --muse ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
 ./build/test_long_context --qwen4 ~/Models/Qwen4-35B-A3B-metal
 
 # 4. エンジン数値精度・マルチターン・キャンセル・GPUサンプリング検証
 ./build/test_engine_accuracy
 python3 engine/muse_glimmer/verify_and_bench.py
+python3 engine/muse_glimmer/verify_and_bench.py \
+  --metal-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
+  --ref-src ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
 
 # 5. Sync vs GPUパイプライン vs LomSessionRunner ヘッドトゥヘッド計測
 ./build/bench_zero_overhead
 
 # 6. ライブ GUI 自動テスト（モデル × Direct Chat / Claude Code / Codex / Hermes Agent・画像/PDF 添付対応）
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --effort off
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8 --effort low --screenshot /tmp/ui_mg.png
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --harness direct --effort off
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --harness direct --model ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 --effort low --screenshot /tmp/ui_mg_q4.png
 ./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8 --harness claude --workspace . --self-test-prompt "List files in this directory"
 ```
 
