@@ -108,6 +108,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         self.activeModelArch = ModelDiscovery.detectArch(at: loadedSettings.selectedModelPath) ?? "qwen4"
         self.discoveredModels = ModelDiscovery.discoverModels()
         if selfTest {
+            print("[SELF_TEST_MODELS] count=\(self.discoveredModels.count)")
+            for m in self.discoveredModels {
+                print("[SELF_TEST_MODEL] \(m.name) | arch=\(m.arch) | size=\(m.sizeDescription) | vision=\(m.hasVision) | path=\(m.path)")
+            }
+            fflush(stdout)
             let fresh = ChatSession()
             self.sessions = [fresh]
             self.currentSessionId = fresh.id

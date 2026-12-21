@@ -11,7 +11,7 @@
 | モデルファミリー | Arch ID | エンジン実装 | 公称最大コンテキスト長 | 主な機能 | M1 Max ピーク速度 |
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B**（Hybrid GatedDeltaNet + QSA + 257-Expert MoE + 27層 ViT） | `qwen4` | [`engine/qwen4/`](engine/qwen4/README.md) | **1,048,576 (1M)**（動的 16K→1M KV・Q64 RoPE・262K グループ QSA） | Q4_g64 GEMV/GEMM、ネイティブ 27層 Metal Vision（画像・PDF）、3D M-RoPE、Lossless MTP、XML Tool Calling、Reasoning Effort (`off`/`low`/`high`/`xhigh`)、4スロット状態スナップショット | **126.4–129.6 tok/s** (Pure M=1) / **139.3–148.2 tok/s** (Lossless MTP-1) |
-| **Muse-Glimmer-1.5-30B**（52層 Dense Hybrid SWA/NoPE + 50層 ViT-G/14） | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | **1,048,576 (1M)**（動的 16K→1M KV・Q64 RoPE・128-split Split-KV） | 劣化ゼロ `Q8_sym_g64` GEMV/HMMA、ネイティブ 50層 Metal ViT-G/14 Vision（画像・PDF）、GQA-16 Split-KV、Lossless PLD 投機デコード、ATEM Tool Calling、Reasoning Strength (`low`/`medium`/`high`/`xhigh`)、4スロット状態スナップショット | **12.41–12.53 tok/s**（`339.4–342.6 GB/s`, **生 DRAM 天井の 95.3–96.2%**） |
+| **Muse-Glimmer-1.5-30B** ＆ **CHiPS-Abliterated**（52層 Dense Hybrid SWA/NoPE + 50層 ViT-G/14） | `muse_glimmer` | [`engine/muse_glimmer/`](engine/muse_glimmer/README.md) | **1,048,576 (1M)**（動的 16K→1M KV・Q64 RoPE・128-split Split-KV） | 超高速 `Q4_g64_span` (17.6 GB) ＆ 劣化ゼロ `Q8_sym_g64` (30.0 GB) GEMV/HMMA、HF safetensors / GGUF 直接変換、ネイティブ 50層 Metal ViT-G/14 Vision（画像・PDF）、GQA-16 Split-KV + 短文高速経路、Lossless PLD 投機デコード、ATEM Tool Calling、Reasoning Strength (`low`/`medium`/`high`/`xhigh`)、4スロット状態スナップショット | **22.30–22.43 tok/s**（`Q4_g64`, `332.6 GB/s`, **天井比 93.4%**） / **12.41–12.53 tok/s**（`Q8_sym_g64`, `339.4–342.6 GB/s`, **天井比 95.3–96.2%**） |
 
 > LOM は `engine/<arch>/` 配下にモデルアーキテクチャごとのハードウェア限界 Metal 最適化実装（および必要に応じ `training/<arch>/` 配下に学習・評価パイプライン）を追加していける設計です。すべてのバックエンドは `LomBackendOps` を通じて `liblom.dylib` と `LOM.app` に統合され、**GPU デコードループ内のディスパッチオーバーヘッドは 0%** です。
 
@@ -55,32 +55,35 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
 
 ## ハードウェア限界性能：`muse_glimmer` バックエンド（Apple M1 Max 64GB 実測値）
 
+- **対応モデル**: `Muse-Glimmer-1.5-30B`（HF BF16 safetensors）および `Muse-Glimmer-1.5-30B-CHiPS-Abliterated`（GGUF → Metal 直接変換対応：GGUF 固有のインターリーブ RoPE Q/K 自動逆置換・事前中心化 Norm 自動処理）。`manifest.json` により **超高速 `Q4_g64_span`（17.61 GB, 14.917 GB/tok）** と **劣化ゼロ `Q8_sym_g64`（30.03 GB, 27.343 GB/tok）** を自動判別し、50層 ViT-G/14 Vision Encoder（3.85 GB）およびフル **1,048,576 (1M)** 動的コンテキストを共通サポートします。
 - **公開済み変換モデル（Hugging Face・変換不要で `LOM.app` から即実行可能）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50層 ViT-G/14 + トークナイザ + `manifest.json` 同梱）
 
-モデル: `Muse-Glimmer-1.5-30B-metal` (`MTLResidencySet` により起動時 GPU ~30.5 GB / 64.42 GB 常駐、Context 最大 **1,048,576 (1M)** 動的オンデマンド KV 拡張; Vision は初回画像/PDF送信時のみ遅延ロード)  
-1 トークンあたり実効読み出し: **27.343 GB/tok**（52層 Dense + 202,048 語彙独立 `lm_head`） / M1 Max 生 DRAM 読み出し天井 **356.23 GB/s**
+M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 
-### 公称ベンチマーク劣化ゼロ検証 & 総合実測性能
+### 精度検証 & 総合実測性能（超高速 `Q4_g64_span` vs 劣化ゼロ `Q8_sym_g64`）
 
-| 項目 / 構成 | 実測値 | 備考 |
+| 項目 / 構成 | 超高速 `Q4_g64_span` (17.6 GB, `14.917 GB/tok`) | 劣化ゼロ `Q8_sym_g64` (30.0 GB, `27.343 GB/tok`) |
 |---|---|---|
-| **52層テキスト BF16 参照一致度** | **CosSim = `0.9999926`**, **KL = `0.000000`** | Top-5 順位完全一致；`amax` スケール `Q8_sym_g64` + FP16 埋め込み/KV + FP32 残差/Norm |
-| **50層 Vision 一致度 (`use_ij_pos_encoding=true`)** | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) | 216 視覚トークン `1,239 ms`；FP32 残差で Layer 49 オーバーフロー完全回避 |
-| **実生成 2-Deep パイプライン (`T=1.0, top_p=0.95, top_k=64`)** | **12.50 tok/s wall** / **12.51 tok/s GPU** | **341.8 GB/s（356.2 GB/s 天井の 95.9%）**, `cpu_fallbacks = 0`, **ホスト遅延 0.08%** |
-| **Quick Bench（Sync M=1 / 2-Deep Pipelined）** | **12.53 tok/s** (`342.6 GB/s`, **96.2%**) / **12.41 tok/s** (`339.4 GB/s`, **95.3%**) | ホスト遅延 `0.32%`；Prefill 512 tok: `124.6 tok/s` (`4,108 ms`) |
-| **Lossless PLD 投機デコード（コード編集タスク）** | **1.06×**（`11.16` → `11.83 tok/s`, **100% ビット完全一致**） | 追加重みゼロ、`hmma_8x64x64` バッチ検証 |
-| **ライブ `LOM.app` GUI マルチターン（テキスト・画像）** | **UI オーバーヘッド 0.06–0.08%**, **KV キャッシュ 100% ヒット** | テキスト `449 tok` / 画像 `830 tok` を 0ms 再利用、`to=self`/`to=user` 完全分離 |
+| **52層テキスト BF16 参照一致度** | **CosSim = `0.9983555`**, **KL = `0.000001`**（Top-1 完全一致） | **CosSim = `0.9999908–0.9999926`**, **KL = `0.000000`**（Top-5 完全一致） |
+| **状態スナップショット保存・復元** | **`max\|diff\| = 0.00000000`**（ビット完全一致） | **`max\|diff\| = 0.00000000`**（ビット完全一致） |
+| **実生成 2-Deep パイプライン (`T=1.0, top_p=0.95, top_k=64`)** | **22.30 tok/s wall** / **22.36 tok/s GPU**（`332.6 GB/s`, **93.4%**, `fb=0`） | **12.45–12.50 tok/s wall** / **12.46–12.51 tok/s GPU**（`340.4–341.8 GB/s`, **95.6–95.9%**, `fb=0`） |
+| **Quick Bench（Sync M=1 / 2-Deep GPU ピーク）** | **22.18 tok/s wall** / **22.43 tok/s GPU** (`44.59 ms`) | **12.50–12.53 tok/s wall** / **12.59–12.61 tok/s GPU** (`79.44 ms`) |
+| **Prefill 512 tok / 16.38K Needle-in-a-Haystack** | `122.1 tok/s` (512) / **`91.7 tok/s`** (16.38K, `19.31 tok/s` decode, `"749281"` 正確想起) | `121.3–124.6 tok/s` (512) / `85.4 tok/s` (16.35K, `11.76 tok/s` decode, `"749281"` 正確想起) |
+| **Lossless PLD 投機デコード（Greedy）** | **100% ビット完全一致**（`hmma_8x64x64` Q4 検証） | **1.04–1.06×**（`11.83–12.92 tok/s`, **100% ビット完全一致**） |
+| **ライブ `LOM.app` GUI Direct Chat（マルチターン）** | **21.61–21.64 tok/s**（UI 遅延 `0.11–0.13%`, `408 tok` KV ヒット） | **12.50 tok/s**（UI 遅延 `0.06–0.08%`, `449–830 tok` KV ヒット） |
+| **ライブ `LOM.app` × Hermes Agent（実ツール 2 回）** | **20.14 tok/s**（`300.4 GB/s`, `5,473 tok` KV ヒット） | **11.67–12.18 tok/s**（`319.0–333.1 GB/s`, `5,635–5,720 tok` KV ヒット） |
+| **50層 Vision 一致度 (`use_ij_pos_encoding=true`)** | **共通 50層 ViT-G/14**（`1,239 ms` / 216 視覚トークン） | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
 
 ### コンポーネント別 DRAM 帯域達成率（`muse_glimmer` M=1 / Apple M1 Max）
 
-| コンポーネント（全52層 + 独立 LM Head） | 転送量 | 実測時間 | 実効帯域 |
-|---|---:|---:|---:|
-| `52x attn_qkvg  [8704×6656]` (`mg_gemv_q8_4lpg_nr2`) | 3,106.7 MB | **9.005 ms** | **345.0 GB/s** |
-| `52x attn_o     [6656×4096]` (`mg_gemv_q8_sk2_nr2`) | 1,462.0 MB | **4.095 ms** | **357.0 GB/s** |
-| `52x mlp_gu+act [39936×6656]` (`mg_gemv_q8_sk2_swiglu`) | 14,254.3 MB | **39.247 ms** | **363.2 GB/s** |
-| `52x mlp_down   [6656×19968]` (`mg_gemv_q8_sk2_nr2`) | 7,127.1 MB | **20.056 ms** | **355.4 GB/s** |
-| `1x  lm_head    [202048×6656]` (`mg_gemv_q8_sk2_lm_head`) | 1,386.9 MB | **3.794 ms** | **365.5 GB/s** |
-| **全重み GEMV 合計** | **27,337.0 MB** | **76.197 ms** | **358.8 GB/s** |
+| コンポーネント（全52層 + 独立 LM Head） | `Q4_g64_span` 転送量 / 時間 / 実効帯域 | `Q8_sym_g64` 転送量 / 時間 / 実効帯域 |
+|---|---:|---:|
+| `52x attn_qkvg  [8704×6656]` (`q4_4lpg_nr4` / `q8_4lpg_nr2`) | 1,694.6 MB / **5.005 ms** / **338.6 GB/s** | 3,106.7 MB / **8.940–9.005 ms** / **345.0–347.5 GB/s** |
+| `52x attn_o     [6656×4096]` (`q4_sk2_4lpg_nr2` / `q8_sk2_nr2`) | 797.4 MB / **2.437 ms** / **327.2 GB/s** | 1,462.0 MB / **4.095–4.283 ms** / **341.3–357.0 GB/s** |
+| `52x mlp_gu+act [39936×6656]` (`q4_4lpg_swiglu` / `q8_sk2_swiglu`) | 7,775.1 MB / **21.557 ms** / **360.7 GB/s** | 14,254.3 MB / **39.247–40.357 ms** / **353.2–363.2 GB/s** |
+| `52x mlp_down   [6656×19968]` (`q4_sk2_4lpg_nr2` / `q8_sk2_nr2`) | 3,887.5 MB / **11.506 ms** / **337.9 GB/s** | 7,127.1 MB / **20.056–20.646 ms** / **345.2–355.4 GB/s** |
+| `1x  lm_head    [202048×6656]` (`q4_4lpg_lm_head` / `q8_sk2_lm_head`) | 756.5 MB / **2.070–2.215 ms** / **341.5–365.4 GB/s** | 1,386.9 MB / **3.794–3.854 ms** / **359.8–365.5 GB/s** |
+| **全重み GEMV 合計** | **14,911.1 MB / 42.720 ms / 349.0 GB/s (98.0%)** | **27,337.0 MB / 76.197 ms / 358.8 GB/s (100%)** |
 
 ---
 
@@ -155,11 +158,12 @@ M1 Max 生 DRAM 読み出し帯域天井: **356–362 GB/s**（理論バス 409.
   - **100% オン GPU Q4 PLE Lookup (`ple_ngram_lookup_q4`) ＆ `MTLResidencySet`**: 全 32.54 GB の重み・状態を GPU IOMMU へ事前常駐化し、1 トークン目のストールと ARC オーバーヘッドを排除。
   - **動的 1M コンテキスト & 高精度 QSA/RoPE (`qsa_indexer_score_long`, `qsa_indexer_select_long`, `qwen4_rope_sincos`)**: レイヤー別オンデマンド KV 拡張（`16K`→`1M`）、Q64 固定小数点 RoPE（`pos=1,048,575` 誤差 `2.81e-7`）、Bitonic Sort 付き 262,144 グループ決定論的 Top-512 インデクサ、1,024 スロット `idx_k_raw` リングバッファ、遅延動的 MTP KV を搭載。
   - **GPU 可視アトミックキャンセル**: ストップボタン押下・`Esc` で実行中の次トークンを GPU カーネル側で即座に安全中断し、KV / DeltaNet 状態整合性を 100% 維持。
-- **`engine/muse_glimmer/`（Muse-Glimmer-1.5-30B）**:
-  - **劣化ゼロ `Q8_sym_g64` コアレス GEMV ＆ 転置 HMMA GEMM (`mg_gemv_q8_4lpg_nr2`, `mg_gemv_q8_sk2_*`, `mg_gemm_q8_hmma_*`)**: FP16 非正規化丸めを避けるため生の `amax` を FP16 保持（`1/127` は FP32 エピローグで 1 回のみ乗算）し、M=1 デコードで **345–365.5 GB/s**、Prefill で **5.66 TFLOPS**（`64×64×64` HMMA）を実現。
-  - **Muse-Glimmer-1.5 アーキテクチャ完全再現**: 52 層（3:1 ハイブリッド `sliding_attention` W=2048 Q64 固定小数点 NEOX RoPE `θ=500000` + `full_attention` NoPE）、スケーレス埋め込み RMSNorm、Centered サンドイッチ RMSNorm（`1+w`、`eps=1e-5` / `1e-8`、`float4` ベクトル融合）、Plain `final_norm`、重みなし QK-Norm（`Q *= 3.87`）、要素別 Sigmoid 出力ゲート、融合 SwiGLU、`20 * tanh(x * 0.196116 / 20)` Softcap を厳密実装。
+- **`engine/muse_glimmer/`（Muse-Glimmer-1.5-30B & CHiPS-Abliterated）**:
+  - **ハードウェア限界 `Q4_g64_span` (17.6 GB) ＆ 劣化ゼロ `Q8_sym_g64` (30.0 GB) GEMV / HMMA**: `manifest.json` からテンソル単位で Q4/Q8 をゼロオーバーヘッド自動切替。`Q4_g64_span` は FP16 非正規化丸めを避けるため生の `span`・`bias` を保持（`1/15` はシフトレス IEEE-754 係数 `kS` に事前統合）し、**全重み GEMV 合計 349.0 GB/s（DRAM 天井の 98.0%）**・**22.30–22.43 tok/s**（`mlp_gu+SwiGLU` **360.7 GB/s**, `lm_head` **365.4 GB/s**）を達成。`Q8_sym_g64` は生の `amax` を保持し、**全重み GEMV 合計 358.8 GB/s**・**12.50–12.53 tok/s** を実現。
+  - **Muse-Glimmer-1.5 アーキテクチャ完全再現＆非 GEMV 高速化**: 52 層（3:1 ハイブリッド `sliding_attention` W=2048 Q64 固定小数点 NEOX RoPE `θ=500000` + `full_attention` NoPE）、1024 スレッド（32-SG）融合 `mg_post_norm_res_prenorm`（104 回/tok を `0.607 ms` へ 4.5× 高速化）、32-TG 短文専用 `mg_gqa_decode_short`（`kv_len <= 96` の 52 層を `0.455 ms` へ 2.6× 高速化）、重みなし QK-Norm（`Q *= 3.87`）、要素別 Sigmoid 出力ゲート、融合 SwiGLU、`20 * tanh(x * 0.196116 / 20)` Softcap を厳密実装。
+  - **HF safetensors ＆ GGUF 直接変換 (`convert_weights.py`)**: BF16 safetensors に加え GGUF（`BF16`/`F16`/`F32`/`Q8_0`）を直接読み込み、GGUF のインターリーブ RoPE Q/K を HF NEOX へ誤差 `0.00e+00` で逆置換・事前中心化 `(1+w)` Norm を正確に保持しつつ、`--quant q4|q8|q4_q8head` 生成およびトークナイザ／50層 Vision バイナリの自動リンクを実行。
   - **GQA-16 共有 KV Split-KV デコード Attention & 動的 1M Global KV (`mg_gqa_decode_splitkv`)**: 16 個の Q ヘッドに対し K/V をスレッドグループメモリへ 1 回のみ読み込み（KV DRAM 転送 1/16）、Global 層はレイヤー別 `16K`→`1M` GPU Blit 動的拡張＋最大 `128` 分割 Split-KV に対応し、Local 層は 4,096 スロット SWA リングバッファ（`& 4095`）により投機デコードのロールバックにも対応。
-  - **2-Deep パイプライン・オン GPU 厳密 Top-K/P（`T=1.0, top_p=0.95, top_k=64`）・Lossless PLD 投機デコード**: 公式サンプリング条件で **12.50 tok/s wall / 12.51 tok/s GPU（生 DRAM 天井の 95.9%, `cpu_fallbacks = 0`）** を達成し、n-gram Prompt Lookup Decoding による 100% ロスレス高速化も備えています。
+  - **2-Deep パイプライン・オン GPU 厳密 Top-K/P（`T=1.0, top_p=0.95, top_k=64`）・Lossless PLD 投機デコード**: 公式サンプリング条件で **22.30 tok/s（Q4, 93.4%）** / **12.50 tok/s（Q8, 95.9%）**（`cpu_fallbacks = 0`）を達成し、n-gram Prompt Lookup Decoding による 100% ビット完全一致高速化も備えています。
 
 ### 3. 100% ネイティブ C++ マルチモデル・トークナイザ / 推論ランナー / ローカル API (`app/Sources/Core/`)
 - **共通ネイティブ C++ トークナイザ (`LomTokenizer.h/.mm`)**: アーキテクチャごとにディスパッチする高速ネイティブトークナイザで、**Qwen4**（`tiktoken.model` + `encoding_qwen4.py` + XML Tool Calling, ~45 ms ロード）と **Muse-Glimmer-1.5**（28 MB `tokenizer.json` を直接パースする高速 JSON リーダー、202,048 語彙 + 439,802 明示 BPE マージ、公式 `chat_template.jinja` + ATEM Tool Calling 完全一致、~168 ms ロード）に対応。CJK・絵文字を絶対に破損しない `LomUTF8Stream` を内蔵します。
@@ -198,16 +202,17 @@ lom/
 │   │   ├── convert_weights.py          # BF16 safetensors → ゼロコピー qwen4_core.bin + manifest.json
 │   │   ├── convert_vision.py           # BF16 safetensors → ゼロコピー qwen4_vision.bin 変換
 │   │   └── ...                         # リパック・検証・プロファイル用スクリプト群
-│   └── muse_glimmer/                   # Muse-Glimmer-1.5-30B 劣化ゼロ Q8 ハードウェア限界 Metal バックエンド
+│   └── muse_glimmer/                   # Muse-Glimmer-1.5-30B & CHiPS-Abliterated Q4/Q8 ハードウェア限界 Metal バックエンド
 │       ├── Makefile                    # libmuse_glimmer_metal.dylib 単体ビルド用
 │       ├── README.md                   # Muse-Glimmer エンジン詳細ドキュメント・実測結果
 │       ├── muse_glimmer_api.h          # Muse-Glimmer 直接 C API + lom_muse_glimmer_backend()
-│       ├── muse_glimmer_engine.mm      # Metal パイプライン / MTLResidencySet / PLD / LOM アダプタ
+│       ├── muse_glimmer_engine.mm      # Metal パイプライン / Q4・Q8 自動切替 / MTLResidencySet / PLD / LOM アダプタ
 │       ├── muse_glimmer_vision.h/.mm   # ネイティブ 50層 Metal ViT-G/14 + Adapter + Projection
-│       ├── muse_glimmer_kernels.metal  # Q8_sym_g64 GEMV/HMMA・GQA-16 Split-KV・Sampler・ViT カーネル
-│       ├── convert_weights.py          # BF16 safetensors → ゼロコピー 30.0 GB Q8 muse_glimmer_core.bin
-│       ├── convert_vision.py           # BF16 safetensors → ゼロコピー 3.85 GB FP16 muse_glimmer_vision.bin
-│       ├── verify_and_bench.py         # 全52層 BF16・50層 Vision 一致検証・帯域内訳・PLD 計測
+│       ├── muse_glimmer_kernels.metal  # Q4_g64_span & Q8_sym_g64 GEMV/HMMA・GQA-16 Split-KV・Sampler・ViT カーネル
+│       ├── convert_weights.py          # HF safetensors / GGUF → ゼロコピー Q4 (17.6 GB) / Q8 (30.0 GB) 変換
+│       ├── convert_vision.py           # BF16 safetensors → ゼロコピー 3.85 GB FP16 muse_glimmer_vision.bin 変換
+│       ├── verify_and_bench.py         # 全52層 BF16 (HF/GGUF)・50層 Vision 一致検証・帯域内訳・PLD 計測
+│       ├── bench_q4.mm                 # DRAM ストリーミング Q4_g64_span GEMV / HMMA カーネルマイクロベンチ
 │       └── bench_q8.mm                 # Q8_sym_g64 GEMV / HMMA カーネルマイクロベンチマーク
 ├── app/                                # LOM.app — 100% ネイティブ macOS AppKit チャット＆エージェントアプリ
 │   ├── Resources/                      # Info.plist, LOM AppIcon.icns 生成スクリプト
@@ -291,6 +296,14 @@ python3 engine/muse_glimmer/convert_weights.py \
 python3 engine/muse_glimmer/convert_vision.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --out-path /path/to/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# Muse-Glimmer-1.5-30B-CHiPS-Abliterated GGUF → 超高速 17.6 GB Q4（または劣化ゼロ 30.0 GB Q8）変換
+python3 engine/muse_glimmer/convert_weights.py \
+  --src-dir /path/to/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
+  --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
+  --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
+  --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 ```
 
 ### ビルド・起動コマンド

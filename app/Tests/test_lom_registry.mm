@@ -94,9 +94,11 @@ int main() {
             [NSString stringWithFormat:@"lom_reg_test_%u", arc4random()]];
         NSString* explicitDir = [tmpRoot stringByAppendingPathComponent:@"explicit_q4"];
         NSString* legacyDir   = [tmpRoot stringByAppendingPathComponent:@"legacy_q4"];
+        NSString* mgQ4Dir     = [tmpRoot stringByAppendingPathComponent:@"mg_chips_q4"];
         NSString* customDir   = [tmpRoot stringByAppendingPathComponent:@"custom_dummy"];
         [fm createDirectoryAtPath:explicitDir withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:legacyDir   withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:mgQ4Dir     withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:customDir   withIntermediateDirectories:YES attributes:nil error:nil];
 
         [@"{\"arch\":\"qwen4\",\"core_file\":\"qwen4_core.bin\"}"
@@ -108,6 +110,10 @@ int main() {
              atomically:YES encoding:NSUTF8StringEncoding error:nil];
         [[NSData data] writeToFile:[legacyDir stringByAppendingPathComponent:@"qwen4_core.bin"] atomically:YES];
 
+        [@"{\"arch\":\"muse_glimmer\",\"model_name\":\"Muse-Glimmer-1.5-30B-CHiPS-Abliterated\",\"quant_scheme\":\"q4_g64_span\",\"core_file\":\"muse_glimmer_core.bin\"}"
+            writeToFile:[mgQ4Dir stringByAppendingPathComponent:@"manifest.json"]
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
         char detected[32] = {0};
         assert(lom_detect_arch(explicitDir.UTF8String, detected, sizeof(detected)) == 1);
         assert(strcmp(detected, "qwen4") == 0);
@@ -117,6 +123,11 @@ int main() {
         assert(lom_detect_arch(legacyDir.UTF8String, detected, sizeof(detected)) == 1);
         assert(strcmp(detected, "qwen4") == 0);
         printf("PASS: Legacy Qwen4 manifest (no 'arch' key) auto-detected as 'qwen4'\n");
+
+        memset(detected, 0, sizeof(detected));
+        assert(lom_detect_arch(mgQ4Dir.UTF8String, detected, sizeof(detected)) == 1);
+        assert(strcmp(detected, "muse_glimmer") == 0);
+        printf("PASS: Muse-Glimmer CHiPS-Abliterated Q4 manifest detected as 'muse_glimmer'\n");
 
         // 5. Verify dynamic registration of a second model backend
         static LomBackendOps dummyOps{};
