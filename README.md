@@ -55,7 +55,7 @@ M1 Max raw DRAM read bandwidth ceiling: **356–362 GB/s** (theoretical bus 409.
 
 ## Hardware-Limit Performance: `muse_glimmer` Backend (Apple M1 Max 64 GB)
 
-- **Supported Models**: `Muse-Glimmer-1.5-30B` (HF BF16 safetensors) and `Muse-Glimmer-1.5-30B-CHiPS-Abliterated` (direct GGUF → Metal conversion with automatic interleaved-RoPE Q/K unpermutation & pre-centered norm detection). Both support **Ultra-Fast `Q4_g64_span` (17.61 GB, 14.917 GB/tok)** and **Lossless `Q8_sym_g64` (30.03 GB, 27.343 GB/tok)** transparently from `manifest.json`, sharing the 50-layer ViT-G/14 Vision Encoder (`muse_glimmer_vision.bin`, 3.85 GB) and full **1,048,576 (1M)** dynamic context.
+- **Supported Models**: [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (HF BF16 safetensors) and [`Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF`](https://huggingface.co/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF) (direct GGUF → Metal conversion with automatic interleaved-RoPE Q/K unpermutation & pre-centered norm detection). Both support **Ultra-Fast `Q4_g64_span` (17.61 GB, 14.917 GB/tok)** and **Lossless `Q8_sym_g64` (30.03 GB, 27.343 GB/tok)** transparently from `manifest.json`, sharing the 50-layer ViT-G/14 Vision Encoder (`muse_glimmer_vision.bin`, 3.85 GB) and full **1,048,576 (1M)** dynamic context.
 - **Pre-Converted Weights (Hugging Face, ready to run with `LOM.app`)**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8) (self-contained `muse_glimmer_core.bin` 30.03 GB `Q8_sym_g64` + `muse_glimmer_vision.bin` 3.85 GB FP16 50-layer ViT-G/14 + tokenizer + `manifest.json`)
 
 M1 Max raw DRAM read ceiling: **356.23 GB/s**.
@@ -104,14 +104,15 @@ Both **Qwen4-35B-A3B** and **Muse-Glimmer-1.5-30B** support their full official 
 | **Qwen4 Full-1M QSA Top-512 (`262,144` groups)** | **512/512 exact sorted recall** (normal + extreme-outlier fallback + causal edge), **`1.973 ms/layer`** (`score 0.461 + select 1.512 ms`) |
 | **Muse-Glimmer Q64 RoPE (`pos = 1,048,575`)** | `max_q_err = 1.839e-06` (FP32), `max_k_err = 8.536e-04` (FP16) vs FP64 |
 | **Live Qwen4-35B-A3B @ `max_seq = 1,048,576`** | Initial GPU **`32.42 GB`** → prefill `16,380` tok (`400.6 tok/s`) → mid-stream `16,384 → 32,768` growth (`33.13 GB`, `82.97 tok/s`), **24/24 bit-exact greedy parity**, Save/Restore `max_logit_diff = 0.000000` (`cos_sim = 1.00000000`) |
-| **Live Muse-Glimmer-1.5-30B @ `max_seq = 1,048,576`** | Initial GPU **`30.52 GB`** → prefill `16,350`-tok Needle-in-a-Haystack (`85.4 tok/s`) → mid-stream `16,384 → 32,768` growth (`30.96 GB`, `11.76 tok/s`), **exact passkey `"749281"` recalled from >16.3K tokens back**, Save/Restore `max_logit_diff = 0.000000` |
-| **Live `LOM.app` GUI @ `1,048,576` Context** | **`12.50 tok/s` wall / `12.51 tok/s` GPU** (`0.07%` overhead, **`341.7 GB/s` = 95.9% DRAM ceiling**), `30.5 GB` GPU memory |
+| **Live Muse-Glimmer-1.5-30B (`Q8`) @ `max_seq = 1,048,576`** | Initial GPU **`30.52 GB`** → prefill `16,350`-tok Needle-in-a-Haystack (`85.4 tok/s`) → mid-stream `16,384 → 32,768` growth (`30.96 GB`, `11.76 tok/s`), **exact passkey `"749281"` recalled from >16.3K tokens back**, Save/Restore `max_logit_diff = 0.000000` |
+| **Live Muse-Glimmer-1.5-30B-CHiPS-Abliterated (`Q4`) @ `max_seq = 1,048,576`** | Initial GPU **`18.10 GB`** → prefill `16,376`-tok Needle-in-a-Haystack (`91.7 tok/s`) → mid-stream `16,384 → 32,768` growth (`18.53 GB`, `19.31 tok/s`), **exact passkey `"749281"` recalled from >16.3K tokens back**, Save/Restore `max_logit_diff = 0.000000` |
+| **Live `LOM.app` GUI @ `1,048,576` Context (`Q4` / `Q8`)** | **`21.61–21.64 tok/s`** (`0.11–0.13%` overhead, `18.1 GB` GPU, `Q4`) / **`12.50 tok/s`** (`0.07%` overhead, **`341.7 GB/s` = 95.9%**, `30.5 GB` GPU, `Q8`) |
 
 ---
 
 ## Agent Harnesses: Claude Code, OpenAI Codex & Hermes Agent × Any Local Model
 
-`LOM.app` decouples **Model** and **Agent Harness** orthogonally in the toolbar — any local Metal model (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5-30B`, etc.) can be freely paired with any harness against any local workspace folder:
+`LOM.app` decouples **Model** and **Agent Harness** orthogonally in the toolbar — any local Metal model (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5-30B`, `Muse-Glimmer-1.5-30B-CHiPS-Abliterated` Q4/Q8, etc.) can be freely paired with any harness against any local workspace folder:
 
 | Harness | Upstream CLI | Protocol Served In-Process by LOM | Key Controls |
 |---|---|---|---|
@@ -122,10 +123,11 @@ Both **Qwen4-35B-A3B** and **Muse-Glimmer-1.5-30B** support their full official 
 
 - **In-Process Loopback API Server (`LomLocalAPIServer.swift`)**: Starts lazily on `127.0.0.1` only when an agent harness runs, serving all three wire protocols directly from the already-pinned in-memory Metal GPU engine (no duplicate model loading, no external proxy), with a **3-slot API KV Prefix Cache** (Slot 0 System+Tools, Slot 1 Pre-Delta, Slot 2 Pre-Assistant) and automatic context compaction.
 - **Bit-Exact Native Tool Templates & Parser (`LomTokenizer.mm`, `LomToolCallParser.swift`)**: Formats tools using each model's exact official protocol — verified **841/841 exact token parity** against Hugging Face `AutoTokenizer` for Muse-Glimmer ATEM (`<|start|>assistant to=ToolName<|message|>...<|eom|>`) and official `encoding_qwen4.py` XML (`<tool_call>...</tool_call>`) for Qwen4 — and streams live thinking plus collapsible **Tool Activity Cards** (`ToolActivityCardView`) into the native AppKit chat timeline.
-- **Live End-to-End Verification (`Muse-Glimmer-1.5-30B Q8 Lossless` inside `LOM.app`)**:
-  - **× Claude Code**: 2 live `Bash` tool calls, **`12.22–12.35 tok/s`** (`334–338 GB/s`), `1,545–1,965 tok` KV prefix cache hit.
-  - **× OpenAI Codex**: 2 live `Shell` tool calls, **`11.93 tok/s`** (`326.2 GB/s`), `6,275 tok` Slot-2 KV prefix cache hit.
-  - **× Hermes Agent**: 2 live `terminal` tool calls, **`12.18 tok/s`** (`333.1 GB/s`), `5,720 tok` KV prefix cache hit.
+- **Live End-to-End Verification inside `LOM.app`**:
+  - **`Muse-Glimmer-1.5-30B-CHiPS-Abliterated (Q4 Ultra-Fast)` × Hermes Agent**: 2 live tools (`terminal` + `read_file`), **`20.14 tok/s`** (`300.4 GB/s`), `5,473 tok` KV prefix cache hit.
+  - **`Muse-Glimmer-1.5-30B (Q8 Lossless)` × Claude Code**: 2 live `Bash` tool calls, **`12.22–12.35 tok/s`** (`334–338 GB/s`), `1,545–1,965 tok` KV prefix cache hit.
+  - **`Muse-Glimmer-1.5-30B (Q8 Lossless)` × OpenAI Codex**: 2 live `Shell` tool calls, **`11.93 tok/s`** (`326.2 GB/s`), `6,275 tok` Slot-2 KV prefix cache hit.
+  - **`Muse-Glimmer-1.5-30B / CHiPS-Abliterated (Q8 Lossless)` × Hermes Agent**: 2 live tools (`terminal` / `read_file`), **`11.67–12.18 tok/s`** (`319.0–333.1 GB/s`), `5,635–5,720 tok` KV prefix cache hit.
 
 ---
 
@@ -173,7 +175,7 @@ No Python runtime, no external OCR tools, and zero impact on text-only speed. Fo
 
 ### 4. Zero-Overhead Native AppKit UI (`app/Sources/UI/`)
 - **AppKit + 30 Hz Coalesced Rendering (`LOM.app`)**: Drains the SPSC ring at 30 Hz (configurable to 15 Hz / 60 Hz) and appends `O(|delta|)` text into `NSTextStorage`. Timers stop completely when idle (**0.0% idle CPU**).
-- **Multi-Model × Harness Toolbar**: Auto-discovers converted LOM model directories (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5-30B`, etc.), pairs any model with `Direct Chat` / `Claude Code` / `Codex` / `Hermes Agent`, dynamically adapts toolbar controls (`Off/Low/High/XHigh` vs `Low/Med/High/XHigh` reasoning effort, 4K–1M dynamic context, workspace selector, recommended per-architecture sampling defaults), and switches models seamlessly.
+- **Multi-Model × Harness Toolbar**: Reads `manifest.json` (`model_name`, `quant_scheme`, `arch`) to auto-discover all converted LOM models under `~/Models/` (`Muse-Glimmer-1.5-30B CHiPS-Abliterated (Q4)` / `(Q8)`, `Muse-Glimmer-1.5-30B (Q8 Lossless)`, `Qwen4-35B-A3B`, etc.), pairs any model with `Direct Chat` / `Claude Code` / `Codex` / `Hermes Agent`, dynamically adapts toolbar controls (`Off/Low/High/XHigh` vs `Low/Med/High/XHigh` reasoning effort, 4K–1M dynamic context, workspace selector, recommended per-architecture sampling defaults), and switches models seamlessly.
 - **Rich Multimodal & Agent UX, Full IME Support & Live Hardware Telemetry**: Drag-and-drop / clipboard paste for images & PDFs, collapsible Thinking blocks & Tool Activity cards, `hasMarkedText()` CJK IME guard, syntax-highlighted code cards with copy buttons, live Wall/GPU tok/s & DRAM bandwidth telemetry, and a one-click 100-token hardware benchmark.
 
 ---
@@ -272,9 +274,9 @@ See [`training/qwen4/README.md`](training/qwen4/README.md) for full reproduction
 ## Building & Running
 
 ### Requirements
-- Apple Silicon Mac (unified memory sized to target model; 48–64 GB recommended for 30B–35B models)
+- Apple Silicon Mac (unified memory sized to target model: **24–32 GB+** for `Q4_g64` 30B (~18.1 GB GPU at 1M dynamic KV), **48–64 GB** recommended for `Q8` 30B or `Qwen4-35B`)
 - macOS 15+, Xcode Command Line Tools
-- Converted LOM model weights under `~/Models/` (e.g. `~/Models/Qwen4-35B-A3B-metal/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`) and tokenizer files. All converted LOM models under `~/Models/` are auto-discovered and switchable from the toolbar.
+- Converted LOM model weights under `~/Models/` (e.g. `~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4/`, `~/Models/Muse-Glimmer-1.5-30B-Metal-Q8/`, `~/Models/Qwen4-35B-A3B-metal/`) and tokenizer files. All converted LOM models under `~/Models/` are auto-discovered and switchable from the toolbar.
 - Optional Agent Harness CLIs (only required when using that harness mode): `claude` (Claude Code), `codex` (OpenAI Codex), and/or `hermes` (Nous Research Hermes Agent).
 
 ```bash
@@ -282,23 +284,26 @@ See [`training/qwen4/README.md`](training/qwen4/README.md) for full reproduction
 hf download mitmul/Muse-Glimmer-1.5-30B-Metal-Q8 \
   --local-dir ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
 
-# Option B: Convert from original BF16 safetensors locally
+# Option B: Convert from original HF BF16 safetensors or GGUF locally
 # Qwen4-35B-A3B BF16 vision weights -> zero-copy 894 MB Metal binary
 python3 engine/qwen4/convert_vision.py \
   --src-dir /path/to/Qwen--Qwen4-35B-A3B \
   --out-path /path/to/Qwen4-35B-A3B-metal/qwen4_vision.bin
 
-# Muse-Glimmer-1.5-30B BF16 weights -> lossless 30.0 GB Q8 + 3.85 GB 50L Vision binaries
+# Muse-Glimmer-1.5-30B BF16 safetensors -> lossless 30.0 GB Q8 (or --quant q4 for 17.6 GB) + 3.85 GB 50L Vision binaries
 python3 engine/muse_glimmer/convert_weights.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
-  --out-dir /path/to/Muse-Glimmer-1.5-30B-metal
+  --out-dir ~/Models/Muse-Glimmer-1.5-30B-metal
 python3 engine/muse_glimmer/convert_vision.py \
   --src-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
-  --out-path /path/to/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+  --out-path ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 
-# Muse-Glimmer-1.5-30B-CHiPS-Abliterated GGUF -> Ultra-Fast 17.6 GB Q4 (or Lossless 30.0 GB Q8)
+# Muse-Glimmer-1.5-30B-CHiPS-Abliterated GGUF -> Ultra-Fast 17.6 GB Q4 (use --quant q8 for 30.0 GB Lossless)
+hf download Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf \
+  --local-dir ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
 python3 engine/muse_glimmer/convert_weights.py \
-  --src-dir /path/to/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  --src-dir ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
   --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
   --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
@@ -330,19 +335,23 @@ make tests
 
 # 3. 1M (1,048,576) GPU kernel test (Q64 RoPE + 262,144-group QSA Top-512) & live dynamic KV growth test
 ./build/test_long_context
+./build/test_long_context --muse ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4
 ./build/test_long_context --muse ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
 ./build/test_long_context --qwen4 ~/Models/Qwen4-35B-A3B-metal
 
 # 4. Engine numerical parity, multi-turn snapshots, cancellation & GPU sampling
 ./build/test_engine_accuracy
 python3 engine/muse_glimmer/verify_and_bench.py
+python3 engine/muse_glimmer/verify_and_bench.py \
+  --metal-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
+  --ref-src ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
 
 # 5. Head-to-head Sync vs Pipelined GPU vs LomSessionRunner benchmark
 ./build/bench_zero_overhead
 
 # 6. Live GUI end-to-end self-test (any model × Direct Chat / Claude Code / Codex / Hermes Agent, text / image / PDF)
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --effort off
-./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8 --effort low --screenshot /tmp/ui_mg.png
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --harness direct --effort off
+./build/LOM.app/Contents/MacOS/LOM --self-test-ui --harness direct --model ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 --effort low --screenshot /tmp/ui_mg_q4.png
 ./build/LOM.app/Contents/MacOS/LOM --self-test-ui --model ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8 --harness claude --workspace . --self-test-prompt "List files in this directory"
 ```
 

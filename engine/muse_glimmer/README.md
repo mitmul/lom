@@ -4,9 +4,10 @@
 
 **超高速 `Q4_g64_span`（17.61 GB, `22.30–22.43 tok/s`, 生 DRAM 天井の 93.4% / GEMV 単体 98.0%）** と **公称ベンチマーク劣化ゼロ `Q8_sym_g64`（30.03 GB, `12.45–12.53 tok/s`, 生 DRAM 天井の 95.3–96.2%）** の両方を `manifest.json` によりゼロオーバーヘッド自動切替でサポートし、Hugging Face BF16 safetensors および GGUF（`BF16`/`F16`/`F32`/`Q8_0`）からの直接変換に対応します。
 
-- **公開済みモデル重み（Hugging Face）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB + `muse_glimmer_vision.bin` 3.85 GB + トークナイザ + `manifest.json` 同梱）
+- **対応ベース／派生モデル（Hugging Face）**: [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) / [`Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF`](https://huggingface.co/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF)
+- **公開済み変換モデル（Hugging Face）**: [`mitmul/Muse-Glimmer-1.5-30B-Metal-Q8`](https://huggingface.co/mitmul/Muse-Glimmer-1.5-30B-Metal-Q8)（`muse_glimmer_core.bin` 30.03 GB + `muse_glimmer_vision.bin` 3.85 GB + トークナイザ + `manifest.json` 同梱）
 
-> 重みファイル（`*.bin`, `*.safetensors`, `*.gguf`）はリポジトリに含めず、リポジトリ外（`/Users/shunta/Models/` 配下）に配置します。元チェックポイント（`/Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B`, `/Users/shunta/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF`）は読み取り専用で一切変更しません。
+> 重みファイル（`*.bin`, `*.safetensors`, `*.gguf`）はリポジトリに含めず、リポジトリ外（`~/Models/` 配下）に配置します。元チェックポイント（`~/Models/meta-models--Muse-Glimmer-1.5-30B`, `~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF` 等）は読み取り専用で一切変更しません。
 
 ## 構成
 
@@ -30,22 +31,28 @@
 hf download mitmul/Muse-Glimmer-1.5-30B-Metal-Q8 \
   --local-dir ~/Models/Muse-Glimmer-1.5-30B-Metal-Q8
 
-# 1B. または元の BF16 チェックポイントからローカル変換（元モデルは無改変）
+# 1B. または元の BF16 チェックポイントからローカル変換（元モデルは無改変; --quant q8|q4|q4_q8head）
 python3 engine/muse_glimmer/convert_weights.py \
-  --src-dir /Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B \
-  --out-dir /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal
+  --src-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B \
+  --out-dir ~/Models/Muse-Glimmer-1.5-30B-metal
 
 python3 engine/muse_glimmer/convert_vision.py \
-  --src-dir /Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B \
-  --out-path /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+  --src-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B \
+  --out-path ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 
 # 1C. GGUF（CHiPS-Abliterated 等）から超高速 Q4（17.6 GB）または劣化ゼロ Q8（30.0 GB）へ直接変換
+hf download Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf \
+  --local-dir ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
+
 python3 engine/muse_glimmer/convert_weights.py \
-  --src-dir /Users/shunta/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
-  --out-dir /Users/shunta/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
+  --src-dir ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF \
+  --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
-  --tokenizer-dir /Users/shunta/Models/meta-models--Muse-Glimmer-1.5-30B \
-  --vision-bin /Users/shunta/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+  --tokenizer-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B \
+  --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# （劣化ゼロ Q8 版を作る場合は --quant q8 --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal）
 
 # 2. ビルド（バックエンド単体または統合エンジン + LOM.app）
 make -C engine/muse_glimmer
@@ -55,8 +62,8 @@ make all
 # 3. 数値一致検証・ベンチマーク実行
 python3 engine/muse_glimmer/verify_and_bench.py
 python3 engine/muse_glimmer/verify_and_bench.py \
-  --metal-dir /Users/shunta/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
-  --ref-src /Users/shunta/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
+  --metal-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal-q4 \
+  --ref-src ~/Models/Kujirachan--Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
 ```
 
 ## 実測結果（Apple M1 Max / 64GB Unified Memory）
@@ -83,3 +90,14 @@ python3 engine/muse_glimmer/verify_and_bench.py \
 | Prefill（512 tok） | **122.1 tok/s** (`4,192 ms`) | **121.3–124.6 tok/s** (`4,108–4,222 ms`) |
 | Lossless PLD（コード編集タスク） | **100% BIT-EXACT** | **11.83–12.92 tok/s** (`1.04–1.06×` vs M=1) |
 | ライブ `LOM.app` Direct Chat / Hermes Agent | **21.61–21.64 tok/s** (UI 遅延 `0.11–0.13%`) / **20.14 tok/s** (2 ツール, `5,473 tok` KV ヒット) | **12.50 tok/s** (UI 遅延 `0.06–0.08%`) / **11.67–12.18 tok/s** (2 ツール, `5,635–5,720 tok` KV ヒット) |
+
+### コンポーネント別 M=1 GEMV DRAM 帯域内訳（全52層 + 独立 `lm_head`）
+
+| コンポーネント | `Q4_g64_span` 転送量 / 時間 / 実効帯域 | `Q8_sym_g64` 転送量 / 時間 / 実効帯域 |
+|---|---:|---:|
+| `52x attn_qkvg  [8704×6656]` (`q4_4lpg_nr4` / `q8_4lpg_nr2`) | 1,694.6 MB / **5.005 ms** / **338.6 GB/s** | 3,106.7 MB / **8.940–9.005 ms** / **345.0–347.5 GB/s** |
+| `52x attn_o     [6656×4096]` (`q4_sk2_4lpg_nr2` / `q8_sk2_nr2`) | 797.4 MB / **2.437 ms** / **327.2 GB/s** | 1,462.0 MB / **4.095–4.283 ms** / **341.3–357.0 GB/s** |
+| `52x mlp_gu+act [39936×6656]` (`q4_4lpg_swiglu` / `q8_sk2_swiglu`) | 7,775.1 MB / **21.557 ms** / **360.7 GB/s** | 14,254.3 MB / **39.247–40.357 ms** / **353.2–363.2 GB/s** |
+| `52x mlp_down   [6656×19968]` (`q4_sk2_4lpg_nr2` / `q8_sk2_nr2`) | 3,887.5 MB / **11.506 ms** / **337.9 GB/s** | 7,127.1 MB / **20.056–20.646 ms** / **345.2–355.4 GB/s** |
+| `1x  lm_head    [202048×6656]` (`q4_4lpg_lm_head` / `q8_sk2_lm_head`) | 756.5 MB / **2.070–2.215 ms** / **341.5–365.4 GB/s** | 1,386.9 MB / **3.794–3.854 ms** / **359.8–365.5 GB/s** |
+| **全重み GEMV 合計** | **14,911.1 MB / 42.720 ms / 349.0 GB/s (98.0%)** | **27,337.0 MB / 76.197 ms / 358.8 GB/s (100%)** |
