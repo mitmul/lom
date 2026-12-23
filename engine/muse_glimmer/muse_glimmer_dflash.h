@@ -38,7 +38,21 @@ static constexpr uint32_t kDfVocab     = 202048;
 static constexpr uint32_t kDfTiles     = 6314;
 
 struct Ref { size_t off = 0, nbytes = 0; };
-struct Mat { id<MTLBuffer> buf = nil; size_t q = 0, s = 0; bool is_q4 = false; };
+// Sequence position of a pass: a value, or a buffer the CPU fills in after encoding and before the commit.
+struct PassPos {
+    uint32_t      value = 0;
+    id<MTLBuffer> buf   = nil;
+    size_t        off   = 0;
+    PassPos(uint32_t v) : value(v) {}
+    PassPos(id<MTLBuffer> b, size_t o) : buf(b), off(o) {}
+    void bind(id<MTLComputeCommandEncoder> enc, NSUInteger idx) const {
+        if (buf) [enc setBuffer:buf offset:off atIndex:idx];
+        else     [enc setBytes:&value length:4 atIndex:idx];
+    }
+};
+
+static constexpr size_t kNotTiled = ~size_t(0);
+struct Mat { id<MTLBuffer> buf = nil; size_t q = 0, s = 0; bool is_q4 = false; size_t tiled = kNotTiled; }; // tiled: scales in FewRow::buf_tiled
 
 struct DfLayer {
     Ref input_norm, post_norm, q_norm, k_norm, attn_base, mlp_base;
@@ -46,14 +60,20 @@ struct DfLayer {
 };
 
 // Mirrors of the Metal structs
-struct DfRound        { uint32_t pos; int32_t anchor; uint32_t n_acc; uint32_t fallback; };
+struct DfRound        { uint32_t pos; int32_t anchor; uint32_t n_acc; uint32_t fallback; int32_t path[16], tok[16]; };
+struct DfTree {
+    int32_t tok[16]; uint32_t depth[16], parent[16], anc[16], first[16]; float value[16];
+    int32_t q_id[16][16]; float q_p[16][16];
+};
 struct DfAcceptParams { uint32_t M, base_pos; float temperature, top_p; uint32_t top_k, pad[3]; };
-struct DfWalkParams   { uint32_t steps; float temperature; uint32_t pad[2]; };
+struct DfTreeParams   { uint32_t rows, steps, max_children; float temperature; };
 
 struct FewRow {
-    id<MTLComputePipelineState> q4_4x1_k2 = nil, q4_2x1_k2 = nil, q4_4x1_k4 = nil, q4_4x1_k8 = nil, q4_4x2_k4 = nil, q4_2x2_k8 = nil;
+    id<MTLComputePipelineState> q4_4x1_k2 = nil, q4_2x1_k2 = nil, q4_4x1_k4 = nil, q4_4x2_k4 = nil, q4_2x2_k8 = nil;
     id<MTLComputePipelineState> q8_4x1_k8 = nil, q8_2x1_k8 = nil, q8_4x2_k1 = nil, q8_4x2_k4 = nil, q8_2x2_k8 = nil;
+    id<MTLComputePipelineState> q4_tiled_k4 = nil, q4_tiled_k8 = nil, q8_tiled_k4 = nil, q8_tiled_k8 = nil;
     id<MTLBuffer> buf_tile_max = nil; // [16, 6314] float
+    id<MTLBuffer> buf_tiled    = nil; // scales re-ordered to [N / 32][K / 64][32 rows] for passes of up to 8 rows
 };
 
 struct Drafter {
@@ -70,7 +90,7 @@ struct Drafter {
     DfLayer layers[kDfLayers];
 
     id<MTLComputePipelineState> pso_tap = nil, pso_norm = nil, pso_embed = nil, pso_conv_pre = nil, pso_conv_post = nil,
-                                pso_ctx_store = nil, pso_qkv_prep = nil, pso_attn = nil, pso_walk = nil;
+                                pso_ctx_store = nil, pso_qkv_prep = nil, pso_attn = nil, pso_tree = nil;
 
     id<MTLBuffer> buf_ctx_k = nil, buf_ctx_v = nil; // [5, 8, 4096, 128] FP16
     id<MTLBuffer> buf_taps = nil;                   // [512, 5, 6656] FP16
@@ -80,13 +100,15 @@ struct Drafter {
     id<MTLBuffer> buf_qkv = nil, buf_Q = nil, buf_kb = nil, buf_vb = nil, buf_attn = nil, buf_act = nil;
     id<MTLBuffer> buf_logits = nil;                 // [15, vocab]
     id<MTLBuffer> buf_hp = nil, buf_cand_id = nil, buf_cand_val = nil, buf_cand_n = nil;
-    id<MTLBuffer> buf_draft = nil, buf_conf = nil, buf_qp = nil, buf_draft_rnd = nil;
-    id<MTLBuffer> buf_round = nil;                  // DfRound
+    id<MTLBuffer> buf_draft_rnd = nil;              // [16]
+    id<MTLBuffer> buf_tree[2] = {nil, nil};         // DfTree: the one being verified and the one being drafted
+    uint32_t      tree_cur = 0;                     // index of the latest drafted tree
+    id<MTLBuffer> buf_round = nil;                  // DfRound, k_norm table at +256
 
     // Ring positions [ctx_lo, ctx_hi) hold valid context K/V.
     uint32_t ctx_lo = 0, ctx_hi = 0;
 
-    const DfRound* round() const { return (const DfRound*)buf_round.contents; }
+    const DfTree& tree() const { return *(const DfTree*)buf_tree[tree_cur].contents; }
 };
 
 static inline void mem_barrier(id<MTLComputeCommandEncoder> enc) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
@@ -102,7 +124,11 @@ static void encode_fewrow(const FewRow& F, id<MTLComputeCommandEncoder> enc, con
     id<MTLComputePipelineState> pso;
     uint32_t nt, sk;
     auto pick = [&](id<MTLComputePipelineState> p, uint32_t t, uint32_t k) { pso = p; nt = t; sk = k; };
-    if (q4) {
+    const bool tiled = !wide && W.tiled != kNotTiled;
+    if (tiled) {
+        const bool k4 = big || (!q4 && N >= 4096u);
+        pick(q4 ? (k4 ? F.q4_tiled_k4 : F.q4_tiled_k8) : (k4 ? F.q8_tiled_k4 : F.q8_tiled_k8), 4, k4 ? 4 : 8);
+    } else if (q4) {
         if (wide)      big ? pick(F.q4_4x2_k4, 4, 4) : pick(F.q4_2x2_k8, 2, 8);
         else if (big)  pick(F.q4_4x1_k2, 4, 2);
         else           K > 16384u ? pick(F.q4_2x1_k2, 2, 2) : pick(F.q4_4x1_k4, 4, 4);
@@ -113,7 +139,7 @@ static void encode_fewrow(const FewRow& F, id<MTLComputeCommandEncoder> enc, con
     const uint32_t nsg = std::max(4u, sk), rows_tg = 8u * nt * nsg / sk, mt = wide ? 16u : 8u;
     [enc setComputePipelineState:pso];
     [enc setBuffer:W.buf offset:W.q atIndex:0];
-    [enc setBuffer:W.buf offset:W.s atIndex:1];
+    [enc setBuffer:(tiled ? F.buf_tiled : W.buf) offset:(tiled ? W.tiled : W.s) atIndex:1];
     [enc setBuffer:X offset:offX atIndex:2];
     [enc setBuffer:Y offset:offY atIndex:3];
     [enc setBuffer:Yh offset:0 atIndex:4];
@@ -124,6 +150,35 @@ static void encode_fewrow(const FewRow& F, id<MTLComputeCommandEncoder> enc, con
     [enc setBuffer:F.buf_tile_max offset:0 atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, (M + mt - 1u) / mt, 1)
         threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1, 1)];
+}
+
+// Build buf_tiled for all listed matrices (N a multiple of 32) and record each one's offset.
+struct TileJob { const uint8_t* src; size_t* out; uint32_t N, K; bool is_q4; };
+static bool build_tiled_scales(id<MTLDevice> dev, FewRow& F, const std::vector<TileJob>& jobs) {
+    std::vector<size_t> off;
+    size_t total = 0;
+    for (const TileJob& j : jobs) {
+        off.push_back(total);
+        total = (total + (size_t)j.N * (j.K / 64u) * (j.is_q4 ? 4u : 2u) + 16383u) & ~size_t(16383);
+    }
+    F.buf_tiled = [dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+    if (!F.buf_tiled) return false;
+    for (size_t i = 0; i < jobs.size(); i++) {
+        const TileJob& j = jobs[i];
+        const size_t kg = j.K / 64u;
+        uint8_t* dst = (uint8_t*)F.buf_tiled.contents + off[i];
+        auto run = [&](auto* D0, const auto* S0) {
+            dispatch_apply(j.N / 32u, DISPATCH_APPLY_AUTO, ^(size_t t) {
+                auto* d = D0 + t * kg * 32u;
+                const auto* s = S0 + t * kg * 32u;
+                for (size_t r = 0; r < 32u; r++) for (size_t g = 0; g < kg; g++) d[g * 32u + r] = s[r * kg + g];
+            });
+        };
+        if (j.is_q4) run((uint32_t*)dst, (const uint32_t*)j.src);
+        else         run((uint16_t*)dst, (const uint16_t*)j.src);
+        *j.out = off[i];
+    }
+    return true;
 }
 
 static void encode_tap(const Drafter& D, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> X, uint32_t M, uint32_t tap) {
@@ -142,23 +197,29 @@ static void encode_norm(const Drafter& D, id<MTLComputeCommandEncoder> enc, id<M
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(832, 1, 1)];
 }
 
-// Context projection of M tapped rows at positions pos0..pos0+M-1 into the ring. gemm(W, X, Y, M, N, K) must handle M up to 512.
+// Context projection of M tapped rows into buf_ctx_f. gemm(W, X, Y, M, N, K) must handle M up to 512.
 template <typename Gemm>
-static void encode_context(const Drafter& D, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> turns, uint32_t M, uint32_t pos0, Gemm gemm) {
+static void encode_context(const Drafter& D, id<MTLComputeCommandEncoder> enc, uint32_t M, Gemm gemm) {
     gemm(D.fc, D.buf_taps, D.buf_ctx_f, M, kDfH, kDfTaps * kDfH);
     mem_barrier(enc);
     encode_norm(D, enc, D.buf_ctx_f, D.hidden_norm, D.buf_ctx_h, M);
     mem_barrier(enc);
     gemm(D.ctx_kv, D.buf_ctx_h, D.buf_ctx_f, M, kDfLayers * 2048u, kDfH);
-    mem_barrier(enc);
-    // k_norm of the 5 layers is gathered into one [5, 128] table at load time (end of buf_draft_rnd's sibling)
+}
+
+// Store projected rows as ring positions pos0, pos0 + 1, ...: all M rows in order, or (use_path) the committed rows of
+// the last round.
+static void encode_context_store(const Drafter& D, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> turns, uint32_t M, const PassPos& pos0, bool use_path) {
+    uint32_t up = use_path ? 1u : 0u;
     [enc setComputePipelineState:D.pso_ctx_store];
     [enc setBuffer:D.buf_ctx_f offset:0 atIndex:0];
     [enc setBuffer:D.buf_round offset:256 atIndex:1];
     [enc setBuffer:turns offset:0 atIndex:2];
     [enc setBuffer:D.buf_ctx_k offset:0 atIndex:3];
     [enc setBuffer:D.buf_ctx_v offset:0 atIndex:4];
-    [enc setBytes:&pos0 length:4 atIndex:5];
+    pos0.bind(enc, 5);
+    [enc setBuffer:D.buf_round offset:0 atIndex:6];
+    [enc setBytes:&up length:4 atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(kDfLayers * 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -172,10 +233,11 @@ static void encode_conv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     [enc dispatchThreads:MTLSizeMake(kDfH / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-// Draft B - 1 tokens after round()->anchor at round()->pos (both may be produced earlier in the same command buffer).
+// Draft a tree of `rows` rows (anchor included) with block size B after the anchor in buf_round, into buf_tree[out].
+// The round state may be produced earlier in the same command buffer.
 static void encode_draft(const Drafter& D, const FewRow& F, id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso_topk,
                          id<MTLBuffer> embed_buf, size_t embed_off, const Mat& lm_head, id<MTLBuffer> turns,
-                         uint32_t B, float temperature) {
+                         uint32_t B, uint32_t rows, uint32_t max_children, float temperature, uint32_t out) {
     const uint32_t ctx_lo = D.ctx_lo;
     [enc setComputePipelineState:D.pso_embed];
     [enc setBuffer:embed_buf offset:embed_off atIndex:0];
@@ -260,8 +322,8 @@ static void encode_draft(const Drafter& D, const FewRow& F, id<MTLComputeCommand
     [enc setBytes:&stride length:4 atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(steps, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     mem_barrier(enc);
-    DfWalkParams wp{steps, temperature, {0, 0}};
-    [enc setComputePipelineState:D.pso_walk];
+    DfTreeParams tp{rows, steps, max_children, temperature};
+    [enc setComputePipelineState:D.pso_tree];
     [enc setBuffer:D.buf_cand_id offset:0 atIndex:0];
     [enc setBuffer:D.buf_cand_val offset:0 atIndex:1];
     [enc setBuffer:D.buf_hp offset:0 atIndex:2];
@@ -269,10 +331,9 @@ static void encode_draft(const Drafter& D, const FewRow& F, id<MTLComputeCommand
     [enc setBuffer:D.buf_w offset:D.succ_cb.off atIndex:4];
     [enc setBuffer:D.buf_round offset:0 atIndex:5];
     [enc setBuffer:D.buf_draft_rnd offset:0 atIndex:6];
-    [enc setBuffer:D.buf_draft offset:0 atIndex:7];
-    [enc setBuffer:D.buf_conf offset:0 atIndex:8];
-    [enc setBuffer:D.buf_qp offset:0 atIndex:9];
-    [enc setBytes:&wp length:sizeof(wp) atIndex:10];
+    [enc setBuffer:D.buf_tree[out] offset:0 atIndex:7];
+    [enc setBytes:&tp length:sizeof(tp) atIndex:8];
+    [enc setBuffer:D.buf_cand_n offset:0 atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 }
 
@@ -358,9 +419,9 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
     D->pso_embed = make_pso(@"mg_df_embed");           D->pso_conv_pre = make_pso(@"mg_df_conv_pre");
     D->pso_conv_post = make_pso(@"mg_df_conv_post");   D->pso_ctx_store = make_pso(@"mg_df_ctx_store");
     D->pso_qkv_prep = make_pso(@"mg_df_qkv_prep");     D->pso_attn = make_pso(@"mg_df_attn");
-    D->pso_walk = make_pso(@"mg_df_walk");
+    D->pso_tree = make_pso(@"mg_df_tree");
     if (!D->pso_tap || !D->pso_norm || !D->pso_embed || !D->pso_conv_pre || !D->pso_conv_post || !D->pso_ctx_store ||
-        !D->pso_qkv_prep || !D->pso_attn || !D->pso_walk) { destroy(D); return nullptr; }
+        !D->pso_qkv_prep || !D->pso_attn || !D->pso_tree) { destroy(D); return nullptr; }
 
     auto mk = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n, 256u) options:MTLResourceStorageModeShared]; };
     const size_t B = kDfMaxBlock;
@@ -375,7 +436,8 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
     D->buf_attn = mk(B * 4096u * 2u); D->buf_act = mk(B * kDfInterm * 2u);
     D->buf_logits = mk((B - 1u) * kDfVocab * 4u); D->buf_hp = mk(B * 256u * 4u);
     D->buf_cand_id = mk(B * 16u * 4u); D->buf_cand_val = mk(B * 16u * 4u); D->buf_cand_n = mk(B * 4u);
-    D->buf_draft = mk(B * 4u); D->buf_conf = mk(B * 4u); D->buf_qp = mk(B * 16u * 4u); D->buf_draft_rnd = mk(B * 4u);
+    D->buf_draft_rnd = mk(B * 4u);
+    for (id<MTLBuffer> __strong& b : D->buf_tree) { b = mk(sizeof(DfTree)); if (b) memset(b.contents, 0, b.length); }
     D->buf_round = mk(256u + kDfLayers * 128u * 4u);
     if (!D->buf_ctx_k || !D->buf_ctx_v || !D->buf_taps || !D->buf_ctx_f || !D->buf_logits || !D->buf_round) { destroy(D); return nullptr; }
     memset(D->buf_round.contents, 0, D->buf_round.length);
@@ -388,7 +450,7 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
 static std::vector<id<MTLBuffer>> all_buffers(const Drafter& D) {
     return {D.buf_w, D.buf_ctx_k, D.buf_ctx_v, D.buf_taps, D.buf_ctx_h, D.buf_ctx_f, D.buf_X, D.buf_h, D.buf_y, D.buf_out, D.buf_coeff,
             D.buf_qkv, D.buf_Q, D.buf_kb, D.buf_vb, D.buf_attn, D.buf_act, D.buf_logits, D.buf_hp, D.buf_cand_id, D.buf_cand_val,
-            D.buf_cand_n, D.buf_draft, D.buf_conf, D.buf_qp, D.buf_draft_rnd, D.buf_round};
+            D.buf_cand_n, D.buf_draft_rnd, D.buf_tree[0], D.buf_tree[1], D.buf_round};
 }
 
 } // namespace mgdf

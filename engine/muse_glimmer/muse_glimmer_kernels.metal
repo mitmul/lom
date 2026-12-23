@@ -1465,7 +1465,8 @@ kernel void mg_qkv_prep(
     device const DecodeCtrl* ctrl          [[buffer(5)]],
     constant uint&           pos_start     [[buffer(6)]],
     constant uint&           kv_cap        [[buffer(7)]], // 4096 for local SWA, dynamic kv_cap for global
-    constant uint&           is_local      [[buffer(8)]], // 1 => apply RoPE & ring buffer slot = pos & 4095
+    constant uint&           is_local      [[buffer(8)]], // 1 => apply RoPE & ring buffer slot = cell & 4095
+    device const uint*       depth         [[buffer(9)]], // [M] position of row m relative to pos_start (m unless a draft tree)
     uint2 tg_id [[threadgroup_position_in_grid]],         // tg_id.x = 0..33, tg_id.y = 0..M-1
     uint  tid   [[thread_index_in_threadgroup]],          // 0..127
     uint  sg_id [[simdgroup_index_in_threadgroup]],       // 0..3
@@ -1473,7 +1474,7 @@ kernel void mg_qkv_prep(
 ) {
     if (ctrl->abort != 0) return;
     uint m = tg_id.y;
-    uint pos = pos_start + m;
+    uint pos = pos_start + depth[m];
     device const float* row = qkvg + (size_t)m * kQKVG;
     threadgroup float tg_sq[4];
     threadgroup float tg_vec[128];
@@ -1514,7 +1515,8 @@ kernel void mg_qkv_prep(
             val = (tid < 64u) ? (tg_vec[tid] * c - tg_vec[tid + 64u] * s)
                               : (tg_vec[tid] * c + tg_vec[tid - 64u] * s);
         }
-        uint slot = (is_local != 0u) ? (pos & kSWABufMask) : pos;
+        uint cell = pos_start + m;
+        uint slot = (is_local != 0u) ? (cell & kSWABufMask) : cell;
         size_t dst_off = ((size_t)kvh * kv_cap + slot) * kHeadDim + tid;
         K_cache[dst_off] = half(val);
         V_cache[dst_off] = half(vv);
@@ -2510,7 +2512,10 @@ inline ushort mg_mma_fn(ushort l) { return ((l >> 2) & 2) * 2 + (l & 1) * 2; }
 // NT: 8-row weight tiles per simdgroup, RT: 8-row X tiles, SK: simdgroups sharing one row tile (split K).
 // epilogue_mode: 0 = plain, 1 = SwiGLU, 2 = softcap + tile max, 3 = plain + tile max (2 and 3 need NT = 4)
 // N must be a multiple of 8 * NT.
-template<short NT, short RT, short SK, bool Q4, short GC>
+// TS: W_s is the re-ordered copy [N / 32][K / 64][32 rows] (NT = 4 only). In file order every 128-byte line of scales is
+// touched by many loop iterations, and DRAM delivers it again each time the system cache does not retain it (11% extra
+// traffic at Q8, 29% at Q4).
+template<short NT, short RT, short SK, bool Q4, short GC, bool TS>
 [[kernel]] void mg_gemm_fewrow(
     device const uint*   W_q [[buffer(0)]],
     device const half*   W_s [[buffer(1)]],
@@ -2537,11 +2542,12 @@ template<short NT, short RT, short SK, bool Q4, short GC>
     constexpr short WL = Q4 ? 2 : 4;  // words per lane per group
 
     device const uint* wp[NT];
-    device const half* sp[NT];
+    device const half* sp[TS ? 1 : NT];
+    if (TS) sp[0] = W_s + ((size_t)n0 * kg + fm) * (Q4 ? 2 : 1);
     MG_UNROLL for (short t = 0; t < NT; t++) {
         uint n = n0 + 8u * t + fm;
         wp[t] = W_q + (size_t)n * kw + (fn >> 1) * WL;
-        sp[t] = W_s + (size_t)n * kg * (Q4 ? 2 : 1);
+        if (!TS) sp[t] = W_s + (size_t)n * kg * (Q4 ? 2 : 1);
     }
     device const half*   xp[RT][2];
     const uint m0 = tg.y * (8u * RT);
@@ -2564,11 +2570,11 @@ template<short NT, short RT, short SK, bool Q4, short GC>
         if (Q4) {
             uint2 w = *(device const uint2*)(wp[t] + g * WB);
             ql[i][t][0] = w.x; ql[i][t][1] = w.y;
-            sl[i][t] = *(device const half2*)(sp[t] + g * 2);
+            sl[i][t] = *(device const half2*)(TS ? sp[0] + (g * NT + t) * 16u : sp[TS ? 0 : t] + g * 2);
         } else {
             uint4 w = *(device const uint4*)(wp[t] + g * WB);
             ql[i][t][0] = w.x; ql[i][t][1] = w.y; ql[i][t][2] = w.z; ql[i][t][3] = w.w;
-            sl[i][t] = half2(sp[t][g], 0.0h);
+            sl[i][t] = half2(TS ? sp[0][(g * NT + t) * 8u] : sp[TS ? 0 : t][g], 0.0h);
         }
     }
     MG_UNROLL for (short i = 0; i < GC; i++) {
@@ -2687,21 +2693,24 @@ template<short NT, short RT, short SK, bool Q4, short GC>
     }
 }
 
-#define MG_FEWROW(name, NT, RT, SK, Q4, GC)                                                                            \
-    template [[host_name(name)]] [[kernel]] void mg_gemm_fewrow<NT, RT, SK, Q4, GC>(                                   \
+#define MG_FEWROW(name, NT, RT, SK, Q4, GC, TS)                                                                        \
+    template [[host_name(name)]] [[kernel]] void mg_gemm_fewrow<NT, RT, SK, Q4, GC, TS>(                               \
         device const uint*, device const half*, device const half*, device float*, device half*, constant uint&,      \
         constant uint&, constant uint&, constant uint&, device float*, uint2, ushort, ushort, ushort);
-MG_FEWROW("mg_fewrow_q4_4x1_k2", 4, 1, 2, true, 2)
-MG_FEWROW("mg_fewrow_q4_2x1_k2", 2, 1, 2, true, 2)
-MG_FEWROW("mg_fewrow_q4_4x1_k4", 4, 1, 4, true, 4)
-MG_FEWROW("mg_fewrow_q4_4x1_k8", 4, 1, 8, true, 4)
-MG_FEWROW("mg_fewrow_q4_4x2_k4", 4, 2, 4, true, 1)
-MG_FEWROW("mg_fewrow_q4_2x2_k8", 2, 2, 8, true, 1)
-MG_FEWROW("mg_fewrow_q8_4x1_k8", 4, 1, 8, false, 2)
-MG_FEWROW("mg_fewrow_q8_2x1_k8", 2, 1, 8, false, 2)
-MG_FEWROW("mg_fewrow_q8_4x2_k1", 4, 2, 1, false, 1)
-MG_FEWROW("mg_fewrow_q8_4x2_k4", 4, 2, 4, false, 1)
-MG_FEWROW("mg_fewrow_q8_2x2_k8", 2, 2, 8, false, 1)
+MG_FEWROW("mg_fewrow_q4_4x1_k2", 4, 1, 2, true, 2, false)
+MG_FEWROW("mg_fewrow_q4_2x1_k2", 2, 1, 2, true, 2, false)
+MG_FEWROW("mg_fewrow_q4_4x1_k4", 4, 1, 4, true, 4, false)
+MG_FEWROW("mg_fewrow_q4_4x2_k4", 4, 2, 4, true, 1, false)
+MG_FEWROW("mg_fewrow_q4_2x2_k8", 2, 2, 8, true, 1, false)
+MG_FEWROW("mg_fewrow_q8_4x1_k8", 4, 1, 8, false, 2, false)
+MG_FEWROW("mg_fewrow_q8_2x1_k8", 2, 1, 8, false, 2, false)
+MG_FEWROW("mg_fewrow_q8_4x2_k1", 4, 2, 1, false, 1, false)
+MG_FEWROW("mg_fewrow_q8_4x2_k4", 4, 2, 4, false, 1, false)
+MG_FEWROW("mg_fewrow_q8_2x2_k8", 2, 2, 8, false, 1, false)
+MG_FEWROW("mg_fewrow_q4_tiled_k4", 4, 1, 4, true, 1, true)
+MG_FEWROW("mg_fewrow_q4_tiled_k8", 4, 1, 8, true, 1, true)
+MG_FEWROW("mg_fewrow_q8_tiled_k4", 4, 1, 4, false, 2, true)
+MG_FEWROW("mg_fewrow_q8_tiled_k8", 4, 1, 8, false, 2, true)
 
 // ----------------------------------------------------------------------------
 // MMA attention for few-row passes: 8 queries that share one KV head per threadgroup, 8 simdgroups split the KV range.
@@ -2713,8 +2722,13 @@ struct MgAttnAcc {
     float l;
 };
 
-// One tile of 8 KV rows starting at Kt / Vt; row j is used when lo <= j < hi.
-inline void mg_attn_tile(thread const simdgroup_float8x8* q, device const half* Kt, device const half* Vt, int lo, int hi,
+// Bits lo..hi-1 of an 8-row tile (bounds may lie outside the tile).
+inline uint mg_tile_range(int lo, int hi) {
+    return extract_bits(0xFFu, 0u, uint(clamp(hi, 0, 8))) & ~extract_bits(0xFFu, 0u, uint(clamp(lo, 0, 8)));
+}
+
+// One tile of 8 KV rows starting at Kt / Vt; row j is used when bit j of mask is set.
+inline void mg_attn_tile(thread const simdgroup_float8x8* q, device const half* Kt, device const half* Vt, uint mask,
                          thread MgAttnAcc& acc, ushort fm, ushort fn) {
     simdgroup_float8x8 sc = make_filled_simdgroup_matrix<float, 8>(0.0f);
     device const half* k0 = Kt + fn * kHeadDim + fm;
@@ -2726,8 +2740,7 @@ inline void mg_attn_tile(thread const simdgroup_float8x8* q, device const half* 
         simdgroup_multiply_accumulate(sc, q[b], kt, sc);
     }
     float2 s = float2(sc.thread_elements()[0], sc.thread_elements()[1]);
-    int2 j = int2(fn, fn + 1);
-    float2 e = select(float2(0.0f), exp(s), j >= lo && j < hi);
+    float2 e = select(float2(0.0f), exp(s), bool2(mask & (1u << fn), mask & (2u << fn)));
     acc.l += e.x + e.y;
     simdgroup_float8x8 p;
     p.thread_elements()[0] = e.x;
@@ -2771,14 +2784,16 @@ kernel void mg_gqa_fewrow_attn_gate(
     constant uint&      pos_start [[buffer(5)]],
     constant uint&      kv_cap    [[buffer(6)]], // multiple of 8
     constant uint&      is_local  [[buffer(7)]],
+    device const uint*  depth     [[buffer(8)]], // [M]
+    device const uint*  anc       [[buffer(9)]], // [M] bit a: row a is an ancestor of the row or the row itself
     uint2  tg   [[threadgroup_position_in_grid]],
     ushort sg   [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     const ushort fm = mg_mma_fm(lane), fn = mg_mma_fn(lane);
-    const uint m = tg.x, h0 = tg.y * 8u, pos = pos_start + m;
+    const uint m = tg.x, h0 = tg.y * 8u, pos = pos_start + depth[m], am = anc[m];
     const uint k_begin = (is_local != 0u && pos >= (kSWAWindow - 1u)) ? (pos - (kSWAWindow - 1u)) : 0u;
-    const uint k_end   = pos + 1u;
+    const uint k_end   = pos_start + m + 1u; // cells pos_start.. hold the rows of this pass
     device const half* Kb = K_cache + (size_t)(h0 >> 4) * kv_cap * kHeadDim;
     device const half* Vb = V_cache + (size_t)(h0 >> 4) * kv_cap * kHeadDim;
 
@@ -2794,7 +2809,9 @@ kernel void mg_gqa_fewrow_attn_gate(
     MG_UNROLL for (short b = 0; b < 16; b++) acc.o[b] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     for (uint kt = (k_begin & ~7u) + sg * 8u; kt < k_end; kt += 64u) {
         size_t slot = (is_local != 0u) ? (kt & kSWABufMask) : kt;
-        mg_attn_tile(q, Kb + slot * kHeadDim, Vb + slot * kHeadDim, int(k_begin) - int(kt), int(k_end - kt), acc, fm, fn);
+        uint mask = mg_tile_range(int(k_begin) - int(kt), int(pos_start) - int(kt));
+        if (kt + 8u > pos_start) mask |= (kt >= pos_start ? (am >> (kt - pos_start)) : (am << (pos_start - kt))) & 0xFFu;
+        mg_attn_tile(q, Kb + slot * kHeadDim, Vb + slot * kHeadDim, mask, acc, fm, fn);
     }
     threadgroup float tl[8][8];
     threadgroup half  to[8][8][128];
@@ -2893,8 +2910,23 @@ kernel void mg_topk_rows(
 struct DfRound {
     uint  pos;       // committed target tokens = position of the anchor
     int   anchor;    // last sampled token, not yet in the KV cache
-    uint  n_acc;
+    uint  n_acc;     // proposals accepted in the last round
     uint  fallback;  // 1: the CPU must redo acceptance from the full logits
+    int   path[16];  // row of the i-th committed token of the last round (path[0] = 0, the anchor)
+    int   tok[16];   // its token
+};
+
+// Rows of one verification pass: row 0 is the anchor, row r > 0 a proposed token. Parents precede children, and the
+// rows are sorted by estimated value, so any prefix is a valid tree.
+struct DfTree {
+    int   tok[16];
+    uint  depth[16];
+    uint  parent[16];
+    uint  anc[16];       // bit a: row a is an ancestor or the row itself
+    uint  first[16];     // first child (0: none); the only child that may have been sampled from q
+    float value[16];     // estimated probability that the row is accepted
+    int   q_id[16][16];  // proposal distribution of the first child of each row
+    float q_p[16][16];
 };
 
 struct DfAcceptParams {
@@ -2906,25 +2938,26 @@ struct DfAcceptParams {
     uint  pad[3];
 };
 
-// Per row: filtered target distribution, accept test for the next draft token, residual and plain samples.
+// Per row: filtered target distribution, accept test for the row's first child, residual and plain samples.
 // Same filter as the engine's CPU sampler: top-k, 20*T cutoff, then smallest prefix reaching top_p.
 kernel void mg_df_accept_rows(
     device const int*        top_id  [[buffer(0)]], // [M, 64]
     device const float*      top_val [[buffer(1)]],
     device const uint*       top_n   [[buffer(2)]],
-    device const int*        toks    [[buffer(3)]], // [M] anchor, drafts
-    device const int*        q_id    [[buffer(4)]], // [15, 16]
-    device const float*      q_p     [[buffer(5)]],
-    device const float*      rnd     [[buffer(6)]], // [M, 2]
-    device int*              row_out [[buffer(7)]], // [M, 4] accept, residual token, plain token, overflow
-    constant DfAcceptParams& P       [[buffer(8)]],
+    device const DfTree&     tree    [[buffer(3)]],
+    device const float*      rnd     [[buffer(4)]], // [M, 2]
+    device int*              row_out [[buffer(5)]], // [M, 4] first child accepted, residual token, plain token, overflow
+    constant DfAcceptParams& P       [[buffer(6)]],
     uint   r    [[threadgroup_position_in_grid]],
     ushort tid  [[thread_index_in_threadgroup]] // 0..63
 ) {
     device const int*   id  = top_id + r * 64u;
     device const float* val = top_val + r * 64u;
-    const bool has_draft = (r + 1u < P.M);
-    const int  dt = has_draft ? toks[r + 1u] : -1;
+    const uint fc = tree.first[r];
+    const bool has_draft = (fc != 0u && fc < P.M);
+    const int  dt = has_draft ? tree.tok[fc] : -1;
+    device const int*   q_id = tree.q_id[r];
+    device const float* q_p  = tree.q_p[r];
     if (top_n[r] == 0xFFFFFFFFu) { if (tid == 0) row_out[r * 4u + 3u] = 1; return; }
     if (P.temperature <= 1e-6f) {
         if (tid == 0) {
@@ -2959,7 +2992,7 @@ kernel void mg_df_accept_rows(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float q = 0.0f;
     if (has_draft && tid < n) {
-        for (uint c = 0u; c < 16u; c++) if (q_id[r * 16u + c] == id[tid]) q = q_p[r * 16u + c];
+        for (uint c = 0u; c < 16u; c++) if (q_id[c] == id[tid]) q = q_p[c];
     }
     res[tid] = (tid < n) ? max(p[tid] - q, 0.0f) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2968,7 +3001,7 @@ kernel void mg_df_accept_rows(
     const float u1 = rnd[r * 2u], u2 = rnd[r * 2u + 1u];
     float p_dt = 0.0f, q_dt = 0.0f, rs = 0.0f;
     for (uint i = 0u; i < n; i++) { if (id[i] == dt) p_dt = p[i]; rs += res[i]; }
-    if (has_draft) for (uint c = 0u; c < 16u; c++) if (q_id[r * 16u + c] == dt) q_dt = q_p[r * 16u + c];
+    if (has_draft) for (uint c = 0u; c < 16u; c++) if (q_id[c] == dt) q_dt = q_p[c];
     int plain = id[0], resid = id[0];
     float a = 0.0f, t = u2;
     for (uint i = 0u; i < n; i++) if (p[i] > 0.0f) { plain = id[i]; a += p[i]; if (t < a) break; }
@@ -2984,19 +3017,60 @@ kernel void mg_df_accept_rows(
     row_out[r * 4u + 3u] = 0;
 }
 
+// Walk the tree from the anchor. A row's first child passes the rejection test or not; after a rejection the residual
+// sample is final, and the walk goes on if another child happens to hold that token. Either way every emitted token
+// follows the target distribution exactly.
 kernel void mg_df_commit(
     device const int*        row_out [[buffer(0)]],
-    device DfRound*          st      [[buffer(1)]],
+    device DfRound&          st      [[buffer(1)]],
     constant DfAcceptParams& P       [[buffer(2)]],
+    device const DfTree&     tree    [[buffer(3)]],
     uint tid [[thread_position_in_grid]]
 ) {
-    uint a = 0u, fb = 0u;
+    uint a = 0u, u = 0u, fb = 0u;
+    int next = 0;
     for (uint r = 0u; r < P.M; r++) if (row_out[r * 4u + 3u] != 0) fb = 1u;
-    while (a + 1u < P.M && row_out[a * 4u] != 0) a++;
-    st->n_acc    = a;
-    st->fallback = fb;
-    st->anchor   = (a + 1u < P.M) ? row_out[a * 4u + 1u] : row_out[a * 4u + 2u];
-    st->pos      = P.base_pos + a + 1u;
+    st.path[0] = 0; st.tok[0] = tree.tok[0];
+    while (fb == 0u) {
+        const uint fc = tree.first[u];
+        const bool has = (fc != 0u && fc < P.M);
+        uint v = 0u;
+        if (has && row_out[u * 4u] != 0) {
+            v = fc;
+        } else {
+            next = has ? row_out[u * 4u + 1u] : row_out[u * 4u + 2u];
+            if (has) for (uint c = fc + 1u; c < P.M; c++) if (tree.parent[c] == u && tree.tok[c] == next) { v = c; break; }
+        }
+        if (v == 0u) break;
+        a++;
+        st.path[a] = int(v); st.tok[a] = tree.tok[v];
+        u = v;
+    }
+    st.n_acc    = a;
+    st.fallback = fb;
+    st.anchor   = next;
+    st.pos      = P.base_pos + a + 1u;
+}
+
+// Move the K/V rows of the accepted path into consecutive cells. path[i] >= i, so ascending order never overwrites a
+// row that is still needed. Grid: (64 half4 per head pair, layers in the bound buffers)
+kernel void mg_df_compact(
+    device half4*         K_cache  [[buffer(0)]], // [layers, 2, kv_cap, 128]
+    device half4*         V_cache  [[buffer(1)]],
+    device const DfRound& st       [[buffer(2)]],
+    constant uint&        kv_cap   [[buffer(3)]],
+    constant uint&        is_local [[buffer(4)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    const uint base = st.pos - st.n_acc - 1u, wrap = (is_local != 0u) ? kSWABufMask : 0xFFFFFFFFu;
+    const size_t o = ((size_t)tid.y * 2u + (tid.x >> 5)) * kv_cap * 32u + (tid.x & 31u);
+    for (uint i = 1u; i <= st.n_acc; i++) {
+        const uint p = uint(st.path[i]);
+        if (p == i) continue;
+        const size_t src = o + (size_t)((base + p) & wrap) * 32u, dst = o + (size_t)((base + i) & wrap) * 32u;
+        K_cache[dst] = K_cache[src];
+        V_cache[dst] = V_cache[src];
+    }
 }
 
 // ============================================================================
@@ -3105,14 +3179,18 @@ kernel void mg_df_ctx_store(
     device half*        K_ring [[buffer(3)]], // [5, 8, 4096, 128]
     device half*        V_ring [[buffer(4)]],
     constant uint&      pos0   [[buffer(5)]],
+    device const DfRound& st   [[buffer(6)]],
+    constant uint&      use_path [[buffer(7)]], // 1: position pos0 + i takes row path[i] of the last round
     uint2  tg   [[threadgroup_position_in_grid]],
     ushort tid  [[thread_index_in_threadgroup]], // 0..127
     ushort sg   [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     threadgroup float sq[4], vec[128];
+    if (use_path != 0u && tg.y > st.n_acc) return;
     const uint L = tg.x / kDfKVHeads, h = tg.x % kDfKVHeads, pos = pos0 + tg.y;
-    device const float* row = kv + (size_t)tg.y * (kDfTaps * 2048u) + L * 2048u + h * 128u;
+    const uint r = (use_path != 0u) ? uint(st.path[tg.y]) : tg.y;
+    device const float* row = kv + (size_t)r * (kDfTaps * 2048u) + L * 2048u + h * 128u;
     float k = mg_df_norm_rope(row[tid], k_norm[L * 128u + tid], pos, turns, sq, vec, tid, sg, lane);
     size_t o = (((size_t)L * kDfKVHeads + h) * kDfRing + (pos & (kDfRing - 1u))) * 128u + tid;
     K_ring[o] = half(k);
@@ -3190,10 +3268,10 @@ kernel void mg_df_attn(
         if (t < n_ctx) {
             const uint kt = base + t * 8u;
             const size_t slot = (size_t)(kt & (kDfRing - 1u)) * 128u;
-            mg_attn_tile(q, Kr + slot, Vr + slot, int(k0) - int(kt), int(n - kt), acc, fm, fn);
+            mg_attn_tile(q, Kr + slot, Vr + slot, mg_tile_range(int(k0) - int(kt), int(n) - int(kt)), acc, fm, fn);
         } else {
             const uint bt = (t - n_ctx) * 8u;
-            mg_attn_tile(q, Kb + bt * 128u, Vb + bt * 128u, 0, int(B - bt), acc, fm, fn);
+            mg_attn_tile(q, Kb + bt * 128u, Vb + bt * 128u, mg_tile_range(0, int(B - bt)), acc, fm, fn);
         }
     }
     threadgroup float tl[8][8];
@@ -3203,67 +3281,129 @@ kernel void mg_df_attn(
     if (om < B) *(device half4*)(out + ((size_t)om * 32u + kvh * 4u + (sg & 3)) * 128u + lane * 4u) = half4(r);
 }
 
-struct DfWalkParams {
-    uint  steps;        // B - 1
-    float temperature;  // <= 0: greedy walk
-    uint  pad[2];
+struct DfTreeParams {
+    uint  rows;         // M: anchor + proposals
+    uint  steps;        // B - 1 drafted positions
+    uint  max_children; // 1: plain chain
+    float temperature;  // <= 0: greedy
 };
 
-// Autoregressive walk over the top-16 candidates of each masked position.
-// score(c) = unary(c) + sum_r pred[prev][r] * h[r] * succ[c][r]. One threadgroup: 16 simdgroups, one per candidate.
-kernel void mg_df_walk(
+// Estimated probability that child k of a row at depth d is accepted, given the logit of its proposal probability.
+inline float mg_df_child_estimate(float lq, uint k, uint d, bool samp) {
+    const float bias[8] = {0.0f, -0.078f, -0.256f, -0.490f, -0.340f, -0.487f, -0.274f, -0.387f};
+    float x = !samp     ? 0.679f * lq + bias[min(d, 7u)]
+            : (k == 0u) ? 0.586f * lq - 0.450f
+            : (k == 1u) ? 0.433f * lq - 1.510f
+                        : 0.509f * lq - 1.351f;
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// Best-first draft tree over the top-16 candidates of each masked position.
+// score(c | prev) = unary(c) + sum_r pred[prev][r] * h[r] * succ[c][r]. One threadgroup: 16 simdgroups, one per candidate.
+// Each row owns a queue of possible children: greedy rows in score order; for T > 0 the first child is sampled from
+// q = softmax(score / T) and the others follow in score order. The next row of the tree is the queue head with the
+// largest estimated acceptance probability along its whole path. The estimates are logistic fits of recorded
+// acceptance; they steer the shape only, never the output distribution. A head's estimate does not look at the
+// identity of a sampled child before it is placed.
+kernel void mg_df_tree(
     device const int*      cand_id  [[buffer(0)]], // [15, 16]
     device const float*    cand_val [[buffer(1)]],
     device const float*    hp       [[buffer(2)]], // [B, 256], row i + 1 belongs to step i
     device const half4*    pred     [[buffer(3)]],
     device const half4*    succ     [[buffer(4)]],
-    device const DfRound*  st       [[buffer(5)]],
-    device const float*    rnd      [[buffer(6)]], // [15]
-    device int*            draft    [[buffer(7)]], // [15]
-    device float*          conf     [[buffer(8)]], // [15] probability of the chosen candidate at T = 1
-    device float*          q_p      [[buffer(9)]], // [15, 16] proposal distribution actually sampled from
-    constant DfWalkParams& P        [[buffer(10)]],
+    device const DfRound&  st       [[buffer(5)]],
+    device const float*    rnd      [[buffer(6)]], // [16]
+    device DfTree&         tree     [[buffer(7)]],
+    constant DfTreeParams& P        [[buffer(8)]],
+    device const uint*     cand_n   [[buffer(9)]], // [15] candidates mg_topk_rows wrote; slots beyond hold older drafts
     ushort tid  [[thread_index_in_threadgroup]],
     ushort sg   [[simdgroup_index_in_threadgroup]], // 0..15
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     threadgroup float score[16];
-    threadgroup int   prev_tg;
-    int prev = st->anchor;
-    for (uint i = 0u; i < P.steps; i++) {
-        const int c = cand_id[i * 16u + sg];
-        device const half4*  a = pred + (size_t)prev * 64u + lane;
-        device const half4*  b = succ + (size_t)c * 64u + lane;
-        device const float4* h = (device const float4*)(hp + (i + 1u) * 256u) + lane;
-        float s = simd_sum(dot(float4(a[0]) * h[0], float4(b[0])) + dot(float4(a[32]) * h[32], float4(b[32])));
-        if (lane == 0) score[sg] = cand_val[i * 16u + sg] + s;
+    threadgroup uchar order[16][16];
+    threadgroup float lq[16][16];   // logit of the candidate's probability, in queue order
+    threadgroup float path_p[16], head[16];
+    threadgroup uint  used[16], avail[16]; // children placed / possible
+    threadgroup uint2 cur;          // (row, its depth) whose children are scored next
+    threadgroup int   cur_tok;
+    const bool samp = P.temperature > 1e-6f;
+
+    if (tid == 0) {
+        for (uint r = 0u; r < 16u; r++) { tree.first[r] = 0u; head[r] = -1.0f; used[r] = 0u; avail[r] = 0u; }
+        tree.tok[0] = st.anchor; tree.depth[0] = 0u; tree.parent[0] = 0u; tree.anc[0] = 1u; tree.value[0] = 1.0f;
+        path_p[0] = 1.0f; cur = uint2(0u, 0u); cur_tok = st.anchor;
+    }
+    for (uint n = 1u; n < P.rows; n++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint u = cur.x, d = cur.y;
+        const int prev = cur_tok;
+        if (d < P.steps) {
+            const int c = cand_id[d * 16u + sg];
+            device const half4*  a = pred + (size_t)prev * 64u + lane;
+            device const half4*  b = succ + (size_t)c * 64u + lane;
+            device const float4* h = (device const float4*)(hp + (d + 1u) * 256u) + lane;
+            float s = simd_sum(dot(float4(a[0]) * h[0], float4(b[0])) + dot(float4(a[32]) * h[32], float4(b[32])));
+            if (lane == 0) score[sg] = cand_val[d * 16u + sg] + s;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
-            uint best = 0u;
-            for (uint k = 1u; k < 16u; k++) if (score[k] > score[best]) best = k;
-            const float top = score[best];
-            uint pick = best;
-            float z1 = 0.0f;
-            for (uint k = 0u; k < 16u; k++) z1 += exp(score[k] - top);
-            if (P.temperature > 1e-6f) {
-                float z = 0.0f;
-                for (uint k = 0u; k < 16u; k++) z += exp((score[k] - top) / P.temperature);
-                float t = rnd[i], acc = 0.0f;
-                bool done = false;
-                for (uint k = 0u; k < 16u; k++) {
-                    float q = exp((score[k] - top) / P.temperature) / z;
-                    q_p[i * 16u + k] = q;
+            if (d < P.steps) {
+                // Queue of row u. An overflowed count means the kernel wrote nothing: 16 older, still distinct candidates.
+                const uint nc = min(cand_n[d], 16u);
+                avail[u] = min(P.max_children, nc);
+                const float inv_t = samp ? (1.0f / P.temperature) : 1.0f;
+                float top = -INFINITY, z = 0.0f;
+                for (uint k = 0u; k < nc; k++) top = max(top, score[k]);
+                for (uint k = 0u; k < nc; k++) z += exp((score[k] - top) * inv_t);
+                for (uint k = 0u; k < nc; k++) {
+                    uint rank = 0u;
+                    for (uint j = 0u; j < nc; j++) rank += uint(score[j] > score[k] || (score[j] == score[k] && j < k));
+                    order[u][rank] = uchar(k);
+                }
+                uint pick = order[u][0];
+                float t = rnd[u], acc = 0.0f;
+                bool done = !samp;
+                for (uint k = nc; k < 16u; k++) { tree.q_id[u][k] = -1; tree.q_p[u][k] = 0.0f; }
+                for (uint k = 0u; k < nc; k++) {
+                    const float q = exp((score[k] - top) * inv_t) / z;
+                    tree.q_id[u][k] = cand_id[d * 16u + k];
+                    tree.q_p[u][k]  = samp ? q : (k == pick ? 1.0f : 0.0f);
                     acc += q;
                     if (!done && q > 0.0f) { pick = k; if (t < acc) done = true; }
                 }
-            } else {
-                for (uint k = 0u; k < 16u; k++) q_p[i * 16u + k] = (k == best) ? 1.0f : 0.0f;
+                const float q_top = clamp(1.0f / z, 1e-6f, 1.0f - 1e-6f);
+                // Sampled child first, the rest keeps its order
+                uint at = 0u;
+                while (order[u][at] != pick) at++;
+                for (; at > 0u; at--) order[u][at] = order[u][at - 1u];
+                order[u][0] = uchar(pick);
+                for (uint k = 0u; k < nc; k++) {
+                    const float q = clamp(exp((score[order[u][k]] - top) * inv_t) / z, 1e-6f, 1.0f - 1e-6f);
+                    lq[u][k] = log(q / (1.0f - q));
+                }
+                if (samp) lq[u][0] = log(q_top / (1.0f - q_top));
+                head[u] = path_p[u] * mg_df_child_estimate(lq[u][0], 0u, d, samp);
             }
-            conf[i]  = exp(score[pick] - top) / z1;
-            draft[i] = cand_id[i * 16u + pick];
-            prev_tg  = draft[i];
+            uint best = 0u;
+            for (uint r = 1u; r < n; r++) if (head[r] > head[best]) best = r;
+            if (head[best] < 0.0f) {
+                // Every candidate is placed: fill up with a row that no path reaches
+                tree.tok[n] = st.anchor; tree.depth[n] = 1u; tree.parent[n] = 16u; tree.anc[n] = 1u | (1u << n); tree.value[n] = 0.0f;
+                path_p[n] = 0.0f; cur = uint2(n, P.steps);
+                continue;
+            }
+            const uint k = order[best][used[best]], db = tree.depth[best];
+            tree.tok[n]    = cand_id[db * 16u + k];
+            tree.depth[n]  = db + 1u;
+            tree.parent[n] = best;
+            tree.anc[n]    = tree.anc[best] | (1u << n);
+            tree.value[n]  = head[best];
+            path_p[n]      = head[best];
+            if (used[best]++ == 0u) tree.first[best] = n;
+            const uint nk = used[best];
+            head[best] = (nk < avail[best]) ? path_p[best] * mg_df_child_estimate(lq[best][nk], nk, db, samp) : -1.0f;
+            cur = uint2(n, db + 1u); cur_tok = tree.tok[n];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prev = prev_tg;
     }
 }

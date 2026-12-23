@@ -17,7 +17,7 @@ lom: liblom.dylib
 
 liblom.dylib: common/lom_registry.mm common/lom_api.h \
               qwen4/qwen4_engine.mm qwen4/qwen4_vision.mm qwen4/qwen4_vision.h qwen4/qwen4_api.h \
-              muse_glimmer/muse_glimmer_engine.mm muse_glimmer/muse_glimmer_vision.mm muse_glimmer/muse_glimmer_vision.h muse_glimmer/muse_glimmer_api.h
+              muse_glimmer/muse_glimmer_engine.mm muse_glimmer/muse_glimmer_vision.mm muse_glimmer/muse_glimmer_vision.h muse_glimmer/muse_glimmer_api.h muse_glimmer/muse_glimmer_dflash.h
 	$(CXX) $(CXXFLAGS) -shared $(FRAMEWORKS) \
 		common/lom_registry.mm \
 		qwen4/qwen4_engine.mm qwen4/qwen4_vision.mm \
