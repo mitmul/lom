@@ -394,7 +394,7 @@ struct AppSettings: Codable {
     var topK: Int32               = 20
     var maxNewTokens: Int32       = 2048
     var contextLength: Int32      = 1_048_576
-    var mtpK: Int32               = 0
+    var mtpK: Int32               = -1   // speculative decoding: -1 = auto (when a draft model is loaded), 0 = off, 1..3 = level
     var preserveThinking: Bool    = true
     var systemPrompt: String      = ""
     var uiRefreshMode: UIRefreshMode = .zeroOverhead30Hz
@@ -411,10 +411,13 @@ struct AppSettings: Codable {
 
     enum CodingKeys: String, CodingKey {
         case selectedModelPath, tokenizerPath, reasoningEffort, temperature, topP, topK
-        case maxNewTokens, contextLength, mtpK, preserveThinking, systemPrompt, uiRefreshMode, warmWeightsOnLaunch
+        case maxNewTokens, contextLength, preserveThinking, systemPrompt, uiRefreshMode, warmWeightsOnLaunch
+        case mtpK = "speculativeLevel"
         case selectedHarness, workspacePath, claudeCliPath, codexCliPath, hermesCliPath
         case claudePermissionMode, codexSandboxMode, hermesToolsetPreset, hermesYoloMode
     }
+
+    private enum LegacyKeys: String, CodingKey { case mtpK }
 
     init() {}
 
@@ -429,7 +432,9 @@ struct AppSettings: Codable {
         topK                 = try c.decodeIfPresent(Int32.self, forKey: .topK) ?? d.topK
         maxNewTokens         = try c.decodeIfPresent(Int32.self, forKey: .maxNewTokens) ?? d.maxNewTokens
         contextLength        = try c.decodeIfPresent(Int32.self, forKey: .contextLength) ?? d.contextLength
-        mtpK                 = try c.decodeIfPresent(Int32.self, forKey: .mtpK) ?? d.mtpK
+        // Settings written before "auto" existed stored 0 under "mtpK" whether or not the user had chosen "Off".
+        let oldLevel         = try decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent(Int32.self, forKey: .mtpK) ?? 0
+        mtpK                 = try c.decodeIfPresent(Int32.self, forKey: .mtpK) ?? (oldLevel > 0 ? oldLevel : d.mtpK)
         preserveThinking     = try c.decodeIfPresent(Bool.self, forKey: .preserveThinking) ?? d.preserveThinking
         systemPrompt         = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? d.systemPrompt
         uiRefreshMode        = try c.decodeIfPresent(UIRefreshMode.self, forKey: .uiRefreshMode) ?? d.uiRefreshMode

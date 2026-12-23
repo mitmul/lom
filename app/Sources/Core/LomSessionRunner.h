@@ -80,7 +80,7 @@ typedef struct {
     float    top_p;
     int32_t  top_k;
     uint64_t seed;
-    int32_t  mtp_k;
+    int32_t  mtp_k;                // speculative decoding: -1 = auto (on when a draft model is loaded), 0 = off, 1..3 = level
     int32_t  preserve_thinking;
     char     reasoning_effort[16]; // "off", "low", "high", "xhigh"
 } LomGenParams;

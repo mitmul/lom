@@ -440,7 +440,9 @@ struct LomSessionRunner {
             const char* arch = eng_info.arch[0] ? eng_info.arch : nullptr;
             const bool can_snapshot = (eng_info.capabilities & LOM_CAP_STATE_SNAPSHOT) != 0;
             const bool can_mtp      = (eng_info.capabilities & LOM_CAP_MTP) != 0;
-            const int32_t eff_mtp_k = can_mtp ? cmd.params.mtp_k : 0;
+            const bool has_draft    = can_mtp && (eng_info.capabilities & LOM_CAP_DRAFT_MODEL) != 0;
+            const int32_t eff_mtp_k = !can_mtp ? 0 : (cmd.params.mtp_k >= 0 ? cmd.params.mtp_k : (has_draft ? 3 : 0));
+            const bool keep_prefix  = eff_mtp_k == 0 || has_draft; // other speculative modes need the whole prompt's hidden states
 
             // 1. Organize per-message images & compute exact visual token grids (instant CPU math)
             const int32_t n_msgs = (int32_t)cmd.messages.size();
@@ -560,7 +562,7 @@ struct LomSessionRunner {
             set_state(LOM_RUNNER_PREFILL);
             size_t cache_hit = 0;
 
-            if (eff_mtp_k == 0) {
+            if (keep_prefix) {
                 bool live_matches = multimodal_prefix_matches(live_tokens, live_img_keys, target, target_img_keys);
                 if (live_matches) {
                     cache_hit = live_tokens.size();
@@ -812,7 +814,7 @@ struct LomSessionRunner {
             sctx.mg_state                = 0;
             sctx.mg_hdr_len              = 0;
             sctx.think_started           = false;
-            sctx.active_bytes_per_tok_gb = eng_info.active_bytes_per_tok_gb;
+            sctx.active_bytes_per_tok_gb = eff_mtp_k == 0 ? eng_info.active_bytes_per_tok_gb : 0.0; // passes are unknown until the end
             sctx.in_thinking             = starts_thinking;
             sctx.emitted.reserve((size_t)std::max(64, cmd.params.max_new_tokens));
 
@@ -961,7 +963,9 @@ struct LomSessionRunner {
             double gpu_tps  = (st.decode_gpu_sec > 1e-6 && st.decode_tokens > 1) ? ((double)(st.decode_tokens - 1) / st.decode_gpu_sec) : wall_tps;
             double overhead = (st.decode_gpu_sec > 1e-6 && st.decode_sec > 1e-6)
                 ? (100.0 * (st.decode_sec - st.decode_gpu_sec) / st.decode_gpu_sec) : 0.0;
-            double bw_gbs   = eng_info.active_bytes_per_tok_gb * wall_tps;
+            // One pass over the weights yields one token plus the drafts it accepted.
+            const int    passes = std::max(st.decode_tokens - 1 - st.mtp_accepted, st.mtp_rounds);
+            double bw_gbs   = (st.decode_sec > 1e-6 && passes > 0) ? eng_info.active_bytes_per_tok_gb * passes / st.decode_sec : 0.0;
 
             hot_wall_tps_bits.store(f64_to_bits(wall_tps), std::memory_order_release);
             hot_bw_bits.store(f64_to_bits(bw_gbs), std::memory_order_release);
@@ -1088,7 +1092,9 @@ struct LomSessionRunner {
             const char* arch = eng_info.arch[0] ? eng_info.arch : nullptr;
             const bool can_snapshot = (eng_info.capabilities & LOM_CAP_STATE_SNAPSHOT) != 0;
             const bool can_mtp      = (eng_info.capabilities & LOM_CAP_MTP) != 0;
-            const int32_t eff_mtp_k = can_mtp ? cmd.params.mtp_k : 0;
+            const bool has_draft    = can_mtp && (eng_info.capabilities & LOM_CAP_DRAFT_MODEL) != 0;
+            const int32_t eff_mtp_k = !can_mtp ? 0 : (cmd.params.mtp_k >= 0 ? cmd.params.mtp_k : (has_draft ? 3 : 0));
+            const bool keep_prefix  = eff_mtp_k == 0 || has_draft; // other speculative modes need the whole prompt's hidden states
 
             // 1. Organize per-message images & compute exact visual token grids
             const int32_t n_msgs = (int32_t)cmd.api_messages.size();
@@ -1219,7 +1225,7 @@ struct LomSessionRunner {
             double split_pre_sec = 0.0;
             int32_t split_pre_toks = 0;
 
-            if (eff_mtp_k == 0) {
+            if (keep_prefix) {
                 bool live_matches = multimodal_prefix_matches(live_tokens, live_img_keys, target, target_img_keys);
                 if (live_matches) {
                     cache_hit = live_tokens.size();
@@ -1315,7 +1321,7 @@ struct LomSessionRunner {
 
             // 2a. Pre-assistant checkpoint in Slot 2 (when text-only delta is non-trivial):
             // Allows 100% KV reuse across multi-step agent loops even when harness omits prior thinking!
-            if (eff_mtp_k == 0 && can_snapshot && ordered_img_indices.empty()) {
+            if (keep_prefix && can_snapshot && ordered_img_indices.empty()) {
                 int32_t im_end = lom_tok_eos_id(tok);
                 if (im_end >= 0 && target.size() > live_tokens.size() + 8) {
                     size_t last_eot = 0;
@@ -1492,7 +1498,7 @@ struct LomSessionRunner {
             actx.think_end_id            = lom_tok_think_end_id(tok);
             actx.is_mg_channels          = is_mg_channels;
             actx.in_thinking             = starts_thinking;
-            actx.active_bytes_per_tok_gb = eng_info.active_bytes_per_tok_gb;
+            actx.active_bytes_per_tok_gb = eff_mtp_k == 0 ? eng_info.active_bytes_per_tok_gb : 0.0; // passes are unknown until the end
             actx.stop_tok                = -1;
             actx.emitted.reserve((size_t)std::max(64, cmd.params.max_new_tokens));
 
@@ -1656,7 +1662,9 @@ struct LomSessionRunner {
             double gpu_tps  = (st.decode_gpu_sec > 1e-6 && st.decode_tokens > 1) ? ((double)(st.decode_tokens - 1) / st.decode_gpu_sec) : wall_tps;
             double overhead = (st.decode_gpu_sec > 1e-6 && st.decode_sec > 1e-6)
                 ? (100.0 * (st.decode_sec - st.decode_gpu_sec) / st.decode_gpu_sec) : 0.0;
-            double bw_gbs   = eng_info.active_bytes_per_tok_gb * wall_tps;
+            // One pass over the weights yields one token plus the drafts it accepted.
+            const int    passes = std::max(st.decode_tokens - 1 - st.mtp_accepted, st.mtp_rounds);
+            double bw_gbs   = (st.decode_sec > 1e-6 && passes > 0) ? eng_info.active_bytes_per_tok_gb * passes / st.decode_sec : 0.0;
 
             hot_wall_tps_bits.store(f64_to_bits(wall_tps), std::memory_order_release);
             hot_bw_bits.store(f64_to_bits(bw_gbs), std::memory_order_release);
