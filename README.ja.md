@@ -74,6 +74,26 @@ M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 | **ライブ `LOM.app` × Hermes Agent（実ツール 2 回）** | **20.14 tok/s**（`300.4 GB/s`, `5,473 tok` KV ヒット） | **11.67–12.18 tok/s**（`319.0–333.1 GB/s`, `5,635–5,720 tok` KV ヒット） |
 | **50層 Vision 一致度 (`use_ij_pos_encoding=true`)** | **共通 50層 ViT-G/14**（`1,239 ms` / 216 視覚トークン） | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
 
+### DFlash-2 ドラフトモデルによる投機デコード（`muse_glimmer`）
+
+公式ドラフトモデル（[`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)、5 層）をターゲットの重みと同じ場所に置くと、1 ラウンドで 7 トークンをドラフトし、8 行の木を重み 1 周分の計算でまとめて検証し、GPU 上で受理判定します。greedy ではターゲットの argmax に従い、サンプリングでは棄却サンプリングを使うため、出力の分布はターゲットモデルのままです。
+
+M1 Max 64 GB で `bench_spec.py` により測定（6 プロンプト × 200 トークン、全トークン数 ÷ 全時間、GPU が空いた状態で M=1 と交互に測定）:
+
+| | M=1 | DFlash-2 | 倍率 |
+|---|---:|---:|---:|
+| **`Q8_sym_g64`、greedy** | 12.18 tok/s | **39.07 tok/s** | **3.21×** |
+| **`Q8_sym_g64`、`T=1.0, top_p=0.95, top_k=64`** | 12.20 tok/s | **37.91 tok/s** | **3.11×** |
+| `Q4_g64_span`、greedy | 21.39 tok/s | **45.78 tok/s** | **2.14×** |
+| `Q4_g64_span`、`T=1.0, top_p=0.95, top_k=64` | 21.72 tok/s | **40.11 tok/s** | **1.85×** |
+
+伸び方は文章によって変わります。Q8 の greedy では、日本語の解説文で 27 tok/s、数学で 54 tok/s でした。サンプリング時の値は実行ごとにばらつきます。Q4 の伸びが小さいのは、検証の計算がメモリ帯域ではなく GPU の演算性能で頭打ちになるためです。
+
+- ドラフトモデルは最初に一度だけ変換します（`convert_dflash.py`、1.94 GB）。エンジンはターゲットのフォルダと同じ階層の `Muse-Glimmer-1.5-30B-assistant-metal`、または `LOM_DFLASH_DIR` で指定したフォルダを使います（`off` で無効）。CHiPS-Abliterated の重みでも使えます。
+- `LOM.app` とローカル API は自動で使います（**Speculative Decode → Auto**）。KV プレフィックスキャッシュもそのまま効きます。
+- 追加メモリは、ドラフトモデルと並べ替えたスケールの写しを合わせて約 2.8 GB（Q8）／約 3.8 GB（Q4）です。
+- `T=0` でも、上位 2 トークンがほぼ同点の位置では M=1 と結果が分かれることがあります。同じトークン列でもパスの分け方が違うと、ロジットが最大 0.1 程度ずれるためです。これは通常の M=1 デコードでも起こります (KV キャッシュから続けた場合と、最初から計算した場合)。`bench_spec.py` の greedy 12 本では、11 本が M=1 と同じトークン列でした。
+
 ### コンポーネント別 DRAM 帯域達成率（`muse_glimmer` M=1 / Apple M1 Max）
 
 | コンポーネント（全52層 + 独立 LM Head） | `Q4_g64_span` 転送量 / 時間 / 実効帯域 | `Q8_sym_g64` 転送量 / 時間 / 実効帯域 |
@@ -308,6 +328,11 @@ python3 engine/muse_glimmer/convert_weights.py \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
   --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# 任意: 投機デコード用ドラフトモデル（Q8 で約 3 倍）
+python3 engine/muse_glimmer/convert_dflash.py \
+  --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
+  --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
 ```
 
 ### ビルド・起動コマンド

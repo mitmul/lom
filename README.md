@@ -74,6 +74,26 @@ M1 Max raw DRAM read ceiling: **356.23 GB/s**.
 | **Live `LOM.app` × Hermes Agent (2 Live Tools)** | **20.14 tok/s** (`300.4 GB/s`, `5,473 tok` KV hit) | **11.67–12.18 tok/s** (`319.0–333.1 GB/s`, `5,635–5,720 tok` KV hit) |
 | **50-Layer Vision Parity (`use_ij_pos_encoding=true`)** | **Shared 50L ViT-G/14** (`1,239 ms` / 216 vis tok) | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
 
+### Speculative Decoding with the DFlash-2 Draft Model (`muse_glimmer`)
+
+With the official draft model ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant), 5 layers) next to the target weights, LOM drafts 7 tokens per round, verifies a tree of 8 rows in one pass over the weights, and accepts on the GPU. Greedy decoding follows the target's argmax, and sampling uses rejection sampling, so the output distribution stays that of the target model.
+
+Measured with `bench_spec.py` on an M1 Max 64 GB (6 prompts × 200 tokens, all tokens / all seconds, M=1 and DFlash-2 interleaved on an idle GPU):
+
+| | M=1 | DFlash-2 | Speed-up |
+|---|---:|---:|---:|
+| **`Q8_sym_g64`, greedy** | 12.18 tok/s | **39.07 tok/s** | **3.21×** |
+| **`Q8_sym_g64`, `T=1.0, top_p=0.95, top_k=64`** | 12.20 tok/s | **37.91 tok/s** | **3.11×** |
+| `Q4_g64_span`, greedy | 21.39 tok/s | **45.78 tok/s** | **2.14×** |
+| `Q4_g64_span`, `T=1.0, top_p=0.95, top_k=64` | 21.72 tok/s | **40.11 tok/s** | **1.85×** |
+
+The gain depends on the text: at Q8 (greedy) it ranges from 27 tok/s for a Japanese explanation to 54 tok/s for mathematics. Sampled runs vary from run to run. Q4 gains less because its verification pass is limited by GPU arithmetic instead of memory bandwidth.
+
+- Convert the draft model once (`convert_dflash.py`, 1.94 GB). The engine finds `Muse-Glimmer-1.5-30B-assistant-metal` next to the target model folder, or the folder in `LOM_DFLASH_DIR` (`off` disables it). It also works with the CHiPS-Abliterated weights.
+- `LOM.app` and the local API use it automatically (**Speculative Decode → Auto**), and the KV prefix cache keeps working.
+- Extra memory: the draft model plus re-ordered copies of the scales, about 2.8 GB (Q8) or 3.8 GB (Q4).
+- At `T=0` a result can differ from M=1 where the top two tokens nearly tie: splitting the same tokens into different passes moves the logits by up to about 0.1. Plain M=1 decoding has the same property (a turn continued from the KV cache versus one computed from the start). In `bench_spec.py`, 11 of 12 greedy runs matched M=1 token for token.
+
 ### Per-Component DRAM Bandwidth Efficiency (`muse_glimmer` M=1 / Apple M1 Max)
 
 | Component (52 Layers + Untied LM Head) | `Q4_g64_span` Traffic / Time / BW | `Q8_sym_g64` Traffic / Time / BW |
@@ -308,6 +328,11 @@ python3 engine/muse_glimmer/convert_weights.py \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
   --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# Optional: draft model for speculative decoding (about 3x at Q8)
+python3 engine/muse_glimmer/convert_dflash.py \
+  --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
+  --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
 ```
 
 ### Build & Launch
