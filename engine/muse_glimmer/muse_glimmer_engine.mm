@@ -301,6 +301,7 @@ struct MuseGlimmerEngine {
     // Few-row GEMM, on-GPU accept/reject and the optional DFlash-2 drafter
     mgdf::FewRow   fr;
     mgdf::Drafter* df = nullptr;
+    id<MTLComputePipelineState> pso_gqa_fewrow  = nil;
     id<MTLComputePipelineState> pso_topk_rows   = nil;
     id<MTLComputePipelineState> pso_accept_rows = nil;
     id<MTLComputePipelineState> pso_df_commit   = nil;
@@ -831,6 +832,46 @@ static id<MTLCommandBuffer> encode_decode_m1_pipelined_cb(
     return cb;
 }
 
+// Bind layer l's K and V caches at idx, idx + 1. Returns the capacity in positions.
+static uint32_t bind_layer_kv(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, const MgLayerRefs& L, NSUInteger idx) {
+    size_t off = L.is_local ? (size_t)L.local_idx * 2u * kSWABufLen * 128u * sizeof(uint16_t) : 0u;
+    [enc setBuffer:(L.is_local ? eng->buf_local_k : eng->buf_global_k[L.global_idx]) offset:off atIndex:idx];
+    [enc setBuffer:(L.is_local ? eng->buf_local_v : eng->buf_global_v[L.global_idx]) offset:off atIndex:idx + 1u];
+    return L.is_local ? kSWABufLen : eng->kv_cap;
+}
+
+// QK-norm + RoPE + KV store for M rows of buf_qkvg
+static void encode_qkv_prep(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t l, uint32_t M, uint32_t pos_start) {
+    const MgLayerRefs& L = eng->layers[l];
+    uint32_t is_local = L.is_local ? 1u : 0u;
+    [enc setComputePipelineState:eng->pso_qkv_prep];
+    [enc setBuffer:eng->buf_qkvg offset:0 atIndex:0];
+    [enc setBuffer:eng->buf_inv_freq offset:0 atIndex:1];
+    [enc setBuffer:eng->buf_Q offset:0 atIndex:2];
+    uint32_t kv_cap = bind_layer_kv(eng, enc, L, 3);
+    [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
+    [enc setBytes:&pos_start length:4 atIndex:6];
+    [enc setBytes:&kv_cap length:4 atIndex:7];
+    [enc setBytes:&is_local length:4 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(34, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// Causal / sliding-window GQA attention + sigmoid gate for M rows. few_row: MMA kernel, 8 Q heads per threadgroup.
+static void encode_batched_attn(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t l, uint32_t M, uint32_t pos_start, bool few_row) {
+    const MgLayerRefs& L = eng->layers[l];
+    uint32_t is_local = L.is_local ? 1u : 0u;
+    [enc setComputePipelineState:(few_row ? eng->pso_gqa_fewrow : eng->pso_gqa_prefill)];
+    [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
+    uint32_t kv_cap = bind_layer_kv(eng, enc, L, 1);
+    [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+    [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
+    [enc setBytes:&pos_start length:4 atIndex:5];
+    [enc setBytes:&kv_cap length:4 atIndex:6];
+    [enc setBytes:&is_local length:4 atIndex:7];
+    if (few_row) [enc dispatchThreadgroups:MTLSizeMake(M, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    else         [enc dispatchThreadgroups:MTLSizeMake(M, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 // Encode the forward pass of the M tokens in buf_token_in at positions pos_start.. (KV capacity already ensured).
 // all_logits (M <= 16): logits of ALL rows into buf_logits[0..M-1], plus per-tile maxima for mg_topk_rows.
 // Otherwise logits ONLY for the last row, into buf_logits[0].
@@ -860,45 +901,16 @@ static void encode_forward(
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier(enc);
 
-        const size_t local_stride = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
-
         for (uint32_t l = 0; l < kNumLayers; l++) {
             const MgLayerRefs& L = eng->layers[l];
-            uint32_t is_local = L.is_local ? 1u : 0u;
-            uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->kv_cap;
-            id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k[L.global_idx];
-            id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v[L.global_idx];
-            size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : 0u;
 
             // QKVG [M, 6656] @ [8704, 6656]^T -> buf_qkvg [M, 8704]
             encode_gemm_batched(eng, enc, as_mat(eng, L.qkvg), eng->buf_H_norm, 0, eng->buf_qkvg, 0, eng->buf_mlp_act, M, kQKVG, kHidden, 0u);
             barrier(enc);
 
-            // QK-Norm + RoPE + KV Store
-            [enc setComputePipelineState:eng->pso_qkv_prep];
-            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_inv_freq offset:0 atIndex:1];
-            [enc setBuffer:eng->buf_Q offset:0 atIndex:2];
-            [enc setBuffer:k_buf offset:kv_off atIndex:3];
-            [enc setBuffer:v_buf offset:kv_off atIndex:4];
-            [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
-            [enc setBytes:&pos_start length:4 atIndex:6];
-            [enc setBytes:&kv_cap length:4 atIndex:7];
-            [enc setBytes:&is_local length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(34, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            encode_qkv_prep(eng, enc, l, M, pos_start);
             barrier(enc);
-
-            // Causal / SWA GQA Attention + Fused Sigmoid Gate
-            [enc setComputePipelineState:eng->pso_gqa_prefill];
-            [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
-            [enc setBuffer:k_buf offset:kv_off atIndex:1];
-            [enc setBuffer:v_buf offset:kv_off atIndex:2];
-            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
-            [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
-            [enc setBytes:&pos_start length:4 atIndex:5];
-            [enc setBytes:&kv_cap length:4 atIndex:6];
-            [enc setBytes:&is_local length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(M, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            encode_batched_attn(eng, enc, l, M, pos_start, M <= kMaxFewRow);
             barrier(enc);
 
             // O proj [M, 4096] @ [6656, 4096]^T -> buf_proj_out [M, 6656]
@@ -1419,13 +1431,19 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         {
             auto mk = [&](NSString* n) { return make_pso(dev, eng->lib, binArchive, n); };
             mgdf::FewRow& F = eng->fr;
-            F.xsum      = mk(@"mg_fewrow_xsum");
-            F.q4_4x1_k1 = mk(@"mg_fewrow_q4_4x1_k1"); F.q4_4x1_k4 = mk(@"mg_fewrow_q4_4x1_k4"); F.q4_4x1_k8 = mk(@"mg_fewrow_q4_4x1_k8");
-            F.q4_4x2_k1 = mk(@"mg_fewrow_q4_4x2_k1"); F.q4_2x2_k4 = mk(@"mg_fewrow_q4_2x2_k4"); F.q4_2x2_k8 = mk(@"mg_fewrow_q4_2x2_k8");
-            F.q8_4x1_k1 = mk(@"mg_fewrow_q8_4x1_k1"); F.q8_2x1_k4 = mk(@"mg_fewrow_q8_2x1_k4"); F.q8_2x1_k8 = mk(@"mg_fewrow_q8_2x1_k8");
-            F.q8_4x2_k1 = mk(@"mg_fewrow_q8_4x2_k1"); F.q8_2x2_k8 = mk(@"mg_fewrow_q8_2x2_k8");
-            F.buf_xs       = [dev newBufferWithLength:(size_t)kMaxFewRow * 520u * 2u * sizeof(float) options:MTLResourceStorageModeShared];
+            F.q4_4x1_k2 = mk(@"mg_fewrow_q4_4x1_k2");
+            F.q4_2x1_k2 = mk(@"mg_fewrow_q4_2x1_k2");
+            F.q4_4x1_k4 = mk(@"mg_fewrow_q4_4x1_k4");
+            F.q4_4x1_k8 = mk(@"mg_fewrow_q4_4x1_k8");
+            F.q4_4x2_k4 = mk(@"mg_fewrow_q4_4x2_k4");
+            F.q4_2x2_k8 = mk(@"mg_fewrow_q4_2x2_k8");
+            F.q8_4x1_k8 = mk(@"mg_fewrow_q8_4x1_k8");
+            F.q8_2x1_k8 = mk(@"mg_fewrow_q8_2x1_k8");
+            F.q8_4x2_k1 = mk(@"mg_fewrow_q8_4x2_k1");
+            F.q8_4x2_k4 = mk(@"mg_fewrow_q8_4x2_k4");
+            F.q8_2x2_k8 = mk(@"mg_fewrow_q8_2x2_k8");
             F.buf_tile_max = [dev newBufferWithLength:(size_t)kMaxFewRow * mgdf::kDfTiles * sizeof(float) options:MTLResourceStorageModeShared];
+            eng->pso_gqa_fewrow  = mk(@"mg_gqa_fewrow_attn_gate");
             eng->pso_topk_rows   = mk(@"mg_topk_rows");
             eng->pso_accept_rows = mk(@"mg_df_accept_rows");
             eng->pso_df_commit   = mk(@"mg_df_commit");
@@ -1447,9 +1465,9 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
             !eng->pso_q4_gemm_8x64 || !eng->pso_q4_gemm_32x64 || !eng->pso_q4_gemm_64x64 ||
             !eng->pso_qkv_prep || !eng->pso_gqa_dec_short || !eng->pso_gqa_dec_splitkv || !eng->pso_gqa_prefill ||
             !eng->pso_argmax_p2 || !eng->pso_samp_fin ||
-            !eng->fr.xsum || !eng->fr.q4_4x1_k1 || !eng->fr.q4_4x1_k4 || !eng->fr.q4_4x1_k8 || !eng->fr.q4_4x2_k1 ||
-            !eng->fr.q4_2x2_k4 || !eng->fr.q4_2x2_k8 || !eng->fr.q8_4x1_k1 || !eng->fr.q8_2x1_k4 || !eng->fr.q8_2x1_k8 ||
-            !eng->fr.q8_4x2_k1 || !eng->fr.q8_2x2_k8 || !eng->pso_topk_rows || !eng->pso_accept_rows || !eng->pso_df_commit) {
+            !eng->fr.q4_4x1_k2 || !eng->fr.q4_2x1_k2 || !eng->fr.q4_4x1_k4 || !eng->fr.q4_4x1_k8 || !eng->fr.q4_4x2_k4 || !eng->fr.q4_2x2_k8 ||
+            !eng->fr.q8_4x1_k8 || !eng->fr.q8_2x1_k8 || !eng->fr.q8_4x2_k1 || !eng->fr.q8_4x2_k4 || !eng->fr.q8_2x2_k8 ||
+            !eng->pso_gqa_fewrow || !eng->pso_topk_rows || !eng->pso_accept_rows || !eng->pso_df_commit) {
             muse_glimmer_destroy(eng); return nullptr;
         }
 
@@ -1535,7 +1553,7 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
                     eng->buf_decode_ctrl, eng->buf_zero_ctrl, eng->buf_step_res, eng->buf_cancel_flag,
                     eng->buf_samp_part_v, eng->buf_samp_part_i, eng->buf_samp_part_h,
                     eng->buf_samp_cand_p, eng->buf_samp_cand_i,
-                    eng->fr.buf_xs, eng->fr.buf_tile_max, eng->buf_vtop_id, eng->buf_vtop_val, eng->buf_vtop_n,
+                    eng->fr.buf_tile_max, eng->buf_vtop_id, eng->buf_vtop_val, eng->buf_vtop_n,
                     eng->buf_row_out, eng->buf_acc_rnd
                 };
                 if (eng->df) for (id<MTLBuffer> b : mgdf::all_buffers(*eng->df)) if (b) [rset addAllocation:b];
@@ -2470,9 +2488,6 @@ void muse_glimmer_profile_spec(MuseGlimmerEngine* eng, int iters) {
         int* tin = (int*)eng->buf_token_in.contents;
         for (int i = 0; i < 16; i++) tin[i] = prompt[i];
         printf("\n=== %s (%s) speculative cost model, best / mean of %d ===\n", eng->model_display_name.c_str(), eng->quant_desc.c_str(), iters);
-        auto m1 = run(1, ^(id<MTLComputeCommandEncoder> enc) { encode_m1_forward(eng, enc, eng->buf_zero_ctrl, 17, 0); });
-        printf("  M=1 decode pass            : %7.2f / %7.2f ms\n", m1.first, m1.second);
-
         for (uint32_t M : {1u, 4u, 8u, 16u}) {
             struct Part { const char* name; uint32_t N, K, ep; };
             double total = 0.0;
@@ -2493,22 +2508,48 @@ void muse_glimmer_profile_spec(MuseGlimmerEngine* eng, int iters) {
             }
             printf(" | 52 layers + head = %.1f ms\n", total);
         }
-        for (uint32_t M : {1u, 2u, 4u, 6u, 8u, 12u, 16u}) {
-            auto v = run(1, ^(id<MTLComputeCommandEncoder> enc) { encode_forward(eng, enc, M, 17, true, true, false, false); });
-            printf("  verify pass M=%-2u           : %7.2f / %7.2f ms\n", M, v.first, v.second);
+        for (uint32_t pos : {128u, 2040u, 8000u}) {
+            if (!mg_ensure_kv_capacity(eng, pos + 16u)) break;
+            for (uint32_t M : {4u, 8u}) {
+                static uint32_t layer_it = 0;
+                auto next = [] { return layer_it = (layer_it + 1u) % kNumLayers; };
+                auto prep = run(8, ^(id<MTLComputeCommandEncoder> enc) { encode_qkv_prep(eng, enc, next(), M, pos); });
+                auto old_ = run(8, ^(id<MTLComputeCommandEncoder> enc) { encode_batched_attn(eng, enc, next(), M, pos, false); });
+                auto new_ = run(8, ^(id<MTLComputeCommandEncoder> enc) { encode_batched_attn(eng, enc, next(), M, pos, true); });
+                printf("  context %-5u M=%-2u, 52 layers: qkv prep %.2f  attention per-head %.2f  attention MMA %.2f ms\n",
+                       pos, M, prep.first * kNumLayers, old_.first * kNumLayers, new_.first * kNumLayers);
+            }
+        }
+        // Whole passes, interleaved so that load from other processes hits every row alike
+        typedef void (^Body)(id<MTLComputeCommandEncoder>);
+        std::vector<std::pair<std::string, Body>> passes;
+        passes.push_back({"M=1 decode pass", ^(id<MTLComputeCommandEncoder> enc) { encode_m1_forward(eng, enc, eng->buf_zero_ctrl, 17, 0); }});
+        for (uint32_t M : {1u, 4u, 8u, 12u, 16u}) {
+            passes.push_back({"verify pass M=" + std::to_string(M), ^(id<MTLComputeCommandEncoder> enc) { encode_forward(eng, enc, M, 17, true, true, false, false); }});
         }
         if (eng->df) {
-            mgdf::Drafter& D = *eng->df;
-            *(mgdf::DfRound*)D.buf_round.contents = {17u, 200022, 0u, 0u};
-            SpecSampling S{0.0f, 1.0f, 0};
-            for (uint32_t M : {4u, 8u, 16u}) {
-                auto c = run(1, ^(id<MTLComputeCommandEncoder> enc) { encode_drafter_context(eng, enc, M, 17); });
-                printf("  drafter context M=%-2u       : %7.2f / %7.2f ms\n", M, c.first, c.second);
+            *(mgdf::DfRound*)eng->df->buf_round.contents = {17u, 200022, 0u, 0u};
+            passes.push_back({"drafter context M=8", ^(id<MTLComputeCommandEncoder> enc) { encode_drafter_context(eng, enc, 8, 17); }});
+            for (uint32_t B : {8u, 16u}) {
+                passes.push_back({"draft block B=" + std::to_string(B) + " " + eng->df->quant, ^(id<MTLComputeCommandEncoder> enc) {
+                    encode_draft_step(eng, enc, B, SpecSampling{0.0f, 1.0f, 0});
+                }});
             }
-            for (uint32_t B : {4u, 6u, 8u, 9u, 16u}) {
-                auto d = run(1, ^(id<MTLComputeCommandEncoder> enc) { encode_draft_step(eng, enc, B, S); });
-                printf("  draft block B=%-2u (%s)      : %7.2f / %7.2f ms\n", B, D.quant.c_str(), d.first, d.second);
+        }
+        std::vector<std::vector<double>> t(passes.size());
+        for (int i = 0; i < iters; i++) {
+            for (size_t k = 0; k < passes.size(); k++) {
+                id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                passes[k].second(enc);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                t[k].push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
             }
+        }
+        printf("  %-26s   best  median   (interleaved)\n", "pass, ms");
+        for (size_t k = 0; k < passes.size(); k++) {
+            std::sort(t[k].begin(), t[k].end());
+            printf("  %-26s %7.2f %7.2f\n", passes[k].first.c_str(), t[k][0], t[k][t[k].size() / 2]);
         }
         fflush(stdout);
         muse_glimmer_reset(eng);

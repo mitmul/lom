@@ -2496,8 +2496,8 @@ kernel void mg_vis_perception_rmsnorm_f32(
 //    Y[M, N] = X[M, K] @ W[N, K]^T with tiny M. Each lane loads its 2x(8 k) weight fragment straight from the
 //    device into simdgroup-matrix registers, so a weight is read and unpacked once for all rows and nothing is
 //    staged in threadgroup memory. Unpacking costs one AND + one OR/XOR per two weights: the integer q is placed
-//    in the mantissa of a half (1024 + q). The constant offset is removed once per 64-weight group with
-//    precomputed X sums (mg_fewrow_xsum), as is the Q4 bias.
+//    in the mantissa of a half (1024 + q). The constant offset and the Q4 bias are removed once per 64-weight group
+//    with the group's X sums, which the 8 lanes holding a row's x values add up through three shuffles.
 //    SK simdgroups split K of one row tile: N = 6656 layers otherwise yield too few simdgroups to fill 32 cores.
 // ============================================================================
 
@@ -2507,26 +2507,10 @@ kernel void mg_vis_perception_rmsnorm_f32(
 inline ushort mg_mma_fm(ushort l) { return ((l >> 2) & 4) + ((l >> 1) & 3); }
 inline ushort mg_mma_fn(ushort l) { return ((l >> 2) & 2) * 2 + (l & 1) * 2; }
 
-// Xs[m, g] = (sum of X over the 64-group, offset term of the packed representation)
-kernel void mg_fewrow_xsum(
-    device const half4* X     [[buffer(0)]],
-    device float2*      Xs    [[buffer(1)]],
-    constant uint&      K     [[buffer(2)]],
-    constant uint&      is_q4 [[buffer(3)]],
-    uint2 p [[thread_position_in_grid]] // (g, m)
-) {
-    device const half4* x = X + (size_t)p.y * (K >> 2) + p.x * 16u;
-    float4 s = 0.0f;
-    for (uint i = 0u; i < 16u; i++) s += float4(x[i]);
-    float even = s.x + s.z, odd = s.y + s.w;
-    Xs[(size_t)p.y * (K >> 6) + p.x] =
-        float2(even + odd, (is_q4 != 0u) ? (1024.0f * even + 64.0f * odd) : (1152.0f * (even + odd)));
-}
-
 // NT: 8-row weight tiles per simdgroup, RT: 8-row X tiles, SK: simdgroups sharing one row tile (split K).
 // epilogue_mode: 0 = plain, 1 = SwiGLU, 2 = softcap + tile max, 3 = plain + tile max (2 and 3 need NT = 4)
 // N must be a multiple of 8 * NT.
-template<short NT, short RT, short SK, bool Q4>
+template<short NT, short RT, short SK, bool Q4, short GC>
 [[kernel]] void mg_gemm_fewrow(
     device const uint*   W_q [[buffer(0)]],
     device const half*   W_s [[buffer(1)]],
@@ -2537,8 +2521,7 @@ template<short NT, short RT, short SK, bool Q4>
     constant uint&       N   [[buffer(6)]],
     constant uint&       K   [[buffer(7)]],
     constant uint&       epilogue_mode [[buffer(8)]],
-    device const float2* Xs  [[buffer(9)]],
-    device float*        tile_max [[buffer(10)]],
+    device float*        tile_max [[buffer(9)]],
     uint2  tg  [[threadgroup_position_in_grid]],
     ushort sg  [[simdgroup_index_in_threadgroup]],
     ushort nsg [[simdgroups_per_threadgroup]],
@@ -2561,31 +2544,36 @@ template<short NT, short RT, short SK, bool Q4>
         sp[t] = W_s + (size_t)n * kg * (Q4 ? 2 : 1);
     }
     device const half*   xp[RT][2];
-    device const float2* xsp[RT][2];
     const uint m0 = tg.y * (8u * RT);
     MG_UNROLL for (short r = 0; r < RT; r++) MG_UNROLL for (short e = 0; e < 2; e++) {
         uint m = min(m0 + 8u * r + fn + e, M - 1u);
         xp[r][e]  = X + (size_t)m * K + (fm >> 1) * 16 + (fm & 1) * (Q4 ? 4 : 2);
-        xsp[r][e] = Xs + (size_t)m * kg;
     }
     float acc[RT][NT][2];
     MG_UNROLL for (short r = 0; r < RT; r++) MG_UNROLL for (short t = 0; t < NT; t++) { acc[r][t][0] = 0.0f; acc[r][t][1] = 0.0f; }
 
-    for (uint g = kg * part / SK, g1 = kg * (part + 1u) / SK; g < g1; g++) {
-        uint  q[NT][WL];
-        float sc[NT], bi[NT];
-        MG_UNROLL for (short t = 0; t < NT; t++) {
-            if (Q4) {
-                uint2 w = *(device const uint2*)(wp[t] + g * WB);
-                q[t][0] = w.x; q[t][1] = w.y;
-                half2 sb = *(device const half2*)(sp[t] + g * 2);
-                sc[t] = float(sb.x) * kInv15; bi[t] = float(sb.y);
-            } else {
-                uint4 w = *(device const uint4*)(wp[t] + g * WB);
-                q[t][0] = w.x; q[t][1] = w.y; q[t][2] = w.z; q[t][3] = w.w;
-                sc[t] = float(sp[t][g]); bi[t] = 0.0f;
-            }
+    // Each row is read in whole 128-byte lines. Requesting the two 64-byte halves of a line at different times makes
+    // the DRAM deliver it twice whenever the system cache does not retain it (measured: 394 MB for a 150 MB matrix).
+    // Best GC (groups loaded together, 32 or 64 bytes each) is per shape; it trades that against register pressure.
+    const uint kc = kg / GC;
+    for (uint c = kc * part / SK, c1 = kc * (part + 1u) / SK; c < c1; c++) {
+    uint  ql[GC][NT][WL];
+    half2 sl[GC][NT];
+    MG_UNROLL for (short t = 0; t < NT; t++) MG_UNROLL for (short i = 0; i < GC; i++) {
+        const uint g = c * GC + i;
+        if (Q4) {
+            uint2 w = *(device const uint2*)(wp[t] + g * WB);
+            ql[i][t][0] = w.x; ql[i][t][1] = w.y;
+            sl[i][t] = *(device const half2*)(sp[t] + g * 2);
+        } else {
+            uint4 w = *(device const uint4*)(wp[t] + g * WB);
+            ql[i][t][0] = w.x; ql[i][t][1] = w.y; ql[i][t][2] = w.z; ql[i][t][3] = w.w;
+            sl[i][t] = half2(sp[t][g], 0.0h);
         }
+    }
+    MG_UNROLL for (short i = 0; i < GC; i++) {
+        const uint g = c * GC + i;
+        thread const uint (&q)[NT][WL] = ql[i];
         float xv[RT][2][8];
         MG_UNROLL for (short r = 0; r < RT; r++) MG_UNROLL for (short e = 0; e < 2; e++) {
             device const half* x = xp[r][e] + g * 64;
@@ -2599,6 +2587,23 @@ template<short NT, short RT, short SK, bool Q4>
                     float2 a = float2(*(device const half2*)(x + 4 * i));
                     xv[r][e][2 * i] = a.x; xv[r][e][2 * i + 1] = a.y;
                 }
+            }
+        }
+        float4 xs[RT]; // (offset sum, plain sum) of rows e = 0 and e = 1
+        MG_UNROLL for (short r = 0; r < RT; r++) {
+            float2 a, b; // even / odd weight positions, odd ones pre-divided by 16 for Q4
+            MG_UNROLL for (short e = 0; e < 2; e++) {
+                a[e] = xv[r][e][0] + xv[r][e][2] + xv[r][e][4] + xv[r][e][6];
+                b[e] = xv[r][e][1] + xv[r][e][3] + xv[r][e][5] + xv[r][e][7];
+            }
+            if (Q4) {
+                float4 v = float4(a + b, a + 16.0f * b);
+                v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 16);
+                xs[r] = v * float4(1024.0f, 1024.0f, 1.0f, 1.0f);
+            } else {
+                float2 v = a + b;
+                v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 16);
+                xs[r] = float4(v * 1152.0f, 0.0f, 0.0f);
             }
         }
         simdgroup_float8x8 mp[RT][NT];
@@ -2628,13 +2633,13 @@ template<short NT, short RT, short SK, bool Q4>
             }
         }
         MG_UNROLL for (short r = 0; r < RT; r++) MG_UNROLL for (short e = 0; e < 2; e++) {
-            float2 xs = xsp[r][e][g];
             MG_UNROLL for (short t = 0; t < NT; t++) {
-                float a = fma(sc[t], mp[r][t].thread_elements()[e] - xs.y, acc[r][t][e]);
-                if (Q4) a = fma(bi[t], xs.x, a);
+                float a = fma(Q4 ? float(sl[i][t].x) * kInv15 : float(sl[i][t].x), mp[r][t].thread_elements()[e] - xs[r][e], acc[r][t][e]);
+                if (Q4) a = fma(float(sl[i][t].y), xs[r][e + 2], a);
                 acc[r][t][e] = a;
             }
         }
+    }
     }
 
     if (SK > 1) {
@@ -2682,21 +2687,123 @@ template<short NT, short RT, short SK, bool Q4>
     }
 }
 
-#define MG_FEWROW(name, NT, RT, SK, Q4)                                                                              \
-    template [[host_name(name)]] [[kernel]] void mg_gemm_fewrow<NT, RT, SK, Q4>(                                      \
+#define MG_FEWROW(name, NT, RT, SK, Q4, GC)                                                                            \
+    template [[host_name(name)]] [[kernel]] void mg_gemm_fewrow<NT, RT, SK, Q4, GC>(                                   \
         device const uint*, device const half*, device const half*, device float*, device half*, constant uint&,      \
-        constant uint&, constant uint&, constant uint&, device const float2*, device float*, uint2, ushort, ushort, ushort);
-MG_FEWROW("mg_fewrow_q4_4x1_k1", 4, 1, 1, true)
-MG_FEWROW("mg_fewrow_q4_4x1_k4", 4, 1, 4, true)
-MG_FEWROW("mg_fewrow_q4_4x1_k8", 4, 1, 8, true)
-MG_FEWROW("mg_fewrow_q4_4x2_k1", 4, 2, 1, true)
-MG_FEWROW("mg_fewrow_q4_2x2_k4", 2, 2, 4, true)
-MG_FEWROW("mg_fewrow_q4_2x2_k8", 2, 2, 8, true)
-MG_FEWROW("mg_fewrow_q8_4x1_k1", 4, 1, 1, false)
-MG_FEWROW("mg_fewrow_q8_2x1_k4", 2, 1, 4, false)
-MG_FEWROW("mg_fewrow_q8_2x1_k8", 2, 1, 8, false)
-MG_FEWROW("mg_fewrow_q8_4x2_k1", 4, 2, 1, false)
-MG_FEWROW("mg_fewrow_q8_2x2_k8", 2, 2, 8, false)
+        constant uint&, constant uint&, constant uint&, device float*, uint2, ushort, ushort, ushort);
+MG_FEWROW("mg_fewrow_q4_4x1_k2", 4, 1, 2, true, 2)
+MG_FEWROW("mg_fewrow_q4_2x1_k2", 2, 1, 2, true, 2)
+MG_FEWROW("mg_fewrow_q4_4x1_k4", 4, 1, 4, true, 4)
+MG_FEWROW("mg_fewrow_q4_4x1_k8", 4, 1, 8, true, 4)
+MG_FEWROW("mg_fewrow_q4_4x2_k4", 4, 2, 4, true, 1)
+MG_FEWROW("mg_fewrow_q4_2x2_k8", 2, 2, 8, true, 1)
+MG_FEWROW("mg_fewrow_q8_4x1_k8", 4, 1, 8, false, 2)
+MG_FEWROW("mg_fewrow_q8_2x1_k8", 2, 1, 8, false, 2)
+MG_FEWROW("mg_fewrow_q8_4x2_k1", 4, 2, 1, false, 1)
+MG_FEWROW("mg_fewrow_q8_4x2_k4", 4, 2, 4, false, 1)
+MG_FEWROW("mg_fewrow_q8_2x2_k8", 2, 2, 8, false, 1)
+
+// ----------------------------------------------------------------------------
+// MMA attention for few-row passes: 8 queries that share one KV head per threadgroup, 8 simdgroups split the KV range.
+// QK-norm bounds every score (|s| <= 43.8 for the target, <= 42.5 for the drafter), so exp(s) is summed directly in
+// FP32 without online max tracking.
+// ----------------------------------------------------------------------------
+struct MgAttnAcc {
+    simdgroup_float8x8 o[16];
+    float l;
+};
+
+// One tile of 8 KV rows starting at Kt / Vt; row j is used when lo <= j < hi.
+inline void mg_attn_tile(thread const simdgroup_float8x8* q, device const half* Kt, device const half* Vt, int lo, int hi,
+                         thread MgAttnAcc& acc, ushort fm, ushort fn) {
+    simdgroup_float8x8 sc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    device const half* k0 = Kt + fn * kHeadDim + fm;
+    device const half* k1 = k0 + kHeadDim;
+    MG_UNROLL for (short b = 0; b < 16; b++) {
+        simdgroup_half8x8 kt; // K^T block: rows = dims, columns = positions
+        kt.thread_elements()[0] = k0[8 * b];
+        kt.thread_elements()[1] = k1[8 * b];
+        simdgroup_multiply_accumulate(sc, q[b], kt, sc);
+    }
+    float2 s = float2(sc.thread_elements()[0], sc.thread_elements()[1]);
+    int2 j = int2(fn, fn + 1);
+    float2 e = select(float2(0.0f), exp(s), j >= lo && j < hi);
+    acc.l += e.x + e.y;
+    simdgroup_float8x8 p;
+    p.thread_elements()[0] = e.x;
+    p.thread_elements()[1] = e.y;
+    device const half2* v = (device const half2*)(Vt + fm * kHeadDim + fn);
+    MG_UNROLL for (short b = 0; b < 16; b++) {
+        simdgroup_half8x8 vb;
+        half2 h = v[4 * b];
+        vb.thread_elements()[0] = h.x;
+        vb.thread_elements()[1] = h.y;
+        simdgroup_multiply_accumulate(acc.o[b], p, vb, acc.o[b]);
+    }
+}
+
+// Merge the 8 partial results: returns the final 4 dims [4 * lane, 4 * lane + 3] of query sg.
+inline float4 mg_attn_merge(thread MgAttnAcc& acc, threadgroup float (*tl)[8], threadgroup half (*to)[8][128],
+                            ushort sg, ushort lane, ushort fm, ushort fn) {
+    float l = acc.l;
+    l += simd_shuffle_xor(l, 1);
+    l += simd_shuffle_xor(l, 8); // the 4 lanes of one matrix row (lane bits 0 and 3 select the column)
+    if (fn == 0) tl[sg][fm] = l;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0.0f;
+    MG_UNROLL for (short i = 0; i < 8; i++) t += tl[i][fm];
+    const float inv = (t > 0.0f) ? (1.0f / t) : 0.0f;
+    MG_UNROLL for (short b = 0; b < 16; b++)
+        *(threadgroup half2*)(&to[sg][fm][8 * b + fn]) = half2(float2(acc.o[b].thread_elements()[0], acc.o[b].thread_elements()[1]) * inv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 r = 0.0f;
+    MG_UNROLL for (short i = 0; i < 8; i++) r += float4(*(threadgroup const half4*)(&to[i][sg][lane * 4]));
+    return r;
+}
+
+// Target attention + sigmoid gate. Grid: (M, 4) threadgroups of 256 threads; tg.y selects Q heads 8 y .. 8 y + 7.
+kernel void mg_gqa_fewrow_attn_gate(
+    device const float* Q         [[buffer(0)]], // [M, 32, 128] FP32
+    device const half*  K_cache   [[buffer(1)]], // [2, kv_cap, 128] FP16
+    device const half*  V_cache   [[buffer(2)]],
+    device const float* qkvg      [[buffer(3)]], // [M, 8704] FP32 (gate at +4608)
+    device half*        attn_out  [[buffer(4)]], // [M, 4096] FP16
+    constant uint&      pos_start [[buffer(5)]],
+    constant uint&      kv_cap    [[buffer(6)]], // multiple of 8
+    constant uint&      is_local  [[buffer(7)]],
+    uint2  tg   [[threadgroup_position_in_grid]],
+    ushort sg   [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const ushort fm = mg_mma_fm(lane), fn = mg_mma_fn(lane);
+    const uint m = tg.x, h0 = tg.y * 8u, pos = pos_start + m;
+    const uint k_begin = (is_local != 0u && pos >= (kSWAWindow - 1u)) ? (pos - (kSWAWindow - 1u)) : 0u;
+    const uint k_end   = pos + 1u;
+    device const half* Kb = K_cache + (size_t)(h0 >> 4) * kv_cap * kHeadDim;
+    device const half* Vb = V_cache + (size_t)(h0 >> 4) * kv_cap * kHeadDim;
+
+    simdgroup_float8x8 q[16];
+    device const float* qp = Q + ((size_t)m * kQHeads + h0 + fm) * kHeadDim + fn;
+    MG_UNROLL for (short b = 0; b < 16; b++) {
+        float2 v = *(device const float2*)(qp + 8 * b) * kAttnScale;
+        q[b].thread_elements()[0] = v.x;
+        q[b].thread_elements()[1] = v.y;
+    }
+    MgAttnAcc acc;
+    acc.l = 0.0f;
+    MG_UNROLL for (short b = 0; b < 16; b++) acc.o[b] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (uint kt = (k_begin & ~7u) + sg * 8u; kt < k_end; kt += 64u) {
+        size_t slot = (is_local != 0u) ? (kt & kSWABufMask) : kt;
+        mg_attn_tile(q, Kb + slot * kHeadDim, Vb + slot * kHeadDim, int(k_begin) - int(kt), int(k_end - kt), acc, fm, fn);
+    }
+    threadgroup float tl[8][8];
+    threadgroup half  to[8][8][128];
+    float4 r = mg_attn_merge(acc, tl, to, sg, lane, fm, fn);
+    const size_t hd = (size_t)(h0 + sg) * kHeadDim + lane * 4u;
+    float4 gv = *(device const float4*)(qkvg + (size_t)m * kQKVG + 4608u + hd);
+    float4 g  = float4(fast_sigmoid(gv.x), fast_sigmoid(gv.y), fast_sigmoid(gv.z), fast_sigmoid(gv.w));
+    *(device half4*)(attn_out + (size_t)m * 4096u + hd) = half4(r * g);
+}
 
 // ============================================================================
 // 8. Exact Top-K per Row + Lossless Accept/Reject on the GPU
@@ -3041,58 +3148,59 @@ kernel void mg_df_qkv_prep(
     }
 }
 
-// Attention of the noise block over context ring [ctx_lo, pos) (2048 window) and the whole block. Grid: (B, 32)
+// Attention of the noise block over context ring [ctx_lo, pos) (2048 window) and the whole block.
+// Grid: (ceil(B / 2), 8 KV heads) threadgroups of 256 threads; a tile is block rows 2x, 2x + 1 times the head's 4 Q heads.
 kernel void mg_df_attn(
     device const float*   Q      [[buffer(0)]],
     device const half*    K_ring [[buffer(1)]], // this layer: [8, 4096, 128]
     device const half*    V_ring [[buffer(2)]],
-    device const half*    K_blk  [[buffer(3)]],
+    device const half*    K_blk  [[buffer(3)]], // [8, 16, 128]
     device const half*    V_blk  [[buffer(4)]],
     device half*          out    [[buffer(5)]], // [B, 4096]
     device const DfRound* st     [[buffer(6)]],
     constant uint&        B      [[buffer(7)]],
     constant uint&        ctx_lo [[buffer(8)]],
     uint2  tg   [[threadgroup_position_in_grid]],
-    ushort sg   [[simdgroup_index_in_threadgroup]], // 0..3
+    ushort sg   [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-    const uint m = tg.x, h = tg.y, kvh = h >> 2, d4 = lane * 4u;
-    const uint n = st->pos, p = n + m;
+    const ushort fm = mg_mma_fm(lane), fn = mg_mma_fn(lane);
+    const uint m0 = tg.x * 2u, kvh = tg.y, n = st->pos;
+    // Both rows of a tile use the window of the later one.
+    const uint p  = n + min(m0 + 1u, B - 1u);
     const uint k0 = max(ctx_lo, (p >= kDfWindow - 1u) ? (p - (kDfWindow - 1u)) : 0u);
-    float4 q = *(device const float4*)(Q + ((size_t)m * 32u + h) * 128u + d4) * kAttnScale;
-    device const half* Kr = K_ring + (size_t)kvh * kDfRing * 128u + d4;
-    device const half* Vr = V_ring + (size_t)kvh * kDfRing * 128u + d4;
-    device const half* Kb = K_blk + (size_t)kvh * 16u * 128u + d4;
-    device const half* Vb = V_blk + (size_t)kvh * 16u * 128u + d4;
-    float ml = -1e38f, ll = 0.0f;
-    float4 ol = 0.0f;
-    const uint total = (n > k0 ? n - k0 : 0u) + B, n_ctx = total - B;
-    for (uint i = sg; i < total; i += 4u) {
-        float4 kv, vv;
-        if (i < n_ctx) {
-            uint s = ((k0 + i) & (kDfRing - 1u)) * 128u;
-            kv = float4(*(device const half4*)(Kr + s)); vv = float4(*(device const half4*)(Vr + s));
-        } else {
-            uint s = (i - n_ctx) * 128u;
-            kv = float4(*(device const half4*)(Kb + s)); vv = float4(*(device const half4*)(Vb + s));
-        }
-        float sc = simd_sum(dot(q, kv));
-        float nm = max(ml, sc);
-        float eo = (ml > -1e37f) ? exp(ml - nm) : 0.0f, en = exp(sc - nm);
-        ol = ol * eo + vv * en;
-        ll = ll * eo + en;
-        ml = nm;
+    device const half* Kr = K_ring + (size_t)kvh * kDfRing * 128u;
+    device const half* Vr = V_ring + (size_t)kvh * kDfRing * 128u;
+    device const half* Kb = K_blk + (size_t)kvh * 16u * 128u;
+    device const half* Vb = V_blk + (size_t)kvh * 16u * 128u;
+
+    simdgroup_float8x8 q[16];
+    const uint qm = min(m0 + (fm >> 2), B - 1u);
+    device const float* qp = Q + ((size_t)qm * 32u + kvh * 4u + (fm & 3)) * 128u + fn;
+    MG_UNROLL for (short b = 0; b < 16; b++) {
+        float2 v = *(device const float2*)(qp + 8 * b) * kAttnScale;
+        q[b].thread_elements()[0] = v.x;
+        q[b].thread_elements()[1] = v.y;
     }
-    threadgroup float  tm[4], tl[4];
-    threadgroup float4 to[4][32];
-    if (lane == 0) { tm[sg] = ml; tl[sg] = ll; }
-    to[sg][lane] = ol;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-    float gm = max(max(tm[0], tm[1]), max(tm[2], tm[3])), gl = 0.0f;
-    float4 go = 0.0f;
-    MG_UNROLL for (ushort s = 0; s < 4; s++) if (tl[s] > 0.0f) { float w = exp(tm[s] - gm); gl += tl[s] * w; go += to[s][lane] * w; }
-    *(device half4*)(out + ((size_t)m * 32u + h) * 128u + d4) = half4(go / gl);
+    MgAttnAcc acc;
+    acc.l = 0.0f;
+    MG_UNROLL for (short b = 0; b < 16; b++) acc.o[b] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    const uint base = k0 & ~7u, n_ctx = (n > k0) ? ((n - base + 7u) >> 3) : 0u, n_tiles = n_ctx + ((B + 7u) >> 3);
+    for (uint t = sg; t < n_tiles; t += 8u) {
+        if (t < n_ctx) {
+            const uint kt = base + t * 8u;
+            const size_t slot = (size_t)(kt & (kDfRing - 1u)) * 128u;
+            mg_attn_tile(q, Kr + slot, Vr + slot, int(k0) - int(kt), int(n - kt), acc, fm, fn);
+        } else {
+            const uint bt = (t - n_ctx) * 8u;
+            mg_attn_tile(q, Kb + bt * 128u, Vb + bt * 128u, 0, int(B - bt), acc, fm, fn);
+        }
+    }
+    threadgroup float tl[8][8];
+    threadgroup half  to[8][8][128];
+    float4 r = mg_attn_merge(acc, tl, to, sg, lane, fm, fn);
+    const uint om = m0 + (sg >> 2);
+    if (om < B) *(device half4*)(out + ((size_t)om * 32u + kvh * 4u + (sg & 3)) * 128u + lane * 4u) = half4(r);
 }
 
 struct DfWalkParams {

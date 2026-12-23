@@ -51,10 +51,8 @@ struct DfAcceptParams { uint32_t M, base_pos; float temperature, top_p; uint32_t
 struct DfWalkParams   { uint32_t steps; float temperature; uint32_t pad[2]; };
 
 struct FewRow {
-    id<MTLComputePipelineState> xsum = nil;
-    id<MTLComputePipelineState> q4_4x1_k1 = nil, q4_4x1_k4 = nil, q4_4x1_k8 = nil, q4_4x2_k1 = nil, q4_2x2_k4 = nil, q4_2x2_k8 = nil;
-    id<MTLComputePipelineState> q8_4x1_k1 = nil, q8_2x1_k4 = nil, q8_2x1_k8 = nil, q8_4x2_k1 = nil, q8_2x2_k8 = nil;
-    id<MTLBuffer> buf_xs = nil;       // [16, 520] float2
+    id<MTLComputePipelineState> q4_4x1_k2 = nil, q4_2x1_k2 = nil, q4_4x1_k4 = nil, q4_4x1_k8 = nil, q4_4x2_k4 = nil, q4_2x2_k8 = nil;
+    id<MTLComputePipelineState> q8_4x1_k8 = nil, q8_2x1_k8 = nil, q8_4x2_k1 = nil, q8_4x2_k4 = nil, q8_2x2_k8 = nil;
     id<MTLBuffer> buf_tile_max = nil; // [16, 6314] float
 };
 
@@ -97,22 +95,21 @@ static inline void mem_barrier(id<MTLComputeCommandEncoder> enc) { [enc memoryBa
 static void encode_fewrow(const FewRow& F, id<MTLComputeCommandEncoder> enc, const Mat& W,
                           id<MTLBuffer> X, size_t offX, id<MTLBuffer> Y, size_t offY, id<MTLBuffer> Yh,
                           uint32_t M, uint32_t N, uint32_t K, uint32_t epilogue) {
-    uint32_t q4 = W.is_q4 ? 1u : 0u;
-    [enc setComputePipelineState:F.xsum];
-    [enc setBuffer:X offset:offX atIndex:0];
-    [enc setBuffer:F.buf_xs offset:0 atIndex:1];
-    [enc setBytes:&K length:4 atIndex:2];
-    [enc setBytes:&q4 length:4 atIndex:3];
-    [enc dispatchThreads:MTLSizeMake(K / 64u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    mem_barrier(enc);
-
-    const bool wide = M > 8u, head = epilogue >= 2u;
+    const bool q4 = W.is_q4;
+    // Fastest variant per shape, swept inside the real forward pass (M1 Max, 32 cores): nt = 8-row weight tiles per simdgroup,
+    // sk = simdgroups splitting K. Narrow N needs a larger sk to keep every core busy.
+    const bool wide = M > 8u, head = epilogue >= 2u, big = N > 16384u;
     id<MTLComputePipelineState> pso;
     uint32_t nt, sk;
-    if (head)      { nt = 4; sk = 1; pso = q4 ? (wide ? F.q4_4x2_k1 : F.q4_4x1_k1) : (wide ? F.q8_4x2_k1 : F.q8_4x1_k1); }
-    else if (wide) { nt = 2; sk = (q4 && N > 16384u) ? 4u : 8u; pso = q4 ? (sk == 4u ? F.q4_2x2_k4 : F.q4_2x2_k8) : F.q8_2x2_k8; }
-    else if (q4)   { nt = 4; sk = (N > 16384u || K < 6000u) ? 4u : 8u; pso = (sk == 4u) ? F.q4_4x1_k4 : F.q4_4x1_k8; }
-    else           { nt = 2; sk = (K > 16384u) ? 4u : 8u; pso = (sk == 4u) ? F.q8_2x1_k4 : F.q8_2x1_k8; }
+    auto pick = [&](id<MTLComputePipelineState> p, uint32_t t, uint32_t k) { pso = p; nt = t; sk = k; };
+    if (q4) {
+        if (wide)      big ? pick(F.q4_4x2_k4, 4, 4) : pick(F.q4_2x2_k8, 2, 8);
+        else if (big)  pick(F.q4_4x1_k2, 4, 2);
+        else           K > 16384u ? pick(F.q4_2x1_k2, 2, 2) : pick(F.q4_4x1_k4, 4, 4);
+    } else {
+        if (wide)      head ? pick(F.q8_4x2_k1, 4, 1) : big ? pick(F.q8_4x2_k4, 4, 4) : pick(F.q8_2x2_k8, 2, 8);
+        else           big ? pick(F.q8_4x1_k8, 4, 8) : pick(F.q8_2x1_k8, 2, 8);
+    }
     const uint32_t nsg = std::max(4u, sk), rows_tg = 8u * nt * nsg / sk, mt = wide ? 16u : 8u;
     [enc setComputePipelineState:pso];
     [enc setBuffer:W.buf offset:W.q atIndex:0];
@@ -124,8 +121,7 @@ static void encode_fewrow(const FewRow& F, id<MTLComputeCommandEncoder> enc, con
     [enc setBytes:&N length:4 atIndex:6];
     [enc setBytes:&K length:4 atIndex:7];
     [enc setBytes:&epilogue length:4 atIndex:8];
-    [enc setBuffer:F.buf_xs offset:0 atIndex:9];
-    [enc setBuffer:F.buf_tile_max offset:0 atIndex:10];
+    [enc setBuffer:F.buf_tile_max offset:0 atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, (M + mt - 1u) / mt, 1)
         threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1, 1)];
 }
@@ -223,7 +219,7 @@ static void encode_draft(const Drafter& D, const FewRow& F, id<MTLComputeCommand
         [enc setBuffer:D.buf_round offset:0 atIndex:6];
         [enc setBytes:&B length:4 atIndex:7];
         [enc setBytes:&ctx_lo length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(B, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((B + 1u) / 2u, 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         mem_barrier(enc);
         encode_fewrow(F, enc, L.o_proj, D.buf_attn, 0, D.buf_out, 0, D.buf_act, B, kDfH, 4096u, 0u);
         mem_barrier(enc);
