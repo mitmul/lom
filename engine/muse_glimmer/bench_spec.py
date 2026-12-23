@@ -53,7 +53,7 @@ class LomStreamStats(ctypes.Structure):
 
 
 TOK_CB = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.c_void_p)
-MODE_K = {"m1": 0, "pld": 3, "dflash": -1}
+MODE_K = {"m1": 0, "pld": -3, "dflash": 8}
 
 
 def load_lib(path):
@@ -69,6 +69,7 @@ def load_lib(path):
         ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p, TOK_CB, ctypes.c_void_p,
         ctypes.POINTER(LomStreamStats)]
     lib.muse_glimmer_generate_stream_mm.restype = ctypes.c_int
+    lib.muse_glimmer_profile_spec.argtypes = [ctypes.c_void_p, ctypes.c_int]
     return lib
 
 
@@ -92,6 +93,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=16384)
     ap.add_argument("--json", default="")
     ap.add_argument("--show", action="store_true", help="print generated text")
+    ap.add_argument("--profile", type=int, default=0, metavar="N", help="only print pass costs, best and mean of N")
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.tok_dir)
@@ -102,6 +104,11 @@ def main():
                                      b"/tmp/lom_cache_bench", 1, None, None)
     assert eng, "engine creation failed"
     print(f"engine ready in {time.perf_counter() - t0:.1f}s: {args.metal_dir}")
+
+    if args.profile:
+        lib.muse_glimmer_profile_spec(eng, args.profile)
+        lib.muse_glimmer_destroy(eng)
+        return
 
     stops = (ctypes.c_int * 2)(200008, 200001)
     modes = args.modes.split(",")
