@@ -78,16 +78,16 @@ M1 Max raw DRAM read ceiling: **356.23 GB/s**.
 
 With the official draft model ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant), 5 layers) next to the target weights, LOM drafts 7 tokens per round, verifies a tree of 8 rows in one pass over the weights, and accepts on the GPU. Greedy decoding follows the target's argmax, and sampling uses rejection sampling, so the output distribution stays that of the target model.
 
-Measured with `bench_spec.py` on an M1 Max 64 GB (6 prompts × 200 tokens, all tokens / all seconds, M=1 and DFlash-2 interleaved on an idle GPU):
+Measured with `bench_spec.py` on an M1 Max 64 GB (6 prompts × 200 tokens, all tokens / all seconds, M=1 and DFlash-2 interleaved, 4 seeds for `T=1`). The GPU was idle at the start, but other processes kept the CPU fully busy:
 
 | | M=1 | DFlash-2 | Speed-up |
 |---|---:|---:|---:|
-| **`Q8_sym_g64`, greedy** | 12.18 tok/s | **39.07 tok/s** | **3.21×** |
-| **`Q8_sym_g64`, `T=1.0, top_p=0.95, top_k=64`** | 12.20 tok/s | **37.91 tok/s** | **3.11×** |
-| `Q4_g64_span`, greedy | 21.39 tok/s | **45.78 tok/s** | **2.14×** |
-| `Q4_g64_span`, `T=1.0, top_p=0.95, top_k=64` | 21.72 tok/s | **40.11 tok/s** | **1.85×** |
+| **`Q8_sym_g64`, greedy** | 11.73 tok/s | **36.54 tok/s** | **3.12×** |
+| **`Q8_sym_g64`, `T=1.0, top_p=0.95, top_k=64`** | 11.67 tok/s | **32.12 tok/s** | **2.75×** |
+| `Q4_g64_span`, greedy | 19.72 tok/s | **37.00 tok/s** | **1.88×** |
+| `Q4_g64_span`, `T=1.0, top_p=0.95, top_k=64` | 20.17 tok/s | **36.07 tok/s** | **1.79×** |
 
-The gain depends on the text: at Q8 (greedy) it ranges from 27 tok/s for a Japanese explanation to 54 tok/s for mathematics. Sampled runs vary from run to run. Q4 gains less because its verification pass is limited by GPU arithmetic instead of memory bandwidth.
+With less CPU load the same greedy runs reached 39.07 tok/s (3.21×) at Q8 and 45.78 tok/s (2.14×) at Q4. The gain depends on the text: at Q8 it ranges from 2.3× for a Japanese explanation to 4.4× for mathematics (greedy), and from 2.0× to 4.3× at `T=1`, where the four seeds gave 2.63× to 3.00×. Q4 gains less because its verification pass is limited by GPU arithmetic instead of memory bandwidth.
 
 - Convert the draft model once (`convert_dflash.py`, 1.94 GB). The engine finds `Muse-Glimmer-1.5-30B-assistant-metal` next to the target model folder, or the folder in `LOM_DFLASH_DIR` (`off` disables it). It also works with the CHiPS-Abliterated weights.
 - `LOM.app` and the local API use it automatically (**Speculative Decode → Auto**), and the KV prefix cache keeps working.
