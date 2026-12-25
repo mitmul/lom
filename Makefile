@@ -75,7 +75,7 @@ $(OBJ_DIR)/qwen4_engine.o: engine/qwen4/qwen4_engine.mm engine/qwen4/qwen4_api.h
 $(OBJ_DIR)/qwen4_vision.o: engine/qwen4/qwen4_vision.mm engine/qwen4/qwen4_vision.h engine/qwen4/qwen4_api.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/muse_glimmer_engine.o: engine/muse_glimmer/muse_glimmer_engine.mm engine/muse_glimmer/muse_glimmer_api.h engine/muse_glimmer/muse_glimmer_vision.h engine/common/lom_api.h | $(OBJ_DIR)
+$(OBJ_DIR)/muse_glimmer_engine.o: engine/muse_glimmer/muse_glimmer_engine.mm engine/muse_glimmer/muse_glimmer_api.h engine/muse_glimmer/muse_glimmer_dflash.h engine/muse_glimmer/muse_glimmer_vision.h engine/common/lom_api.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/muse_glimmer_vision.o: engine/muse_glimmer/muse_glimmer_vision.mm engine/muse_glimmer/muse_glimmer_vision.h engine/muse_glimmer/muse_glimmer_api.h | $(OBJ_DIR)
@@ -103,7 +103,7 @@ $(APP_MACOS)/$(APP_NAME): $(OBJ_FILES) $(SWIFT_SOURCES) app/Sources/Core/LomBrid
 	codesign --force --deep --sign - $(APP_DIR) >/dev/null 2>&1 || true
 	@echo "Built native app bundle: $(APP_DIR)"
 
-tests: $(BUILD_DIR)/test_lom_registry $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_tool_templates $(BUILD_DIR)/test_engine_accuracy $(BUILD_DIR)/test_long_context $(BUILD_DIR)/bench_zero_overhead
+tests: $(BUILD_DIR)/test_lom_registry $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_tool_templates $(BUILD_DIR)/test_engine_accuracy $(BUILD_DIR)/test_long_context $(BUILD_DIR)/test_runner_speculation $(BUILD_DIR)/bench_zero_overhead
 
 $(BUILD_DIR)/test_lom_registry: app/Tests/test_lom_registry.mm $(ENGINE_OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
@@ -126,6 +126,10 @@ $(BUILD_DIR)/test_long_context: app/Tests/test_long_context.mm $(ENGINE_OBJ_FILE
 	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(ENGINE_OBJ_FILES) $(OBJ_DIR)/LomTokenizer.o -o $@
 
 $(BUILD_DIR)/bench_zero_overhead: app/Tests/bench_zero_overhead.mm $(OBJ_FILES)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(OBJ_FILES) -o $@
+
+$(BUILD_DIR)/test_runner_speculation: app/Tests/test_runner_speculation.mm $(OBJ_FILES)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -framework Metal -framework MetalPerformanceShaders -framework Foundation $< $(OBJ_FILES) -o $@
 

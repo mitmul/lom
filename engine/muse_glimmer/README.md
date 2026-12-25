@@ -21,6 +21,10 @@
 - [muse_glimmer_engine.mm](muse_glimmer_engine.mm) / [muse_glimmer_api.h](muse_glimmer_api.h): Objective-C++ 推論ランタイム、テンソル単位 Q4/Q8 自動ディスパッチ、`MTLResidencySet` GPU 常駐ピン留め（Q4: 18.1 GB / Q8: 30.5 GB）、レイヤー別動的オンデマンド `16K`→`1M`（`1,048,576`）GPU Blit KV 拡張、2-Deep ゼロバブルパイプライン、4 スロット KV スナップショット、Lossless PLD 投機デコード、および LOM 共通バックエンドアダプタ（`lom_muse_glimmer_backend()`）
 - [muse_glimmer_vision.mm](muse_glimmer_vision.mm) / [muse_glimmer_vision.h](muse_glimmer_vision.h): ネイティブ 50 層 Metal ViT-G/14 + 2 層 GELU Adapter + Projection（`use_ij_pos_encoding=true`・Lanczos-3 リサイズ・単一コマンドバッファ実行）
 - [convert_weights.py](convert_weights.py) / [convert_vision.py](convert_vision.py): HF BF16 safetensors および GGUF（`BF16`/`F16`/`F32`/`Q8_0`）→ ゼロコピー 16KB アライン `muse_glimmer_core.bin`（`--quant q4` 17.61 GB / `--quant q8` 30.03 GB）+ `manifest.json` 変換スクリプト（GGUF インターリーブ RoPE Q/K 逆置換・事前中心化 Norm 自動処理・トークナイザ／Vision 自動リンク対応）
+- [muse_glimmer_dflash.h](muse_glimmer_dflash.h): DFlash-2 ドラフトモデルのホスト側実装と少行数 GEMM（1〜16 行、8 行単位の MMA）のカーネル選択
+- [convert_dflash.py](convert_dflash.py) / [verify_dflash.py](verify_dflash.py) / [bench_spec.py](bench_spec.py): ドラフトモデルの変換（`--quant q4` 1.94 GB / `q8` 3.03 GB）、参照実装との一致検証、M=1 と投機デコードの交互ベンチマーク（`--profile N` でパスごとの時間）
+- [calibrate_head.py](calibrate_head.py): ドラフトの候補を順位づけする低ランク `lm_head`（階数 1024、0.22 GB）を作り、変換済みドラフトモデルに追加する
+- [test_dflash_accept.mm](test_dflash_accept.mm): 木の作成・受理判定カーネルが出力分布を変えないことの統計的検定（モデル不要、`make test_dflash_accept`）
 - [verify_and_bench.py](verify_and_bench.py): 全52層 BF16（HF/GGUF）参照一致度・50層 Vision 一致度・状態スナップショット・帯域内訳・Quick Bench・Lossless PLD 一括検証スクリプト
 - [bench_q4.mm](bench_q4.mm) / [bench_q8.mm](bench_q8.mm): `Q4_g64_span`（DRAM ストリーミングマルチスライス計測）および `Q8_sym_g64` GEMV / HMMA カーネル単体マイクロベンチマーク
 
@@ -53,6 +57,15 @@ python3 engine/muse_glimmer/convert_weights.py \
   --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 
 # （劣化ゼロ Q8 版を作る場合は --quant q8 --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal）
+
+# 1D. 任意: DFlash-2 ドラフトモデルの変換（ターゲットと同じ階層に置くと自動で使われる）
+python3 engine/muse_glimmer/convert_dflash.py \
+  --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
+  --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
+# 任意: ドラフトの高速化（ビルド後に一度だけ、約 10 分）
+python3 engine/muse_glimmer/calibrate_head.py \
+  --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
+  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
 
 # 2. ビルド（バックエンド単体または統合エンジン + LOM.app）
 make -C engine/muse_glimmer

@@ -74,6 +74,28 @@ M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 | **ライブ `LOM.app` × Hermes Agent（実ツール 2 回）** | **20.14 tok/s**（`300.4 GB/s`, `5,473 tok` KV ヒット） | **11.67–12.18 tok/s**（`319.0–333.1 GB/s`, `5,635–5,720 tok` KV ヒット） |
 | **50層 Vision 一致度 (`use_ij_pos_encoding=true`)** | **共通 50層 ViT-G/14**（`1,239 ms` / 216 視覚トークン） | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
 
+### DFlash-2 ドラフトモデルによる投機デコード（`muse_glimmer`）
+
+公式ドラフトモデル（[`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)、5 層）をターゲットの重みと同じ場所に置くと、1 ラウンドで 7 トークンをドラフトし、8 行の木を重み 1 周分の計算でまとめて検証し、GPU 上で受理判定します。greedy ではターゲットの argmax に従い、サンプリングでは棄却サンプリングを使うため、出力の分布はターゲットモデルのままです。
+
+M1 Max 64 GB で `bench_spec.py` により測定（6 プロンプト × 200 トークン、全トークン数 ÷ 全時間、M=1 と交互に測定、`T=1` は Q8 が 16 シード、Q4 が 4 シード）。GPU が空いた状態で始め、各行の測定では 2〜44 分間 GPU を使い続けています。測定中は他のプログラムが CPU を使っていたため（load average の平均 13〜22）、M=1 は上の表より最大 9% 遅い値です:
+
+| | M=1 | DFlash-2 | 倍率 |
+|---|---:|---:|---:|
+| **`Q8_sym_g64`、greedy** | 11.56 tok/s | **38.72 tok/s** | **3.35×** |
+| **`Q8_sym_g64`、`T=1.0, top_p=0.95, top_k=64`** | 11.41 tok/s | **34.72 tok/s** | **3.04×** |
+| `Q4_g64_span`、greedy | 20.45 tok/s | **39.75 tok/s** | **1.94×** |
+| `Q4_g64_span`、`T=1.0, top_p=0.95, top_k=64` | 20.30 tok/s | **38.57 tok/s** | **1.90×** |
+
+伸び方は文章によって変わります。Q8 の greedy では日本語の解説文の 2.3 倍から数学の 4.8 倍まで、`T=1` では 2.2 倍から 4.8 倍まででした。`T=1` のシードごとの値は 2.86〜3.29 倍です（合計の 95% 区間は 2.98〜3.11 倍）。Q4 の伸びが小さいのは、検証の計算がメモリ帯域ではなく GPU の演算性能で頭打ちになるためです。同じ理由で、Q4 は負荷が続くと遅くなります。macOS が GPU のクロックを下げるためで（1296 MHz・45 W から、1296 MHz・972 MHz・それ以下が混ざった約 30 W の状態へ）、1 ラウンドの時間は最初の 10 秒が約 80 ms、約 1 分後には 91〜123 ms です。これまでに測った greedy の最高値は、Q8 で 40.60 tok/s（3.42×、プロンプトごとに 256 トークン）、Q4 で 45.78 tok/s（2.14×）です。
+
+- ドラフトモデルは最初に一度だけ変換し（`convert_dflash.py`、1.94 GB）、続けて `calibrate_head.py` を一度だけ実行します（約 10 分、0.22 GB 追加）。ドラフトの候補を順位づけする階数 1024 の `lm_head` を追加するもので、正確なロジットは上位 128 個だけ計算します。これで Q8 のドラフト計算が 10.6 ms から 7.5 ms になります。実行しない場合や `LOM_DFLASH_HEAD=full` を指定した場合は、`lm_head` 全体を使います。エンジンはターゲットのフォルダと同じ階層の `Muse-Glimmer-1.5-30B-assistant-metal`、または `LOM_DFLASH_DIR` で指定したフォルダを使います（`off` で無効）。CHiPS-Abliterated の重みでも使えます。
+- `LOM.app` とローカル API は自動で使います（**Speculative Decode → Auto**）。KV プレフィックスキャッシュもそのまま効きます。
+- `T=1` の詩や小説はドラフトが当たりにくく、伸びが小さくなります。こうした文章の 18 回の生成（最大 700 トークン）で、Q8 はすべて M=1 の 1.16 倍以上でした。Q4 では 1 ラウンドに通常の約 2.0 ステップ分の時間がかかるため、そのままでは M=1 より遅くなる文章があります。そこで、M=1 に対して 12 トークン分遅れたら、通常のデコードを 64〜512 ステップ行ってからドラフトを再開します。当たりにくい文章を中心とした Q4 の 24 回では、平均 1.15 倍（最低 0.92 倍）でした。切り替えまでのトークン数は `LOM_DFLASH_FALLBACK` で変えられます（`0` で切り替えなし）。
+- 追加メモリは、ドラフトモデルと並べ替えたスケールの写しを合わせて約 3.0 GB（Q8）／約 4.0 GB（Q4）です。
+- 計算はすべて GPU で行います。各層の FFN の一部を CPU（1〜13%）や Neural Engine（3〜13%）に分担させる試作では、Q8 の検証パスがかえって遅くなりました（最速値で CPU 併用 88.7 ms、Neural Engine 併用 87.1 ms、GPU だけなら 84〜85 ms）。層ごとに 2 回のデータの受け渡しだけで、1 パスあたり 4〜6 ms かかるためです。CPU は、GPU の実行中に次のラウンドの命令を準備します。
+- `T=0` でも、上位 2 トークンがほぼ同点の位置では M=1 と結果が分かれることがあります。同じトークン列でもパスの分け方が違うと、ロジットが最大 0.1 程度ずれるためです。これは通常の M=1 デコードでも起こります (KV キャッシュから続けた場合と、最初から計算した場合)。`bench_spec.py` の greedy 12 本では、11 本が M=1 と同じトークン列でした。
+
 ### コンポーネント別 DRAM 帯域達成率（`muse_glimmer` M=1 / Apple M1 Max）
 
 | コンポーネント（全52層 + 独立 LM Head） | `Q4_g64_span` 転送量 / 時間 / 実効帯域 | `Q8_sym_g64` 転送量 / 時間 / 実効帯域 |
@@ -308,6 +330,15 @@ python3 engine/muse_glimmer/convert_weights.py \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
   --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# 任意: 投機デコード用ドラフトモデル（Q8 で約 3 倍）
+python3 engine/muse_glimmer/convert_dflash.py \
+  --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
+  --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
+# 任意: ドラフトの高速化（mlx と transformers、ビルド済みのエンジンが必要。約 10 分）
+python3 engine/muse_glimmer/calibrate_head.py \
+  --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
+  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
 ```
 
 ### ビルド・起動コマンド

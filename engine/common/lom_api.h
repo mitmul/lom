@@ -18,7 +18,9 @@ typedef enum {
     LOM_CAP_REASONING_EFFORT = 1u << 1, // Reasoning effort control (off / low / high / xhigh)
     LOM_CAP_MTP              = 1u << 2, // Multi-Token Prediction / lossless speculative decode
     LOM_CAP_STATE_SNAPSHOT   = 1u << 3, // Save / restore KV & recurrent state snapshots (slots 0..3)
-    LOM_CAP_BENCHMARK        = 1u << 4  // Built-in hardware limit decode benchmark
+    LOM_CAP_BENCHMARK        = 1u << 4, // Built-in hardware limit decode benchmark
+    LOM_CAP_DRAFT_MODEL      = 1u << 5  // Live engines only: a draft model is loaded. Speculative decoding (mtp_k > 0) then keeps
+                                        // the KV prefix cache and state snapshots usable, so callers can leave it on.
 } LomCapabilityFlags;
 
 // Architecture & hardware accounting metadata provided by each model backend

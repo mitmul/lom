@@ -71,6 +71,10 @@ uint64_t muse_glimmer_get_gpu_recommended_max_bytes(const MuseGlimmerEngine* eng
 void     muse_glimmer_get_device_name(const MuseGlimmerEngine* eng, char* out_buf, int buf_size);
 void     muse_glimmer_run_quick_bench(MuseGlimmerEngine* eng, int n_warmup, int n_iters, LomBenchResult* out_res);
 void     muse_glimmer_profile_breakdown(MuseGlimmerEngine* eng);
+void     muse_glimmer_profile_spec(MuseGlimmerEngine* eng, int iters); // verify / draft pass cost by batch width
+int      muse_glimmer_dflash_probe( // test hook, see verify_dflash.py
+    MuseGlimmerEngine* eng, const int* tokens, int n, int anchor, int block,
+    uint16_t* taps_f16, int* cand_id, float* cand_val, float* hproj, int* draft, float* conf);
 
 // LOM Unified Multi-Model Backend Descriptor
 const LomBackendOps* lom_muse_glimmer_backend(void);

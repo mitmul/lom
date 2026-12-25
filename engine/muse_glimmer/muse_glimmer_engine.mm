@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "muse_glimmer_api.h"
 #include "muse_glimmer_vision.h"
+#include "muse_glimmer_dflash.h"
 #include "../common/lom_api.h"
 
 #include <algorithm>
@@ -38,7 +39,9 @@ static constexpr uint32_t kQKVG            = 8704;
 static constexpr uint32_t kSWABufLen             = 4096; // 2048 window + 2048 rollback headroom (1-cycle &4095 mask)
 static constexpr uint32_t kMaxSplits             = 128;  // Up to 256 TGs for 1M global Split-KV decode (local SWA uses <=32)
 static constexpr uint32_t kMaxBatchPrefill       = 512;
-static constexpr uint32_t kMaxSpecDraft          = 7;    // verify batch <= 8 -> 1.63ms HMMA_8x64x64!
+static constexpr uint32_t kMaxSpecDraft          = 7;    // n-gram drafts per round (verify batch <= 8)
+static constexpr uint32_t kMaxFewRow             = 16;   // rows of one few-row GEMM / verification pass
+static constexpr size_t   kSpecArgStride         = 256;
 static constexpr uint32_t kMuseGlimmerMaxContext = 1048576u; // Official Muse-Glimmer-1.5 1M context limit!
 static constexpr uint32_t kInitialGlobalKvCap    = 16384u;   // Dynamic global KV starts at 16K (218 MB), grows 2x on demand!
 static constexpr int      kNumSavedSlots         = 4;
@@ -63,6 +66,7 @@ struct WeightRef {
     TensorRef q;
     TensorRef s;
     bool      is_q4 = false;
+    size_t    tiled = mgdf::kNotTiled; // offset of the re-ordered scales in fr.buf_tiled
 };
 
 struct MgLayerRefs {
@@ -106,6 +110,9 @@ struct SavedState {
     std::vector<uint8_t> local_v;
     std::vector<uint8_t> global_k;
     std::vector<uint8_t> global_v;
+    uint32_t df_lo = 0, df_hi = 0; // drafter context positions held in df_k / df_v
+    std::vector<uint8_t> df_k;
+    std::vector<uint8_t> df_v;
 };
 
 static inline void barrier(id<MTLComputeCommandEncoder> enc) {
@@ -293,6 +300,22 @@ struct MuseGlimmerEngine {
     id<MTLComputePipelineState> pso_samp_filt_p1        = nil;
     id<MTLComputePipelineState> pso_samp_fin            = nil;
 
+    // Few-row GEMM, on-GPU accept/reject and the optional DFlash-2 drafter
+    mgdf::FewRow   fr;
+    mgdf::Drafter* df = nullptr;
+    id<MTLComputePipelineState> pso_gqa_fewrow  = nil;
+    id<MTLComputePipelineState> pso_topk_rows   = nil;
+    id<MTLComputePipelineState> pso_accept_rows = nil;
+    id<MTLComputePipelineState> pso_df_commit   = nil;
+    id<MTLComputePipelineState> pso_df_compact  = nil;
+    id<MTLBuffer> buf_vtop_id  = nil; // [16, 64] int
+    id<MTLBuffer> buf_vtop_val = nil; // [16, 64] float
+    id<MTLBuffer> buf_vtop_n   = nil; // [16] uint
+    id<MTLBuffer> buf_row_out  = nil; // [16, 4] int
+    id<MTLBuffer> buf_acc_rnd  = nil; // [16, 2] float
+    id<MTLBuffer> buf_spec_args = nil; // [2] DfAcceptParams, kSpecArgStride apart, indexed like the tree being verified
+    id<MTLBuffer> buf_row_map  = nil; // rows in sequence: depth[512] = 0, 1, .. then ancestor masks [16]
+
     // Zero-copy mmap weights
     void*         core_mmap = nullptr;
     size_t        core_size = 0;
@@ -334,7 +357,7 @@ struct MuseGlimmerEngine {
     id<MTLBuffer> buf_attn_out   = nil; // [512, 4096] FP16
     id<MTLBuffer> buf_proj_out   = nil; // [512, 6656] FP32
     id<MTLBuffer> buf_mlp_act    = nil; // [512, 19968] FP16
-    id<MTLBuffer> buf_logits     = nil; // [8, 202048] FP32 (holds up to 8 verify steps or 2 pipelined slots!)
+    id<MTLBuffer> buf_logits     = nil; // [16, 202048] FP32 (up to 16 verify rows or 2 pipelined slots)
     id<MTLBuffer> buf_part_m     = nil; // [32, kMaxSplits] FP32
     id<MTLBuffer> buf_part_l     = nil; // [32, kMaxSplits] FP32
     id<MTLBuffer> buf_part_o     = nil; // [32, kMaxSplits, 128] FP32
@@ -433,24 +456,28 @@ static bool mg_ensure_kv_capacity(MuseGlimmerEngine* eng, uint32_t needed) {
     }
 }
 
+static mgdf::Mat as_mat(const MuseGlimmerEngine* eng, const WeightRef& W) {
+    return {eng->buf_core, W.q.offset, W.s.offset, W.is_q4, W.tiled};
+}
+
 static void encode_gemm_batched(
     MuseGlimmerEngine* eng,
     id<MTLComputeCommandEncoder> enc,
-    const WeightRef& W,
+    const mgdf::Mat& W,
     id<MTLBuffer> bufX, size_t offX,
     id<MTLBuffer> bufY, size_t offY,
-    id<MTLBuffer> bufYh, size_t offYh,
+    id<MTLBuffer> bufYh,
     uint32_t M, uint32_t N, uint32_t K,
     uint32_t epilogue_mode // 0=plain FP32, 1=SwiGLU FP16, 2=softcap FP32
 ) {
+    if (M <= kMaxFewRow) {
+        mgdf::encode_fewrow(eng->fr, enc, W, bufX, offX, bufY, offY, bufYh, M, N, K, epilogue_mode);
+        return;
+    }
     id<MTLComputePipelineState> pso = nil;
     MTLSize grid;
     MTLSize tptg;
-    if (M <= 8u) {
-        pso  = W.is_q4 ? eng->pso_q4_gemm_8x64 : eng->pso_gemm_8x64;
-        grid = MTLSizeMake((N + 63u) / 64u, 1, 1);
-        tptg = MTLSizeMake(128, 1, 1);
-    } else if (M <= 48u) {
+    if (M <= 48u) {
         pso  = W.is_q4 ? eng->pso_q4_gemm_32x64 : eng->pso_gemm_32x64;
         grid = MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1);
         tptg = MTLSizeMake(128, 1, 1);
@@ -460,16 +487,26 @@ static void encode_gemm_batched(
         tptg = MTLSizeMake(256, 1, 1);
     }
     [enc setComputePipelineState:pso];
-    [enc setBuffer:eng->buf_core offset:W.q.offset atIndex:0];
-    [enc setBuffer:eng->buf_core offset:W.s.offset atIndex:1];
+    [enc setBuffer:W.buf offset:W.q atIndex:0];
+    [enc setBuffer:W.buf offset:W.s atIndex:1];
     [enc setBuffer:bufX offset:offX atIndex:2];
     [enc setBuffer:bufY offset:offY atIndex:3];
-    [enc setBuffer:bufYh offset:offYh atIndex:4];
+    [enc setBuffer:bufYh offset:0 atIndex:4];
     [enc setBytes:&M length:4 atIndex:5];
     [enc setBytes:&N length:4 atIndex:6];
     [enc setBytes:&K length:4 atIndex:7];
     [enc setBytes:&epilogue_mode length:4 atIndex:8];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tptg];
+}
+
+// Copy the residual stream after layer l when the drafter reads it.
+static void encode_tap_if_needed(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t l, uint32_t M) {
+    for (uint32_t t = 0; t < mgdf::kDfTaps; t++) {
+        if (eng->df->tap_layers[t] == l) {
+            mgdf::encode_tap(*eng->df, enc, eng->buf_X, M, t);
+            barrier(enc);
+        }
+    }
 }
 
 // Encode one M=1 forward pass into an existing command encoder (used by BOTH sync and 2-deep pipelined decode!)
@@ -478,7 +515,8 @@ static void encode_m1_forward(
     id<MTLComputeCommandEncoder> enc,
     id<MTLBuffer> ctrl_buf,
     uint32_t pos,
-    size_t logits_off
+    size_t logits_off,
+    bool capture_taps = false
 ) {
     // 1. Embed + scaleless embed_norm + Layer 0 input_norm
     [enc setComputePipelineState:eng->pso_embed_m1];
@@ -541,6 +579,7 @@ static void encode_m1_forward(
             [enc setBytes:&pos length:4 atIndex:6];
             [enc setBytes:&kv_cap length:4 atIndex:7];
             [enc setBytes:&is_local length:4 atIndex:8];
+            [enc setBuffer:eng->buf_row_map offset:0 atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(34, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier(enc);
         }
@@ -686,6 +725,7 @@ static void encode_m1_forward(
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
             barrier(enc);
         }
+        if (capture_taps) encode_tap_if_needed(eng, enc, l, 1u);
     }
 
     // 3. LM Head [202048, 6656] + FUSED output_multiplier & tanh softcap (Q8: 366 GB/s; Q4: 367 GB/s!)
@@ -715,18 +755,33 @@ static void encode_m1_forward(
     }
 }
 
+// Project the M tapped rows for the drafter's context ring.
+static void encode_drafter_projection(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t M) {
+    mgdf::encode_context(*eng->df, enc, M,
+        [&](const mgdf::Mat& W, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t m, uint32_t N, uint32_t K) {
+            encode_gemm_batched(eng, enc, W, X, 0, Y, 0, eng->buf_mlp_act, m, N, K, 0u);
+        });
+}
+
 // Encode a 2-deep pipelined M=1 decode command buffer (forward + on-GPU exact sampling!)
 static id<MTLCommandBuffer> encode_decode_m1_pipelined_cb(
     MuseGlimmerEngine* eng,
     uint32_t pos, uint32_t slot, uint32_t lslot, uint32_t is_last,
-    float temperature, float top_p, int top_k, float rand_u01
+    float temperature, float top_p, int top_k, float rand_u01, bool feed_drafter
 ) {
     id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     size_t logits_off = (size_t)lslot * kVocabSize * sizeof(float);
-    encode_m1_forward(eng, enc, eng->buf_decode_ctrl, pos, logits_off);
+    encode_m1_forward(eng, enc, eng->buf_decode_ctrl, pos, logits_off, feed_drafter);
     barrier(enc);
+    if (feed_drafter) {
+        // A step skipped after a stop writes one ring row past the end, which the next real step overwrites.
+        encode_drafter_projection(eng, enc, 1u);
+        barrier(enc);
+        mgdf::encode_context_store(*eng->df, enc, eng->buf_inv_freq, 1u, pos, /*use_path=*/false);
+        barrier(enc);
+    }
 
     uint32_t vocab_n = kVocabSize;
     if (temperature <= 1e-6f) {
@@ -798,39 +853,77 @@ static id<MTLCommandBuffer> encode_decode_m1_pipelined_cb(
     return cb;
 }
 
-// Forward chunk of M tokens (M = 1..512).
-// If all_logits == true (used for speculative verification, M <= 8), computes logits for ALL M tokens into buf_logits[0..M-1].
-// Otherwise computes logits ONLY for the last token (index M-1) into buf_logits[0].
-static void forward_chunk(
+// Bind layer l's K and V caches at idx, idx + 1. Returns the capacity in positions.
+static uint32_t bind_layer_kv(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, const MgLayerRefs& L, NSUInteger idx) {
+    size_t off = L.is_local ? (size_t)L.local_idx * 2u * kSWABufLen * 128u * sizeof(uint16_t) : 0u;
+    [enc setBuffer:(L.is_local ? eng->buf_local_k : eng->buf_global_k[L.global_idx]) offset:off atIndex:idx];
+    [enc setBuffer:(L.is_local ? eng->buf_local_v : eng->buf_global_v[L.global_idx]) offset:off atIndex:idx + 1u];
+    return L.is_local ? kSWABufLen : eng->kv_cap;
+}
+
+// Depth (idx) and ancestor masks (idx + 1, few-row passes) of the rows: a draft tree, or plain sequence order when tree is nil.
+static void bind_row_map(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> tree, NSUInteger idx, bool with_anc) {
+    [enc setBuffer:(tree ? tree : eng->buf_row_map) offset:(tree ? offsetof(mgdf::DfTree, depth) : 0u) atIndex:idx];
+    if (with_anc) [enc setBuffer:(tree ? tree : eng->buf_row_map) offset:(tree ? offsetof(mgdf::DfTree, anc) : kMaxBatchPrefill * 4u) atIndex:idx + 1u];
+}
+
+// QK-norm + RoPE + KV store for M rows of buf_qkvg
+static void encode_qkv_prep(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t l, uint32_t M, const mgdf::PassPos& pos_start, id<MTLBuffer> tree = nil) {
+    const MgLayerRefs& L = eng->layers[l];
+    uint32_t is_local = L.is_local ? 1u : 0u;
+    [enc setComputePipelineState:eng->pso_qkv_prep];
+    [enc setBuffer:eng->buf_qkvg offset:0 atIndex:0];
+    [enc setBuffer:eng->buf_inv_freq offset:0 atIndex:1];
+    [enc setBuffer:eng->buf_Q offset:0 atIndex:2];
+    uint32_t kv_cap = bind_layer_kv(eng, enc, L, 3);
+    [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
+    pos_start.bind(enc, 6);
+    [enc setBytes:&kv_cap length:4 atIndex:7];
+    [enc setBytes:&is_local length:4 atIndex:8];
+    bind_row_map(eng, enc, tree, 9, false);
+    [enc dispatchThreadgroups:MTLSizeMake(34, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// Causal / sliding-window GQA attention + sigmoid gate for M rows. few_row: MMA kernel, 8 Q heads per threadgroup.
+static void encode_batched_attn(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t l, uint32_t M, const mgdf::PassPos& pos_start, bool few_row, id<MTLBuffer> tree = nil) {
+    const MgLayerRefs& L = eng->layers[l];
+    uint32_t is_local = L.is_local ? 1u : 0u;
+    [enc setComputePipelineState:(few_row ? eng->pso_gqa_fewrow : eng->pso_gqa_prefill)];
+    [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
+    uint32_t kv_cap = bind_layer_kv(eng, enc, L, 1);
+    [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
+    [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
+    pos_start.bind(enc, 5);
+    [enc setBytes:&kv_cap length:4 atIndex:6];
+    [enc setBytes:&is_local length:4 atIndex:7];
+    if (few_row) bind_row_map(eng, enc, tree, 8, true);
+    if (few_row) [enc dispatchThreadgroups:MTLSizeMake(M, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    else         [enc dispatchThreadgroups:MTLSizeMake(M, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// Encode the forward pass of the M tokens in buf_token_in at positions pos_start.. (KV capacity already ensured).
+// With a tree, its first M rows are evaluated instead: row m still uses cache cell pos_start + m.
+// all_logits (M <= 16): logits of ALL rows into buf_logits[0..M-1], plus per-tile maxima for mg_topk_rows.
+// Otherwise logits ONLY for the last row, into buf_logits[0].
+static void encode_forward(
     MuseGlimmerEngine* eng,
-    const int* tokens,
+    id<MTLComputeCommandEncoder> enc,
     uint32_t M,
-    uint32_t pos_start,
+    const mgdf::PassPos& pos_start,
     bool compute_logits,
     bool all_logits,
-    const float* vis_embeds = nullptr,
-    const uint8_t* vis_mask = nullptr
+    bool has_vis,
+    bool capture_taps,
+    id<MTLBuffer> tree = nil
 ) {
-    if (M == 0) return;
-    if (!mg_ensure_kv_capacity(eng, pos_start + M)) return;
-    memcpy(eng->buf_token_in.contents, tokens, (size_t)M * sizeof(int));
-    bool has_vis = (vis_embeds != nullptr && vis_mask != nullptr);
-    if (has_vis) {
-        memcpy(eng->buf_vis_embeds.contents, vis_embeds, (size_t)M * kHidden * sizeof(float));
-        memcpy(eng->buf_vis_mask.contents, vis_mask, (size_t)M);
-    }
-
-    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-    if (M == 1u && !has_vis) {
-        encode_m1_forward(eng, enc, eng->buf_zero_ctrl, pos_start, 0);
+    if (M == 1u && !has_vis && !all_logits) {
+        encode_m1_forward(eng, enc, eng->buf_zero_ctrl, pos_start.value, 0, capture_taps);
     } else {
         uint32_t hv = has_vis ? 1u : 0u;
         [enc setComputePipelineState:eng->pso_embed_batched_mm];
         [enc setBuffer:eng->buf_core offset:eng->w_embed.offset atIndex:0];
         [enc setBuffer:eng->buf_core offset:eng->layers[0].input_norm.offset atIndex:1];
-        [enc setBuffer:eng->buf_token_in offset:0 atIndex:2];
+        [enc setBuffer:(tree ? tree : eng->buf_token_in) offset:0 atIndex:2]; // DfTree starts with its tokens
         [enc setBuffer:eng->buf_vis_embeds offset:0 atIndex:3];
         [enc setBuffer:eng->buf_vis_mask offset:0 atIndex:4];
         [enc setBuffer:eng->buf_X offset:0 atIndex:5];
@@ -839,49 +932,20 @@ static void forward_chunk(
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier(enc);
 
-        const size_t local_stride = (size_t)2u * kSWABufLen * 128u * sizeof(uint16_t);
-
         for (uint32_t l = 0; l < kNumLayers; l++) {
             const MgLayerRefs& L = eng->layers[l];
-            uint32_t is_local = L.is_local ? 1u : 0u;
-            uint32_t kv_cap   = L.is_local ? kSWABufLen : eng->kv_cap;
-            id<MTLBuffer> k_buf = L.is_local ? eng->buf_local_k : eng->buf_global_k[L.global_idx];
-            id<MTLBuffer> v_buf = L.is_local ? eng->buf_local_v : eng->buf_global_v[L.global_idx];
-            size_t kv_off = L.is_local ? ((size_t)L.local_idx * local_stride) : 0u;
 
             // QKVG [M, 6656] @ [8704, 6656]^T -> buf_qkvg [M, 8704]
-            encode_gemm_batched(eng, enc, L.qkvg, eng->buf_H_norm, 0, eng->buf_qkvg, 0, eng->buf_mlp_act, 0, M, kQKVG, kHidden, 0u);
+            encode_gemm_batched(eng, enc, as_mat(eng, L.qkvg), eng->buf_H_norm, 0, eng->buf_qkvg, 0, eng->buf_mlp_act, M, kQKVG, kHidden, 0u);
             barrier(enc);
 
-            // QK-Norm + RoPE + KV Store
-            [enc setComputePipelineState:eng->pso_qkv_prep];
-            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_inv_freq offset:0 atIndex:1];
-            [enc setBuffer:eng->buf_Q offset:0 atIndex:2];
-            [enc setBuffer:k_buf offset:kv_off atIndex:3];
-            [enc setBuffer:v_buf offset:kv_off atIndex:4];
-            [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
-            [enc setBytes:&pos_start length:4 atIndex:6];
-            [enc setBytes:&kv_cap length:4 atIndex:7];
-            [enc setBytes:&is_local length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(34, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            encode_qkv_prep(eng, enc, l, M, pos_start, tree);
             barrier(enc);
-
-            // Causal / SWA GQA Attention + Fused Sigmoid Gate
-            [enc setComputePipelineState:eng->pso_gqa_prefill];
-            [enc setBuffer:eng->buf_Q offset:0 atIndex:0];
-            [enc setBuffer:k_buf offset:kv_off atIndex:1];
-            [enc setBuffer:v_buf offset:kv_off atIndex:2];
-            [enc setBuffer:eng->buf_qkvg offset:0 atIndex:3];
-            [enc setBuffer:eng->buf_attn_out offset:0 atIndex:4];
-            [enc setBytes:&pos_start length:4 atIndex:5];
-            [enc setBytes:&kv_cap length:4 atIndex:6];
-            [enc setBytes:&is_local length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(M, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            encode_batched_attn(eng, enc, l, M, pos_start, M <= kMaxFewRow, tree);
             barrier(enc);
 
             // O proj [M, 4096] @ [6656, 4096]^T -> buf_proj_out [M, 6656]
-            encode_gemm_batched(eng, enc, L.o_proj, eng->buf_attn_out, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, 0, M, kHidden, 4096u, 0u);
+            encode_gemm_batched(eng, enc, as_mat(eng, L.o_proj), eng->buf_attn_out, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, M, kHidden, 4096u, 0u);
             barrier(enc);
 
             // Fused post_attn_norm + residual + pre_ffn_norm
@@ -896,11 +960,11 @@ static void forward_chunk(
             barrier(enc);
 
             // Fused MLP Gate+Up + SwiGLU [M, 6656] @ [39936, 6656]^T -> FP16 buf_mlp_act [M, 19968]
-            encode_gemm_batched(eng, enc, L.mlp_gu, eng->buf_H_norm, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, 0, M, kInterm * 2u, kHidden, 1u);
+            encode_gemm_batched(eng, enc, as_mat(eng, L.mlp_gu), eng->buf_H_norm, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, M, kInterm * 2u, kHidden, 1u);
             barrier(enc);
 
             // MLP Down [M, 19968] @ [6656, 19968]^T -> buf_proj_out [M, 6656]
-            encode_gemm_batched(eng, enc, L.mlp_down, eng->buf_mlp_act, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, 0, M, kHidden, kInterm, 0u);
+            encode_gemm_batched(eng, enc, as_mat(eng, L.mlp_down), eng->buf_mlp_act, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, M, kHidden, kInterm, 0u);
             barrier(enc);
 
             // Fused post_ffn_norm + residual + next input_norm (or final_norm!)
@@ -916,11 +980,12 @@ static void forward_chunk(
             [enc setBuffer:eng->buf_zero_ctrl offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
             barrier(enc);
+            if (capture_taps) encode_tap_if_needed(eng, enc, l, M);
         }
 
         if (compute_logits) {
-            if (all_logits && M > 1u && M <= 8u) {
-                encode_gemm_batched(eng, enc, eng->w_lm_head, eng->buf_H_norm, 0, eng->buf_logits, 0, eng->buf_mlp_act, 0, M, kVocabSize, kHidden, 2u);
+            if (all_logits && M <= kMaxFewRow) {
+                encode_gemm_batched(eng, enc, as_mat(eng, eng->w_lm_head), eng->buf_H_norm, 0, eng->buf_logits, 0, eng->buf_mlp_act, M, kVocabSize, kHidden, 2u);
             } else {
                 // Compute logits ONLY for last token (M-1) using fast GEMV!
                 size_t last_off = (size_t)(M - 1u) * kHidden * sizeof(uint16_t);
@@ -949,11 +1014,235 @@ static void forward_chunk(
             }
         }
     }
+}
 
+// Forward chunk of M tokens (M = 1..512), synchronous. Logits as in encode_forward.
+static void forward_chunk(
+    MuseGlimmerEngine* eng,
+    const int* tokens,
+    uint32_t M,
+    uint32_t pos_start,
+    bool compute_logits,
+    bool all_logits,
+    const float* vis_embeds = nullptr,
+    const uint8_t* vis_mask = nullptr,
+    bool drafter_context = false
+) {
+    if (M == 0) return;
+    if (!mg_ensure_kv_capacity(eng, pos_start + M)) return;
+    memcpy(eng->buf_token_in.contents, tokens, (size_t)M * sizeof(int));
+    bool has_vis = (vis_embeds != nullptr && vis_mask != nullptr);
+    if (has_vis) {
+        memcpy(eng->buf_vis_embeds.contents, vis_embeds, (size_t)M * kHidden * sizeof(float));
+        memcpy(eng->buf_vis_mask.contents, vis_mask, (size_t)M);
+    }
+    drafter_context = drafter_context && eng->df != nullptr;
+
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_forward(eng, enc, M, pos_start, compute_logits, all_logits, has_vis, drafter_context);
+    if (drafter_context) {
+        barrier(enc);
+        encode_drafter_projection(eng, enc, M);
+        barrier(enc);
+        mgdf::Drafter& D = *eng->df;
+        mgdf::encode_context_store(D, enc, eng->buf_inv_freq, M, pos_start, /*use_path=*/false);
+        if (pos_start < D.ctx_lo || pos_start > D.ctx_hi) D.ctx_lo = pos_start;
+        D.ctx_hi = pos_start + M;
+    }
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
     eng->last_gpu_sec = (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) : 0.0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DFlash-2 speculative rounds
+// ---------------------------------------------------------------------------------------------
+
+struct SpecSampling {
+    float temperature, top_p;
+    int   top_k;
+    bool  greedy() const { return temperature <= 1e-6f; }
+    // Rejection sampling runs on the GPU when the filtered distribution fits the 64 extracted candidates.
+    bool  on_gpu() const { return greedy() || (top_k >= 1 && top_k <= (int)mgdf::kDfTopTarget); }
+};
+
+struct SpecPlan {
+    uint32_t block;        // drafted positions + 1
+    uint32_t rows;         // rows per verification pass, anchor included
+    uint32_t max_children; // 1 = plain chain
+};
+
+// Draft into tree buffer out_tree, the one that is not being verified. The caller flips D.tree_cur afterwards.
+static void encode_draft_step(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t out_tree, const SpecPlan& P, const SpecSampling& S) {
+    mgdf::encode_draft(*eng->df, eng->fr, enc, eng->pso_topk_rows, eng->buf_core, eng->w_embed.offset, as_mat(eng, eng->w_lm_head),
+                       eng->buf_inv_freq, P.block, P.rows, P.max_children, S.greedy() ? 0.0f : S.temperature, out_tree);
+}
+
+// Everything that follows the accept decision in buf_round: pack the accepted K/V rows, extend the drafter context
+// (projection already in buf_ctx_f), draft the next tree.
+static void encode_after_accept(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t M, const mgdf::PassPos& base_pos, uint32_t out_tree, const SpecPlan& P, const SpecSampling& S) {
+    if (P.max_children > 1u) {
+        auto compact = [&](id<MTLBuffer> k, id<MTLBuffer> v, uint32_t cap, uint32_t is_local, uint32_t layers) {
+            [enc setComputePipelineState:eng->pso_df_compact];
+            [enc setBuffer:k offset:0 atIndex:0];
+            [enc setBuffer:v offset:0 atIndex:1];
+            [enc setBuffer:eng->df->buf_round offset:0 atIndex:2];
+            [enc setBytes:&cap length:4 atIndex:3];
+            [enc setBytes:&is_local length:4 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(64, layers, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        };
+        compact(eng->buf_local_k, eng->buf_local_v, kSWABufLen, 1u, kNumLocalLayers);
+        for (uint32_t g = 0; g < kNumGlobalLayers; g++) compact(eng->buf_global_k[g], eng->buf_global_v[g], eng->kv_cap, 0u, 1u);
+    }
+    mgdf::encode_context_store(*eng->df, enc, eng->buf_inv_freq, M, base_pos, /*use_path=*/true);
+    barrier(enc);
+    encode_draft_step(eng, enc, out_tree, P, S);
+}
+
+// Verify the first M rows of the current tree, accept on the GPU, extend the drafter context and draft the next tree, all
+// in one command buffer. With gpu_accept == false it stops after the logits and the context projection.
+// The round's position is read from buf_spec_args, so a round can be encoded while the previous one is still running:
+// encode_spec_round records everything, commit_spec_round fills in the position.
+struct SpecRound {
+    id<MTLCommandBuffer> cb = nil;
+    uint32_t M = 0, tree = 0, kv_cap = 0;
+};
+
+static SpecRound encode_spec_round(MuseGlimmerEngine* eng, uint32_t M, uint32_t tree_idx, const SpecPlan& P, const SpecSampling& S, bool gpu_accept) {
+    mgdf::Drafter& D = *eng->df;
+    id<MTLBuffer> tree = D.buf_tree[tree_idx];
+    const mgdf::PassPos base_pos(eng->buf_spec_args, (size_t)tree_idx * kSpecArgStride + offsetof(mgdf::DfAcceptParams, base_pos));
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_forward(eng, enc, M, base_pos, true, true, false, true, tree);
+    barrier(enc);
+    if (gpu_accept) {
+        uint32_t k = S.greedy() ? 1u : (uint32_t)S.top_k, stride = mgdf::kDfTopTarget;
+        [enc setComputePipelineState:eng->pso_topk_rows];
+        [enc setBuffer:eng->buf_logits offset:0 atIndex:0];
+        [enc setBuffer:eng->fr.buf_tile_max offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_vtop_id offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_vtop_val offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_vtop_n offset:0 atIndex:4];
+        [enc setBytes:&k length:4 atIndex:5];
+        [enc setBytes:&stride length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_accept_rows];
+        [enc setBuffer:eng->buf_vtop_id offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_vtop_val offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_vtop_n offset:0 atIndex:2];
+        [enc setBuffer:tree offset:0 atIndex:3];
+        [enc setBuffer:eng->buf_acc_rnd offset:0 atIndex:4];
+        [enc setBuffer:eng->buf_row_out offset:0 atIndex:5];
+        [enc setBuffer:eng->buf_spec_args offset:(size_t)tree_idx * kSpecArgStride atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        barrier(enc);
+
+        [enc setComputePipelineState:eng->pso_df_commit];
+        [enc setBuffer:eng->buf_row_out offset:0 atIndex:0];
+        [enc setBuffer:D.buf_round offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_spec_args offset:(size_t)tree_idx * kSpecArgStride atIndex:2];
+        [enc setBuffer:tree offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        barrier(enc);
+    }
+    encode_drafter_projection(eng, enc, M);
+    if (gpu_accept) {
+        barrier(enc);
+        encode_after_accept(eng, enc, M, base_pos, tree_idx ^ 1u, P, S);
+    }
+    [enc endEncoding];
+    return {cb, M, tree_idx, eng->kv_cap};
+}
+
+static void commit_spec_round(MuseGlimmerEngine* eng, const SpecRound& R, uint32_t base_pos, const SpecSampling& S) {
+    mgdf::DfAcceptParams ap{R.M, base_pos, S.greedy() ? 0.0f : S.temperature, S.top_p, S.greedy() ? 1u : (uint32_t)S.top_k, {0, 0, 0}};
+    memcpy((uint8_t*)eng->buf_spec_args.contents + (size_t)R.tree * kSpecArgStride, &ap, sizeof(ap));
+    [R.cb commit];
+}
+
+static id<MTLCommandBuffer> submit_after_accept(MuseGlimmerEngine* eng, uint32_t M, uint32_t base_pos, const SpecPlan& P, const SpecSampling& S) {
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_after_accept(eng, enc, M, base_pos, eng->df->tree_cur ^ 1u, P, S);
+    [enc endEncoding];
+    [cb commit];
+    return cb;
+}
+
+// Copy ring positions [lo, hi) of all drafter layers and heads to (save) or from (restore) packed host arrays.
+static void copy_drafter_ring(const mgdf::Drafter& D, uint32_t lo, uint32_t hi, std::vector<uint8_t>& k, std::vector<uint8_t>& v, bool save) {
+    const size_t row = 128u * sizeof(uint16_t), heads = mgdf::kDfLayers * 8u, n = hi - lo;
+    if (save) { k.resize(heads * n * row); v.resize(heads * n * row); }
+    for (size_t h = 0; h < heads; h++) {
+        for (size_t i = 0; i < n; i++) {
+            size_t ring = (h * mgdf::kDfRing + ((lo + i) & (mgdf::kDfRing - 1u))) * row, flat = (h * n + i) * row;
+            uint8_t* rk = (uint8_t*)D.buf_ctx_k.contents + ring;
+            uint8_t* rv = (uint8_t*)D.buf_ctx_v.contents + ring;
+            if (save) { memcpy(k.data() + flat, rk, row); memcpy(v.data() + flat, rv, row); }
+            else      { memcpy(rk, k.data() + flat, row); memcpy(rv, v.data() + flat, row); }
+        }
+    }
+}
+
+static id<MTLCommandBuffer> submit_draft_only(MuseGlimmerEngine* eng, const SpecPlan& P, const SpecSampling& S) {
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_draft_step(eng, enc, eng->df->tree_cur ^ 1u, P, S);
+    [enc endEncoding];
+    [cb commit];
+    return cb;
+}
+
+// CPU twin of mg_df_accept_rows + mg_df_commit from the full logits of a verification pass (any top_k / top_p). Used when
+// the GPU path does not apply. Fills *round.
+static void cpu_accept(MuseGlimmerEngine* eng, uint32_t M, uint32_t base_pos, const SpecSampling& S, std::mt19937_64& rng, mgdf::DfRound* round) {
+    const mgdf::DfTree& T = eng->df->tree();
+    const float* lg = (const float*)eng->buf_logits.contents;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::vector<SparseProb> p;
+    uint32_t u = 0, a = 0;
+    int next = 0;
+    round->path[0] = 0; round->tok[0] = T.tok[0];
+    for (;;) {
+        next = sample_from_logits(lg + (size_t)u * kVocabSize, S.temperature, S.top_p, S.top_k, rng, &p);
+        const uint32_t fc = T.first[u];
+        if (fc == 0u || fc >= M) break;
+        const int dt = T.tok[fc];
+        uint32_t v = 0;
+        if (S.greedy()) {
+            if (next == dt) v = fc;
+        } else {
+            auto q_of = [&](int id) {
+                for (uint32_t c = 0; c < mgdf::kDfTopDraft; c++) if (T.q_id[u][c] == id) return (double)T.q_p[u][c];
+                return 0.0;
+            };
+            double p_dt = 0.0, rs = 0.0;
+            for (const auto& e : p) { if (e.id == dt) p_dt = e.p; rs += std::max(0.0, (double)e.p - q_of(e.id)); }
+            if (u01(rng) * q_of(dt) < p_dt) {
+                v = fc;
+            } else if (rs > 1e-9) {
+                double t = u01(rng) * rs, acc = 0.0;
+                for (const auto& e : p) {
+                    double w = std::max(0.0, (double)e.p - q_of(e.id));
+                    if (w <= 0.0) continue;
+                    next = e.id;
+                    acc += w;
+                    if (t < acc) break;
+                }
+            }
+        }
+        if (v == 0u) for (uint32_t c = fc + 1u; c < M && v == 0u; c++) if (T.parent[c] == u && T.tok[c] == next) v = c;
+        if (v == 0u) break;
+        a++;
+        round->path[a] = (int)v; round->tok[a] = T.tok[v];
+        u = v;
+    }
+    round->n_acc = a; round->fallback = 0u; round->anchor = next; round->pos = base_pos + a + 1u;
 }
 
 static id<MTLComputePipelineState> make_pso(
@@ -1216,6 +1505,64 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         eng->pso_samp_filt_p1        = make_pso(dev, eng->lib, binArchive, @"mg_gpu_sample_filter_pass1");
         eng->pso_samp_fin            = make_pso(dev, eng->lib, binArchive, @"mg_gpu_sample_finalize");
 
+        {
+            auto mk = [&](NSString* n) { return make_pso(dev, eng->lib, binArchive, n); };
+            mgdf::FewRow& F = eng->fr;
+            F.q4_4x1_k2 = mk(@"mg_fewrow_q4_4x1_k2");
+            F.q4_2x1_k2 = mk(@"mg_fewrow_q4_2x1_k2");
+            F.q4_4x1_k4 = mk(@"mg_fewrow_q4_4x1_k4");
+            F.q4_4x2_k4 = mk(@"mg_fewrow_q4_4x2_k4");
+            F.q4_2x2_k8 = mk(@"mg_fewrow_q4_2x2_k8");
+            F.q8_4x1_k8 = mk(@"mg_fewrow_q8_4x1_k8");
+            F.q8_2x1_k8 = mk(@"mg_fewrow_q8_2x1_k8");
+            F.q8_4x2_k1 = mk(@"mg_fewrow_q8_4x2_k1");
+            F.q8_4x2_k4 = mk(@"mg_fewrow_q8_4x2_k4");
+            F.q8_2x2_k8 = mk(@"mg_fewrow_q8_2x2_k8");
+            F.buf_tile_max = [dev newBufferWithLength:(size_t)kMaxFewRow * mgdf::kDfTiles * sizeof(float) options:MTLResourceStorageModeShared];
+            eng->pso_gqa_fewrow  = mk(@"mg_gqa_fewrow_attn_gate");
+            eng->pso_topk_rows   = mk(@"mg_topk_rows");
+            eng->pso_accept_rows = mk(@"mg_df_accept_rows");
+            eng->pso_df_commit   = mk(@"mg_df_commit");
+            eng->pso_df_compact  = mk(@"mg_df_compact");
+
+            std::string ddir = mgdf::resolve_dir(eng->model_dir);
+            if (!ddir.empty()) {
+                report(0.55f, "Loading DFlash-2 drafter...");
+                eng->df = mgdf::load(dev, ddir, kMaxBatchPrefill, warm_weights != 0, mk);
+                if (!eng->df) fprintf(stderr, "[MuseGlimmer] DFlash-2 drafter in %s could not be loaded; using n-gram drafts\n", ddir.c_str());
+            }
+            if (eng->df) {
+                // Few-row passes read the scales in tile order (about 10% less time per verification pass).
+                F.q4_tiled_k4 = mk(@"mg_fewrow_q4_tiled_k4");
+                F.q4_tiled_k8 = mk(@"mg_fewrow_q4_tiled_k8");
+                F.q8_tiled_k4 = mk(@"mg_fewrow_q8_tiled_k4");
+                F.q8_tiled_k8 = mk(@"mg_fewrow_q8_tiled_k8");
+                std::vector<mgdf::TileJob> jobs;
+                auto target = [&](WeightRef& w, uint32_t N, uint32_t K) {
+                    jobs.push_back({(const uint8_t*)eng->core_mmap + w.s.offset, &w.tiled, N, K, w.is_q4});
+                };
+                auto draft = [&](mgdf::Mat& m, uint32_t N, uint32_t K) {
+                    jobs.push_back({(const uint8_t*)m.buf.contents + m.s, &m.tiled, N, K, m.is_q4});
+                };
+                for (MgLayerRefs& L : eng->layers) {
+                    target(L.qkvg, kQKVG, kHidden);           target(L.o_proj, kHidden, 4096u);
+                    target(L.mlp_gu, kInterm * 2u, kHidden);  target(L.mlp_down, kHidden, kInterm);
+                }
+                target(eng->w_lm_head, kVocabSize, kHidden);
+                mgdf::Drafter& D = *eng->df;
+                draft(D.fc, kHidden, mgdf::kDfTaps * kHidden);
+                draft(D.ctx_kv, mgdf::kDfLayers * 2048u, kHidden);
+                draft(D.hproj, 256u, kHidden);
+                if (D.head_rank) { draft(D.head_basis, D.head_rank, kHidden); draft(D.head_low, kVocabSize, D.head_rank); }
+                for (mgdf::DfLayer& L : D.layers) {
+                    draft(L.attn_proj, 1664u, kHidden);       draft(L.mlp_proj, 1664u, kHidden);
+                    draft(L.qkv, 6144u, kHidden);             draft(L.o_proj, kHidden, 4096u);
+                    draft(L.gu, 2u * mgdf::kDfInterm, kHidden); draft(L.down, kHidden, mgdf::kDfInterm);
+                }
+                if (F.q4_tiled_k4 && F.q4_tiled_k8 && F.q8_tiled_k4 && F.q8_tiled_k8) mgdf::build_tiled_scales(dev, F, jobs);
+            }
+        }
+
         if (binArchive && archiveURL) [binArchive serializeToURL:archiveURL error:nil];
 
         if (!eng->pso_embed_m1 || !eng->pso_post_res_pre || !eng->pso_gemv_sk2_nr2 ||
@@ -1224,7 +1571,10 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
             !eng->pso_q4_gemv_4lpg_swiglu || !eng->pso_q4_gemv_4lpg_lmhead ||
             !eng->pso_q4_gemm_8x64 || !eng->pso_q4_gemm_32x64 || !eng->pso_q4_gemm_64x64 ||
             !eng->pso_qkv_prep || !eng->pso_gqa_dec_short || !eng->pso_gqa_dec_splitkv || !eng->pso_gqa_prefill ||
-            !eng->pso_argmax_p2 || !eng->pso_samp_fin) {
+            !eng->pso_argmax_p2 || !eng->pso_samp_fin ||
+            !eng->fr.q4_4x1_k2 || !eng->fr.q4_2x1_k2 || !eng->fr.q4_4x1_k4 || !eng->fr.q4_4x2_k4 || !eng->fr.q4_2x2_k8 ||
+            !eng->fr.q8_4x1_k8 || !eng->fr.q8_2x1_k8 || !eng->fr.q8_4x2_k1 || !eng->fr.q8_4x2_k4 || !eng->fr.q8_2x2_k8 ||
+            !eng->pso_gqa_fewrow || !eng->pso_topk_rows || !eng->pso_accept_rows || !eng->pso_df_commit || !eng->pso_df_compact) {
             muse_glimmer_destroy(eng); return nullptr;
         }
 
@@ -1264,7 +1614,19 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         eng->buf_attn_out    = mkbuf((size_t)kMaxBatchPrefill * 4096u * sizeof(uint16_t));
         eng->buf_proj_out    = mkbuf((size_t)kMaxBatchPrefill * kHidden * sizeof(float));
         eng->buf_mlp_act     = mkbuf((size_t)kMaxBatchPrefill * kInterm * sizeof(uint16_t));
-        eng->buf_logits      = mkbuf((size_t)8u * kVocabSize * sizeof(float));
+        eng->buf_logits      = mkbuf((size_t)kMaxFewRow * kVocabSize * sizeof(float));
+        eng->buf_vtop_id     = mkbuf((size_t)kMaxFewRow * 64u * sizeof(int));
+        eng->buf_vtop_val    = mkbuf((size_t)kMaxFewRow * 64u * sizeof(float));
+        eng->buf_vtop_n      = mkbuf((size_t)kMaxFewRow * sizeof(uint32_t));
+        eng->buf_row_out     = mkbuf((size_t)kMaxFewRow * 4u * sizeof(int));
+        eng->buf_acc_rnd     = mkbuf((size_t)kMaxFewRow * 2u * sizeof(float));
+        eng->buf_spec_args   = mkbuf(2u * kSpecArgStride);
+        eng->buf_row_map     = mkbuf((size_t)(kMaxBatchPrefill + kMaxFewRow) * sizeof(uint32_t));
+        if (eng->buf_row_map) {
+            uint32_t* rm = (uint32_t*)eng->buf_row_map.contents;
+            for (uint32_t i = 0; i < kMaxBatchPrefill; i++) rm[i] = i;
+            for (uint32_t i = 0; i < kMaxFewRow; i++) rm[kMaxBatchPrefill + i] = (2u << i) - 1u;
+        }
         eng->buf_part_m      = mkbuf((size_t)32u * kMaxSplits * sizeof(float));
         eng->buf_part_l      = mkbuf((size_t)32u * kMaxSplits * sizeof(float));
         eng->buf_part_o      = mkbuf((size_t)32u * kMaxSplits * 128u * sizeof(float));
@@ -1304,8 +1666,11 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
                     eng->buf_token_in, eng->buf_vis_embeds, eng->buf_vis_mask,
                     eng->buf_decode_ctrl, eng->buf_zero_ctrl, eng->buf_step_res, eng->buf_cancel_flag,
                     eng->buf_samp_part_v, eng->buf_samp_part_i, eng->buf_samp_part_h,
-                    eng->buf_samp_cand_p, eng->buf_samp_cand_i
+                    eng->buf_samp_cand_p, eng->buf_samp_cand_i,
+                    eng->fr.buf_tile_max, eng->fr.buf_tiled, eng->buf_vtop_id, eng->buf_vtop_val, eng->buf_vtop_n,
+                    eng->buf_row_out, eng->buf_acc_rnd, eng->buf_spec_args, eng->buf_row_map
                 };
+                if (eng->df) for (id<MTLBuffer> b : mgdf::all_buffers(*eng->df)) if (b) [rset addAllocation:b];
                 for (id<MTLBuffer> b : bufs) if (b) [rset addAllocation:b];
                 for (uint32_t g = 0; g < kNumGlobalLayers; g++) {
                     if (eng->buf_global_k[g]) [rset addAllocation:eng->buf_global_k[g]];
@@ -1350,6 +1715,8 @@ void muse_glimmer_destroy(MuseGlimmerEngine* eng) {
             eng->residency_set = nil;
         }
     }
+    mgdf::destroy(eng->df);
+    eng->df = nullptr;
     eng->buf_core = nil;
     if (eng->core_mmap && eng->core_mmap != MAP_FAILED) munmap(eng->core_mmap, eng->core_size);
     if (eng->core_fd >= 0) close(eng->core_fd);
@@ -1360,6 +1727,7 @@ void muse_glimmer_reset(MuseGlimmerEngine* eng) {
     if (!eng) return;
     eng->seq_pos = 0;
     eng->token_hist.clear();
+    if (eng->df) eng->df->ctx_lo = eng->df->ctx_hi = 0u;
 }
 
 const float* muse_glimmer_prefill(MuseGlimmerEngine* eng, const int* tokens, int n_tokens) {
@@ -1374,7 +1742,7 @@ const float* muse_glimmer_prefill(MuseGlimmerEngine* eng, const int* tokens, int
             uint32_t room  = eng->max_seq - eng->seq_pos;
             uint32_t chunk = (uint32_t)std::min<int>(std::min<int>(n_tokens - off, (int)kMaxBatchPrefill), (int)room);
             bool last = (off + (int)chunk >= n_tokens) || (eng->seq_pos + chunk >= eng->max_seq);
-            forward_chunk(eng, tokens + off, chunk, eng->seq_pos, last, false);
+            forward_chunk(eng, tokens + off, chunk, eng->seq_pos, last, false, nullptr, nullptr, true);
             eng->token_hist.insert(eng->token_hist.end(), tokens + off, tokens + off + chunk);
             eng->seq_pos += chunk;
             off += (int)chunk;
@@ -1430,6 +1798,18 @@ int muse_glimmer_save_state(MuseGlimmerEngine* eng, int slot) {
             }
         }
     }
+    // Drafter context ring: the live window only
+    st.df_k.clear(); st.df_v.clear();
+    st.df_lo = st.df_hi = 0u;
+    if (eng->df) {
+        const mgdf::Drafter& D = *eng->df;
+        uint32_t hi = std::min(D.ctx_hi, eng->seq_pos);
+        uint32_t lo = std::max(D.ctx_lo, hi > mgdf::kDfWindow ? hi - mgdf::kDfWindow : 0u);
+        if (D.ctx_hi >= eng->seq_pos && hi > lo) {
+            st.df_lo = lo; st.df_hi = hi;
+            copy_drafter_ring(D, lo, hi, st.df_k, st.df_v, /*save=*/true);
+        }
+    }
     return 0;
 }
 
@@ -1461,6 +1841,14 @@ int muse_glimmer_restore_state(MuseGlimmerEngine* eng, int slot) {
                 memcpy(dst_k + (size_t)h * glob_cap_per_h, st.global_k.data() + flat_h * glob_used_per_h, glob_used_per_h);
                 memcpy(dst_v + (size_t)h * glob_cap_per_h, st.global_v.data() + flat_h * glob_used_per_h, glob_used_per_h);
             }
+        }
+    }
+    if (eng->df) {
+        mgdf::Drafter& D = *eng->df;
+        D.ctx_lo = D.ctx_hi = st.seq_pos;
+        if (st.df_hi == st.seq_pos && st.df_hi > st.df_lo) {
+            D.ctx_lo = st.df_lo;
+            copy_drafter_ring(D, st.df_lo, st.df_hi, const_cast<std::vector<uint8_t>&>(st.df_k), const_cast<std::vector<uint8_t>&>(st.df_v), /*save=*/false);
         }
     }
     return 0;
@@ -1507,6 +1895,9 @@ int muse_glimmer_generate_stream_mm(
             return false;
         };
         muse_glimmer_clear_cancel(eng);
+        // mtp_k: 0 = off, > 0 = speculative (DFlash-2 drafter if loaded, else n-gram lookup), < 0 = n-gram lookup only
+        const bool use_dflash = mtp_k > 0 && eng->df != nullptr;
+        if (mtp_k < 0) mtp_k = -mtp_k;
 
         std::mt19937_64 rng(seed);
         std::uniform_real_distribution<float> u01(0.0f, 1.0f);
@@ -1568,7 +1959,9 @@ int muse_glimmer_generate_stream_mm(
                         mp = chunk_vis_msk.data();
                     }
                 }
-                forward_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, last, false, vp, mp);
+                // Only the last window of the prompt can reach the drafter's sliding attention.
+                bool feed_drafter = use_dflash && (actual_prompt - off - (int)chunk) < (int)mgdf::kDfWindow;
+                forward_chunk(eng, prompt_tokens + off, chunk, eng->seq_pos, last, false, vp, mp, feed_drafter);
                 eng->token_hist.insert(eng->token_hist.end(), prompt_tokens + off, prompt_tokens + off + chunk);
                 eng->seq_pos += chunk;
                 off += (int)chunk;
@@ -1600,11 +1993,15 @@ int muse_glimmer_generate_stream_mm(
 
         double td0 = now_sec();
 
-        if (mtp_k <= 0) {
-            // ================================================================
-            // ZERO-BUBBLE 2-DEEP GPU-PIPELINED M=1 DECODE LOOP
-            // (On-GPU Exact Sampling + GPU-Visible Atomic Cancel + <0.5% Ovh!)
-            // ================================================================
+        // ====================================================================
+        // ZERO-BUBBLE 2-DEEP GPU-PIPELINED M=1 DECODE LOOP
+        // (On-GPU Exact Sampling + GPU-Visible Atomic Cancel + <0.5% Ovh!)
+        // Continues after first_tok until n_gen == limit or the turn ends; returns the last token, which is not in the KV
+        // cache yet. feed_drafter keeps the draft model's context up to date.
+        // ====================================================================
+        bool plain_failed = false;
+        auto decode_plain = [&](int first_tok, int limit, bool feed_drafter) -> int {
+            int last_tok = first_tok;
             DecodeCtrlHost* ctrl = (DecodeCtrlHost*)eng->buf_decode_ctrl.contents;
             StepResultHost* sres = (StepResultHost*)eng->buf_step_res.contents;
             int* tin = (int*)eng->buf_token_in.contents;
@@ -1618,8 +2015,8 @@ int muse_glimmer_generate_stream_mm(
                 uint32_t lslot;
             };
 
-            int rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
-            int next_tok_seed = cur_tok;
+            int rem = std::min<int>(limit - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+            int next_tok_seed = first_tok;
 
             while (rem > 0 && !is_cancelled()) {
                 if (!mg_ensure_kv_capacity(eng, eng->seq_pos + 1u)) break;
@@ -1645,7 +2042,7 @@ int muse_glimmer_generate_stream_mm(
                     uint32_t is_last = ((int)submitted >= batch_rem) ? 1u : 0u;
                     float rval = u01(rng);
                     id<MTLCommandBuffer> cb = encode_decode_m1_pipelined_cb(
-                        eng, pos, slot, lslot, is_last, temperature, top_p, top_k, rval
+                        eng, pos, slot, lslot, is_last, temperature, top_p, top_k, rval, feed_drafter
                     );
                     q.push_back({cb, slot, lslot});
                 };
@@ -1661,6 +2058,12 @@ int muse_glimmer_generate_stream_mm(
                     InFlight cur = q.front();
                     q.pop_front();
                     [cur.cb waitUntilCompleted];
+                    if (cur.cb.error) {
+                        fprintf(stderr, "[MuseGlimmer] decode step failed: %s\n", cur.cb.error.localizedDescription.UTF8String);
+                        while (!q.empty()) { [q.front().cb waitUntilCompleted]; q.pop_front(); }
+                        plain_failed = true;
+                        break; // the accounting below keeps the steps whose tokens were reported
+                    }
 
                     if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0u) {
                         muse_glimmer_request_cancel(eng);
@@ -1672,6 +2075,7 @@ int muse_glimmer_generate_stream_mm(
                     StepResultHost res = sres[cur.slot];
                     if (res.status == 0) {
                         step_inputs.push_back(res.token_id);
+                        last_tok = res.token_id;
                         n_gen++;
                         if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
                         if (!is_cancelled() && (int)submitted < batch_rem) submit_next();
@@ -1679,6 +2083,7 @@ int muse_glimmer_generate_stream_mm(
                         bool cancelled_now = is_cancelled();
                         bool hit_stop = is_stop(res.token_id);
                         if (!cancelled_now || hit_stop) {
+                            last_tok = res.token_id;
                             n_gen++;
                             if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
                         } else {
@@ -1691,9 +2096,9 @@ int muse_glimmer_generate_stream_mm(
                             eng->token_hist.push_back(step_inputs[e]);
                         }
                         // If we stopped solely because we reached current dynamic kv_cap boundary, grow & seamlessly continue!
-                        if (!cancelled_now && !hit_stop && n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq) {
+                        if (!cancelled_now && !hit_stop && n_gen < limit && eng->seq_pos + 1u < eng->max_seq) {
                             next_tok_seed = res.token_id;
-                            rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                            rem = std::min<int>(limit - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
                             need_restart = (rem > 0);
                         } else {
                             rem = 0;
@@ -1711,22 +2116,24 @@ int muse_glimmer_generate_stream_mm(
 
                         const float* lptr = (const float*)eng->buf_logits.contents + (size_t)cur.lslot * kVocabSize;
                         int chosen = sample_from_logits(lptr, temperature, top_p, top_k, rng);
+                        last_tok = chosen;
                         n_gen++;
                         if (token_cb) token_cb(chosen, now_sec() - t0, 0, token_ctx);
-                        if (is_stop(chosen) || n_gen >= max_new_tokens || is_cancelled()) {
+                        if (is_stop(chosen) || n_gen >= limit || is_cancelled()) {
                             if (is_cancelled()) stopped_by_cancel = 1;
                             rem = 0;
                             break;
                         }
                         next_tok_seed = chosen;
-                        rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                        rem = std::min<int>(limit - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
                         need_restart = true;
                         break;
                     }
                 }
                 if (!need_restart) {
                     if (rem > 0) {
-                        uint32_t executed = ctrl->step_count;
+                        // The last input was reported but not fed, also when a step after a failed one still ran.
+                        uint32_t executed = std::min<uint32_t>(ctrl->step_count, (uint32_t)step_inputs.size() - 1u);
                         eng->seq_pos += executed;
                         for (uint32_t e = 0; e < executed && e < step_inputs.size(); e++) {
                             eng->token_hist.push_back(step_inputs[e]);
@@ -1735,6 +2142,144 @@ int muse_glimmer_generate_stream_mm(
                     }
                     break;
                 }
+            }
+            return last_tok;
+        };
+
+        if (mtp_k <= 0) {
+            decode_plain(cur_tok, max_new_tokens, false);
+        } else if (use_dflash) {
+            // ================================================================
+            // LOSSLESS DFLASH-2 SPECULATIVE DECODING
+            // One command buffer per round: verify M rows -> accept on the GPU -> extend drafter context -> draft
+            //
+            // A round takes as long as break_even M=1 steps. While the text is too hard to draft for that, plain M=1 steps
+            // are faster: `behind` counts the tokens lost against them since speculation last paid off. break_even is a
+            // measured constant, not a live timing, so that a seed always gives the same text.
+            // ================================================================
+            constexpr int kPlainMin = 64, kPlainMax = 512; // tokens per plain stretch, doubled after each failed retry
+            mgdf::Drafter& D = *eng->df;
+            const SpecSampling S{temperature, top_p, top_k};
+            const bool gpu_accept = S.on_gpu();
+            auto env_u32 = [](const char* n, uint32_t def) { const char* e = getenv(n); return (e && *e) ? (uint32_t)atoi(e) : def; };
+            SpecPlan P;
+            P.block        = std::clamp<uint32_t>(env_u32("LOM_DFLASH_BLOCK", 8u), 2u, mgdf::kDfMaxBlock);
+            P.max_children = std::clamp<uint32_t>(env_u32("LOM_DFLASH_CHILDREN", 16u), 1u, 16u);
+            P.rows         = std::clamp<uint32_t>(env_u32("LOM_DFLASH_VERIFY", 8u), 2u, P.max_children > 1u ? mgdf::kDfMaxVerify : P.block);
+            const bool     trace  = env_u32("LOM_DFLASH_TRACE", 0u) != 0u;
+            const char*    hidden = getenv("LOM_DFLASH_HIDDEN"); // calibrate_head.py: append the drafter's final hidden states
+            const double   break_even   = eng->layers[0].mlp_gu.is_q4 ? 2.0 : 1.4;
+            // Tokens lost before falling back, 0: never. The M=1 loop knows only 8 stop tokens.
+            const double   behind_limit = n_stop_ids > 8 ? 0.0 : (double)env_u32("LOM_DFLASH_FALLBACK", 12u);
+            mgdf::DfRound* round  = (mgdf::DfRound*)D.buf_round.contents;
+            float*         arnd   = (float*)eng->buf_acc_rnd.contents;
+            float*         drnd   = (float*)D.buf_draft_rnd.contents;
+            auto refill = [&](float* p, uint32_t n) { for (uint32_t i = 0; i < n; i++) p[i] = u01(rng); };
+            double gpu_verify = 0.0, wall_verify = 0.0;
+            SpecRound ahead; // the next round, encoded while the GPU runs the current one
+            id<MTLCommandBuffer> cb = nil;
+
+            double behind = 0.0, plain_sec = 0.0;
+            int plain_next = kPlainMin, plain_steps = 0;
+
+            // Draft the first tree after cur_tok. false: the GPU failed, and the tree is a stale one.
+            auto start_drafting = [&]() -> bool {
+                // The ring must end exactly at the anchor. After an M=1 turn without the drafter it starts empty.
+                if (D.ctx_hi > eng->seq_pos && D.ctx_lo <= eng->seq_pos) D.ctx_hi = eng->seq_pos;
+                if (D.ctx_hi != eng->seq_pos) D.ctx_lo = D.ctx_hi = eng->seq_pos;
+                *round = {eng->seq_pos, cur_tok, 0u, 0u, {}, {}};
+                refill(drnd, P.rows);
+                cb = submit_draft_only(eng, P, S);
+                [cb waitUntilCompleted];
+                D.tree_cur ^= 1u;
+                decode_gpu_sec += cb.GPUEndTime - cb.GPUStartTime;
+                if (cb.error) fprintf(stderr, "[MuseGlimmer] drafting failed: %s\n", cb.error.localizedDescription.UTF8String);
+                return !cb.error;
+            };
+            const bool drafting = start_drafting();
+
+            while (drafting && n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq && !is_cancelled()) {
+                if (behind_limit > 0.0 && behind > behind_limit) {
+                    const int    n0 = n_gen;
+                    const double tp = now_sec();
+                    ahead   = {};
+                    cur_tok = decode_plain(cur_tok, std::min(max_new_tokens, n_gen + plain_next), true);
+                    D.ctx_hi = eng->seq_pos;
+                    plain_steps += n_gen - n0;
+                    plain_sec   += now_sec() - tp;
+                    plain_next = std::min(plain_next * 2, kPlainMax);
+                    behind     = 0.75 * behind_limit; // a failed retry costs a quarter of the limit
+                    if (plain_failed || is_stop(cur_tok) || n_gen >= max_new_tokens || eng->seq_pos + 1u >= eng->max_seq || is_cancelled()) break;
+                    if (!start_drafting()) break;
+                }
+                const uint32_t base = eng->seq_pos;
+                uint32_t M = std::min<uint32_t>({P.rows, (uint32_t)(max_new_tokens - n_gen), eng->max_seq - base - 1u});
+                M = std::max<uint32_t>(M, 1u);
+                if (!mg_ensure_kv_capacity(eng, base + M + 1u)) break;
+                refill(arnd, M * 2u);
+                refill(drnd, P.rows);
+
+                double tr0 = now_sec();
+                SpecRound cur = ahead;
+                if (!cur.cb || cur.M != M || cur.tree != D.tree_cur || cur.kv_cap != eng->kv_cap) cur = encode_spec_round(eng, M, D.tree_cur, P, S, gpu_accept);
+                ahead = {};
+                commit_spec_round(eng, cur, base, S);
+                cb = cur.cb;
+                ahead = encode_spec_round(eng, P.rows, D.tree_cur ^ 1u, P, S, gpu_accept);
+                [cb waitUntilCompleted];
+                if (cb.error) { fprintf(stderr, "[MuseGlimmer] speculative round failed: %s\n", cb.error.localizedDescription.UTF8String); break; }
+                double g = cb.GPUEndTime - cb.GPUStartTime;
+                decode_gpu_sec += g; gpu_verify += g; wall_verify += now_sec() - tr0;
+
+                const bool redo = !gpu_accept || round->fallback != 0u;
+                if (redo) {
+                    if (gpu_accept) cpu_fallbacks++;
+                    cpu_accept(eng, M, base, S, rng, round);
+                    cb = submit_after_accept(eng, M, base, P, S);
+                    [cb waitUntilCompleted];
+                    decode_gpu_sec += cb.GPUEndTime - cb.GPUStartTime;
+                }
+                D.tree_cur ^= 1u;
+                if (hidden && *hidden) if (FILE* f = fopen(hidden, "ab")) {
+                    fwrite((const uint16_t*)D.buf_h.contents + kHidden, sizeof(uint16_t), (size_t)(P.block - 1u) * kHidden, f);
+                    fclose(f);
+                }
+                const uint32_t n_acc = round->n_acc;
+                const int next_tok = round->anchor;
+                const int* accepted_toks = round->tok + 1;
+                spec_rounds++;
+                spec_drafted  += (int)M - 1;
+                behind = std::max(0.0, behind + break_even - (double)(n_acc + 1u));
+                if (behind == 0.0) plain_next = kPlainMin;
+
+                // Commit anchor + accepted drafts. A stop token inside the draft ends the turn before it enters the KV.
+                bool stopped = false;
+                uint32_t fed = 1u;
+                eng->token_hist.push_back(cur_tok);
+                double tnow = now_sec() - t0;
+                for (uint32_t i = 0; i < n_acc && !stopped; i++) {
+                    n_gen++;
+                    if (token_cb) token_cb(accepted_toks[i], tnow, 0, token_ctx);
+                    if (is_stop(accepted_toks[i]) || n_gen >= max_new_tokens) { stopped = true; break; }
+                    eng->token_hist.push_back(accepted_toks[i]);
+                    fed++;
+                }
+                if (!stopped) {
+                    n_gen++;
+                    if (token_cb) token_cb(next_tok, tnow, 0, token_ctx);
+                    if (is_stop(next_tok)) stopped = true;
+                }
+                spec_accepted += (int)fed - 1; // tokens gained over one per pass; drafts after a stop do not count
+                eng->seq_pos = base + fed;
+                D.ctx_hi = eng->seq_pos;
+                if (stopped) break;
+                if (cb.error) { fprintf(stderr, "[MuseGlimmer] drafting failed: %s\n", cb.error.localizedDescription.UTF8String); break; }
+                cur_tok = next_tok;
+            }
+            if (is_cancelled()) stopped_by_cancel = 1;
+            if (trace && spec_rounds > 0) {
+                fprintf(stderr, "[DFlash] block=%u rows=%u children=%u rounds=%d acc/round=%.2f gpu=%.2f ms/round wall=%.2f ms/round plain=%d at %.2f ms/step\n", P.block, P.rows, P.max_children,
+                        spec_rounds, (double)spec_accepted / spec_rounds, gpu_verify * 1e3 / spec_rounds, wall_verify * 1e3 / spec_rounds, plain_steps, plain_sec * 1e3 / std::max(plain_steps, 1));
             }
         } else {
             // ================================================================
@@ -2064,6 +2609,126 @@ void muse_glimmer_profile_breakdown(MuseGlimmerEngine* eng) {
     }
 }
 
+// Test hook for verify_dflash.py: prefill n (<= 512) tokens, draft greedily after `anchor` and return the drafter's
+// inputs (taps, [n, 5, 6656] FP16) and outputs. Returns 0 on success, -1 without a drafter.
+int muse_glimmer_dflash_probe(
+    MuseGlimmerEngine* eng, const int* tokens, int n, int anchor, int block,
+    uint16_t* taps_f16, int* cand_id, float* cand_val, float* hproj, int* draft, float* conf
+) {
+    if (!eng || !eng->df || !tokens || n < 1 || n > (int)kMaxBatchPrefill || block < 2 || block > (int)mgdf::kDfMaxBlock) return -1;
+    @autoreleasepool {
+        mgdf::Drafter& D = *eng->df;
+        muse_glimmer_reset(eng);
+        forward_chunk(eng, tokens, (uint32_t)n, 0u, true, false, nullptr, nullptr, true);
+        eng->seq_pos = (uint32_t)n;
+        *(mgdf::DfRound*)D.buf_round.contents = {(uint32_t)n, anchor, 0u, 0u, {}, {}};
+        id<MTLCommandBuffer> cb = submit_draft_only(eng, SpecPlan{(uint32_t)block, (uint32_t)block, 1u}, SpecSampling{0.0f, 1.0f, 0});
+        [cb waitUntilCompleted];
+        D.tree_cur ^= 1u;
+        const size_t steps = (size_t)block - 1u;
+        if (taps_f16) memcpy(taps_f16, D.buf_taps.contents, (size_t)n * mgdf::kDfTaps * kHidden * sizeof(uint16_t));
+        if (cand_id)  memcpy(cand_id, D.buf_cand_id.contents, steps * mgdf::kDfTopDraft * sizeof(int));
+        if (cand_val) memcpy(cand_val, D.buf_cand_val.contents, steps * mgdf::kDfTopDraft * sizeof(float));
+        if (hproj)    memcpy(hproj, D.buf_hp.contents, (size_t)block * 256u * sizeof(float));
+        if (draft)    memcpy(draft, D.tree().tok + 1, steps * sizeof(int));
+        if (conf)     memcpy(conf, D.tree().value + 1, steps * sizeof(float));
+        muse_glimmer_reset(eng);
+        return cb.error ? -2 : 0;
+    }
+}
+
+// Cost model of speculative decoding: whole passes (mean and best of `iters`) and the GEMMs of one verification pass
+// in short command buffers, whose best-of-N is close to an idle GPU even when other processes share it.
+void muse_glimmer_profile_spec(MuseGlimmerEngine* eng, int iters) {
+    if (!eng) return;
+    @autoreleasepool {
+        iters = std::max(iters, 1);
+        auto run = [&](int reps, void (^body)(id<MTLComputeCommandEncoder>)) {
+            double best = 1e9, sum = 0.0;
+            for (int i = 0; i < iters; i++) {
+                id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (int r = 0; r < reps; r++) { body(enc); barrier(enc); }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3 / reps;
+                best = std::min(best, ms); sum += ms;
+            }
+            return std::make_pair(best, sum / iters);
+        };
+        const int prompt[17] = {200000, 200022, 15651, 200023, 4662, 583, 315, 3224, 4263, 4625, 200008, 200022, 1502, 200023, 19873, 200008, 200022};
+        muse_glimmer_reset(eng);
+        muse_glimmer_prefill(eng, prompt, 17);
+        int* tin = (int*)eng->buf_token_in.contents;
+        for (int i = 0; i < 16; i++) tin[i] = prompt[i];
+        printf("\n=== %s (%s) speculative cost model, best / mean of %d ===\n", eng->model_display_name.c_str(), eng->quant_desc.c_str(), iters);
+        for (uint32_t M : {1u, 4u, 8u, 16u}) {
+            struct Part { const char* name; uint32_t N, K, ep; };
+            double total = 0.0;
+            printf("  M=%-2u GEMM best ms          :", M);
+            for (int part = 0; part < 5; part++) {
+                auto r = run(part == 4 ? 1 : 4, ^(id<MTLComputeCommandEncoder> enc) {
+                    static uint32_t l = 0; l = (l + 1u) % kNumLayers; // cold weights every time
+                    const MgLayerRefs& L = eng->layers[l];
+                    if (part == 0) encode_gemm_batched(eng, enc, as_mat(eng, L.qkvg), eng->buf_H_norm, 0, eng->buf_qkvg, 0, eng->buf_mlp_act, M, kQKVG, kHidden, 0u);
+                    if (part == 1) encode_gemm_batched(eng, enc, as_mat(eng, L.o_proj), eng->buf_attn_out, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, M, kHidden, 4096u, 0u);
+                    if (part == 2) encode_gemm_batched(eng, enc, as_mat(eng, L.mlp_gu), eng->buf_H_norm, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, M, kInterm * 2u, kHidden, 1u);
+                    if (part == 3) encode_gemm_batched(eng, enc, as_mat(eng, L.mlp_down), eng->buf_mlp_act, 0, eng->buf_proj_out, 0, eng->buf_mlp_act, M, kHidden, kInterm, 0u);
+                    if (part == 4) encode_gemm_batched(eng, enc, as_mat(eng, eng->w_lm_head), eng->buf_H_norm, 0, eng->buf_logits, 0, eng->buf_mlp_act, M, kVocabSize, kHidden, 2u);
+                });
+                static const char* names[5] = {"qkvg", "o", "gu", "down", "head"};
+                printf(" %s %.3f", names[part], r.first);
+                total += r.first * (part == 4 ? 1 : (int)kNumLayers);
+            }
+            printf(" | 52 layers + head = %.1f ms\n", total);
+        }
+        for (uint32_t pos : {128u, 2040u, 8000u}) {
+            if (!mg_ensure_kv_capacity(eng, pos + 16u)) break;
+            for (uint32_t M : {4u, 8u}) {
+                static uint32_t layer_it = 0;
+                auto next = [] { return layer_it = (layer_it + 1u) % kNumLayers; };
+                auto prep = run(8, ^(id<MTLComputeCommandEncoder> enc) { encode_qkv_prep(eng, enc, next(), M, pos); });
+                auto old_ = run(8, ^(id<MTLComputeCommandEncoder> enc) { encode_batched_attn(eng, enc, next(), M, pos, false); });
+                auto new_ = run(8, ^(id<MTLComputeCommandEncoder> enc) { encode_batched_attn(eng, enc, next(), M, pos, true); });
+                printf("  context %-5u M=%-2u, 52 layers: qkv prep %.2f  attention per-head %.2f  attention MMA %.2f ms\n",
+                       pos, M, prep.first * kNumLayers, old_.first * kNumLayers, new_.first * kNumLayers);
+            }
+        }
+        // Whole passes, interleaved so that load from other processes hits every row alike
+        typedef void (^Body)(id<MTLComputeCommandEncoder>);
+        std::vector<std::pair<std::string, Body>> passes;
+        passes.push_back({"M=1 decode pass", ^(id<MTLComputeCommandEncoder> enc) { encode_m1_forward(eng, enc, eng->buf_zero_ctrl, 17, 0); }});
+        for (uint32_t M : {1u, 4u, 8u, 12u, 16u}) {
+            passes.push_back({"verify pass M=" + std::to_string(M), ^(id<MTLComputeCommandEncoder> enc) { encode_forward(eng, enc, M, 17, true, true, false, false); }});
+        }
+        if (eng->df) {
+            *(mgdf::DfRound*)eng->df->buf_round.contents = {17u, 200022, 0u, 0u, {}, {}};
+            passes.push_back({"drafter context M=8", ^(id<MTLComputeCommandEncoder> enc) { encode_drafter_projection(eng, enc, 8); barrier(enc); mgdf::encode_context_store(*eng->df, enc, eng->buf_inv_freq, 8, 17, false); }});
+            for (uint32_t B : {8u, 16u}) {
+                passes.push_back({"draft block B=" + std::to_string(B) + " " + eng->df->quant, ^(id<MTLComputeCommandEncoder> enc) {
+                    encode_draft_step(eng, enc, eng->df->tree_cur ^ 1u, SpecPlan{B, B, 16u}, SpecSampling{0.0f, 1.0f, 0});
+                }});
+            }
+        }
+        std::vector<std::vector<double>> t(passes.size());
+        for (int i = 0; i < iters; i++) {
+            for (size_t k = 0; k < passes.size(); k++) {
+                id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                passes[k].second(enc);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                t[k].push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+            }
+        }
+        printf("  %-26s   best  median   (interleaved)\n", "pass, ms");
+        for (size_t k = 0; k < passes.size(); k++) {
+            std::sort(t[k].begin(), t[k].end());
+            printf("  %-26s %7.2f %7.2f\n", passes[k].first.c_str(), t[k][0], t[k][t[k].size() / 2]);
+        }
+        fflush(stdout);
+        muse_glimmer_reset(eng);
+    }
+}
+
 // ============================================================================
 // LOM Unified Multi-Model Backend Adapter (engine/muse_glimmer -> LomBackendOps)
 // ============================================================================
@@ -2119,6 +2784,7 @@ static void mg_be_get_info(const void* impl, LomModelInfo* out) {
         if (eng->max_seq > 0) out->max_context_default = (int32_t)eng->max_seq;
         if (eng->model_max_pos > 0) out->max_context_limit = (int32_t)eng->model_max_pos;
         if (eng->active_bytes_per_tok_gb > 0.0) out->active_bytes_per_tok_gb = eng->active_bytes_per_tok_gb;
+        if (eng->df) out->capabilities |= LOM_CAP_DRAFT_MODEL;
     }
 }
 
