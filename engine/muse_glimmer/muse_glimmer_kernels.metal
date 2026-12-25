@@ -2510,7 +2510,7 @@ inline ushort mg_mma_fm(ushort l) { return ((l >> 2) & 4) + ((l >> 1) & 3); }
 inline ushort mg_mma_fn(ushort l) { return ((l >> 2) & 2) * 2 + (l & 1) * 2; }
 
 // NT: 8-row weight tiles per simdgroup, RT: 8-row X tiles, SK: simdgroups sharing one row tile (split K).
-// epilogue_mode: 0 = plain, 1 = SwiGLU, 2 = softcap + tile max, 3 = plain + tile max (2 and 3 need NT = 4)
+// epilogue_mode: 0 = plain, 1 = SwiGLU, 2 = softcap + tile max, 3 = plain + tile max (2 and 3 need NT = 4), 4 = plain FP16
 // N must be a multiple of 8 * NT.
 // TS: W_s is the re-ordered copy [N / 32][K / 64][32 rows] (NT = 4 only). In file order every 128-byte line of scales is
 // touched by many loop iterations, and DRAM delivers it again each time the system cache does not retain it (11% extra
@@ -2673,6 +2673,9 @@ template<short NT, short RT, short SK, bool Q4, short GC, bool TS>
                     if (m < M)      Y_h[(size_t)m * (N >> 1) + (n >> 1)]        = half(fast_silu(v.x) * o.x);
                     if (m + 1u < M) Y_h[(size_t)(m + 1u) * (N >> 1) + (n >> 1)] = half(fast_silu(v.y) * o.y);
                 }
+            } else if (epilogue_mode == 4u) {
+                if (m < M)      Y_h[(size_t)m * N + n]        = half(v.x);
+                if (m + 1u < M) Y_h[(size_t)(m + 1u) * N + n] = half(v.y);
             } else {
                 if (epilogue_mode == 2u) v = kSoftcap * tanh(v * kOutMultOverC);
                 mx = max(mx, v);
@@ -2680,7 +2683,7 @@ template<short NT, short RT, short SK, bool Q4, short GC, bool TS>
                 if (m + 1u < M) Y[(size_t)(m + 1u) * N + n] = v.y;
             }
         }
-        if (epilogue_mode >= 2u) {
+        if (epilogue_mode == 2u || epilogue_mode == 3u) {
             mx = max(mx, simd_shuffle_xor(mx, 2));
             mx = max(mx, simd_shuffle_xor(mx, 4));
             mx = max(mx, simd_shuffle_xor(mx, 16));
@@ -2906,6 +2909,67 @@ kernel void mg_topk_rows(
     }
     if (tid == 0) out_n[r] = min(n, K);
 }
+
+// Second stage of the low-rank draft head: the shortlist of mg_topk_rows was ranked by approximate logits. Compute the
+// exact lm_head logits of those rows only and keep the best 16. One threadgroup of 512 threads per draft position, each
+// simdgroup takes every 16th shortlisted row.
+constant uint kShortlistCap = 256u;
+
+template<bool Q4>
+[[kernel]] void mg_df_rescore(
+    device const uint*  W_q     [[buffer(0)]], // lm_head [vocab, 6656]
+    device const half*  W_s     [[buffer(1)]],
+    device const half4* H       [[buffer(2)]], // [R, 6656]
+    device const int*   sl_id   [[buffer(3)]], // [R, L]
+    device const uint*  sl_n    [[buffer(4)]], // [R]; an overflowed count leaves an older shortlist: still L distinct rows
+    device int*         out_id  [[buffer(5)]], // [R, 16], descending, ties by smaller id
+    device float*       out_val [[buffer(6)]],
+    device uint*        out_n   [[buffer(7)]],
+    constant uint&      L       [[buffer(8)]],
+    uint   r    [[threadgroup_position_in_grid]],
+    ushort tid  [[thread_index_in_threadgroup]],
+    ushort sg   [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float val[kShortlistCap];
+    device const half4* h = H + (size_t)r * (kHidden / 4u);
+    device const int* ids = sl_id + (size_t)r * L;
+    const uint n = min(sl_n[r], min(L, kShortlistCap));
+    for (uint c = sg; c < n; c += 16u) {
+        device const uint* q = W_q + (size_t)ids[c] * (kHidden / (Q4 ? 8u : 4u));
+        device const half* s = W_s + (size_t)ids[c] * (kHidden / 64u) * (Q4 ? 2u : 1u);
+        float a = 0.0f;
+        if (Q4) {
+            for (uint w = lane; w < kHidden / 8u; w += 32u) {
+                const uint u = q[w];
+                const float4 x0 = float4(h[2u * w]), x1 = float4(h[2u * w + 1u]);
+                const float d = dot(float4((uint4(u) >> uint4(0, 4, 8, 12)) & 15u), x0) + dot(float4((uint4(u) >> uint4(16, 20, 24, 28)) & 15u), x1);
+                const half2 sb = *(device const half2*)(s + (w >> 3) * 2u);
+                a += d * (float(sb.x) * kInv15) + float(sb.y) * (dot(x0, float4(1.0f)) + dot(x1, float4(1.0f)));
+            }
+        } else {
+            for (uint w = lane; w < kHidden / 4u; w += 32u)
+                a += dot(float4(as_type<char4>(q[w])), float4(h[w])) * float(s[w >> 4]);
+            a *= kInv127;
+        }
+        a = simd_sum(a);
+        if (lane == 0) val[c] = a;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < n) {
+        const float v = val[tid];
+        uint rank = 0u;
+        for (uint j = 0u; j < n; j++) rank += uint(val[j] > v || (val[j] == v && ids[j] < ids[tid]));
+        if (rank < 16u) { out_id[r * 16u + rank] = ids[tid]; out_val[r * 16u + rank] = v; }
+    }
+    if (tid == 0) out_n[r] = min(n, 16u);
+}
+#define MG_RESCORE(name, Q4)                                                                                           \
+    template [[host_name(name)]] [[kernel]] void mg_df_rescore<Q4>(                                                    \
+        device const uint*, device const half*, device const half4*, device const int*, device const uint*,            \
+        device int*, device float*, device uint*, constant uint&, uint, ushort, ushort, ushort);
+MG_RESCORE("mg_df_rescore_q4", true)
+MG_RESCORE("mg_df_rescore_q8", false)
 
 struct DfRound {
     uint  pos;       // committed target tokens = position of the anchor

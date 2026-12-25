@@ -1553,6 +1553,7 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
                 draft(D.fc, kHidden, mgdf::kDfTaps * kHidden);
                 draft(D.ctx_kv, mgdf::kDfLayers * 2048u, kHidden);
                 draft(D.hproj, 256u, kHidden);
+                if (D.head_rank) { draft(D.head_basis, D.head_rank, kHidden); draft(D.head_low, kVocabSize, D.head_rank); }
                 for (mgdf::DfLayer& L : D.layers) {
                     draft(L.attn_proj, 1664u, kHidden);       draft(L.mlp_proj, 1664u, kHidden);
                     draft(L.qkv, 6144u, kHidden);             draft(L.o_proj, kHidden, 4096u);
@@ -2166,6 +2167,7 @@ int muse_glimmer_generate_stream_mm(
             P.max_children = std::clamp<uint32_t>(env_u32("LOM_DFLASH_CHILDREN", 16u), 1u, 16u);
             P.rows         = std::clamp<uint32_t>(env_u32("LOM_DFLASH_VERIFY", 8u), 2u, P.max_children > 1u ? mgdf::kDfMaxVerify : P.block);
             const bool     trace  = env_u32("LOM_DFLASH_TRACE", 0u) != 0u;
+            const char*    hidden = getenv("LOM_DFLASH_HIDDEN"); // calibrate_head.py: append the drafter's final hidden states
             const double   break_even   = eng->layers[0].mlp_gu.is_q4 ? 2.0 : 1.4;
             // Tokens lost before falling back, 0: never. The M=1 loop knows only 8 stop tokens.
             const double   behind_limit = n_stop_ids > 8 ? 0.0 : (double)env_u32("LOM_DFLASH_FALLBACK", 12u);
@@ -2238,6 +2240,10 @@ int muse_glimmer_generate_stream_mm(
                     decode_gpu_sec += cb.GPUEndTime - cb.GPUStartTime;
                 }
                 D.tree_cur ^= 1u;
+                if (hidden && *hidden) if (FILE* f = fopen(hidden, "ab")) {
+                    fwrite((const uint16_t*)D.buf_h.contents + kHidden, sizeof(uint16_t), (size_t)(P.block - 1u) * kHidden, f);
+                    fclose(f);
+                }
                 const uint32_t n_acc = round->n_acc;
                 const int next_tok = round->anchor;
                 const int* accepted_toks = round->tok + 1;

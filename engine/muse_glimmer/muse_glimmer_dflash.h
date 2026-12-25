@@ -36,6 +36,7 @@ static constexpr uint32_t kDfH         = 6656;
 static constexpr uint32_t kDfInterm    = 19968;
 static constexpr uint32_t kDfVocab     = 202048;
 static constexpr uint32_t kDfTiles     = 6314;
+static constexpr uint32_t kDfShortlist = 128;  // draft candidates per position rescored exactly after the low-rank head
 
 struct Ref { size_t off = 0, nbytes = 0; };
 // Sequence position of a pass: a value, or a buffer the CPU fills in after encoding and before the commit.
@@ -87,10 +88,12 @@ struct Drafter {
 
     Ref     hidden_norm, norm, pred_cb, succ_cb;
     Mat     fc, hproj, ctx_kv;
+    Mat     head_basis, head_low;                   // optional low-rank lm_head: [rank, 6656] and [vocab, rank]
+    uint32_t head_rank = 0;                         // 0: draft with the full lm_head
     DfLayer layers[kDfLayers];
 
     id<MTLComputePipelineState> pso_tap = nil, pso_norm = nil, pso_embed = nil, pso_conv_pre = nil, pso_conv_post = nil,
-                                pso_ctx_store = nil, pso_qkv_prep = nil, pso_attn = nil, pso_tree = nil;
+                                pso_ctx_store = nil, pso_qkv_prep = nil, pso_attn = nil, pso_tree = nil, pso_rescore_q4 = nil, pso_rescore_q8 = nil;
 
     id<MTLBuffer> buf_ctx_k = nil, buf_ctx_v = nil; // [5, 8, 4096, 128] FP16
     id<MTLBuffer> buf_taps = nil;                   // [512, 5, 6656] FP16
@@ -100,6 +103,7 @@ struct Drafter {
     id<MTLBuffer> buf_qkv = nil, buf_Q = nil, buf_kb = nil, buf_vb = nil, buf_attn = nil, buf_act = nil;
     id<MTLBuffer> buf_logits = nil;                 // [15, vocab]
     id<MTLBuffer> buf_hp = nil, buf_cand_id = nil, buf_cand_val = nil, buf_cand_n = nil;
+    id<MTLBuffer> buf_z = nil, buf_sl_id = nil, buf_sl_val = nil, buf_sl_n = nil; // low-rank head: [16, rank] FP16, shortlist
     id<MTLBuffer> buf_draft_rnd = nil;              // [16]
     id<MTLBuffer> buf_tree[2] = {nil, nil};         // DfTree: the one being verified and the one being drafted
     uint32_t      tree_cur = 0;                     // index of the latest drafted tree
@@ -113,14 +117,15 @@ struct Drafter {
 
 static inline void mem_barrier(id<MTLComputeCommandEncoder> enc) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
-// Y[M, N] = X[M, K] @ W^T for M <= 16. epilogue: 0 plain, 1 SwiGLU (Y_h), 2 softcap + tile max, 3 plain + tile max.
+// Y[M, N] = X[M, K] @ W^T for M <= 16. epilogue: 0 plain, 1 SwiGLU (Yh), 2 softcap + tile max, 3 plain + tile max,
+// 4 plain FP16 (Yh).
 static void encode_fewrow(const FewRow& F, id<MTLComputeCommandEncoder> enc, const Mat& W,
                           id<MTLBuffer> X, size_t offX, id<MTLBuffer> Y, size_t offY, id<MTLBuffer> Yh,
                           uint32_t M, uint32_t N, uint32_t K, uint32_t epilogue) {
     const bool q4 = W.is_q4;
     // Fastest variant per shape, swept inside the real forward pass (M1 Max, 32 cores): nt = 8-row weight tiles per simdgroup,
     // sk = simdgroups splitting K. Narrow N needs a larger sk to keep every core busy.
-    const bool wide = M > 8u, head = epilogue >= 2u, big = N > 16384u;
+    const bool wide = M > 8u, head = epilogue == 2u || epilogue == 3u, big = N > 16384u;
     id<MTLComputePipelineState> pso;
     uint32_t nt, sk;
     auto pick = [&](id<MTLComputePipelineState> p, uint32_t t, uint32_t k) { pso = p; nt = t; sk = k; };
@@ -306,22 +311,47 @@ static void encode_draft(const Drafter& D, const FewRow& F, id<MTLComputeCommand
     encode_norm(D, enc, D.buf_X, D.norm, D.buf_h, B);
     mem_barrier(enc);
     encode_fewrow(F, enc, D.hproj, D.buf_h, 0, D.buf_hp, 0, D.buf_act, B, 256u, kDfH, 0u);
-    mem_barrier(enc);
     // Raw lm_head logits: the drafter was trained without the target's output multiplier and softcap.
     const uint32_t steps = B - 1u;
-    encode_fewrow(F, enc, lm_head, D.buf_h, (size_t)kDfH * 2u, D.buf_logits, 0, D.buf_act, steps, kDfVocab, kDfH, 3u);
-    mem_barrier(enc);
-    uint32_t k = kDfTopDraft, stride = kDfTopDraft;
-    [enc setComputePipelineState:pso_topk];
-    [enc setBuffer:D.buf_logits offset:0 atIndex:0];
-    [enc setBuffer:F.buf_tile_max offset:0 atIndex:1];
-    [enc setBuffer:D.buf_cand_id offset:0 atIndex:2];
-    [enc setBuffer:D.buf_cand_val offset:0 atIndex:3];
-    [enc setBuffer:D.buf_cand_n offset:0 atIndex:4];
-    [enc setBytes:&k length:4 atIndex:5];
-    [enc setBytes:&stride length:4 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(steps, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-    mem_barrier(enc);
+    const size_t   h_off = (size_t)kDfH * 2u; // row 0 is the anchor
+    auto topk = [&](uint32_t k, id<MTLBuffer> ids, id<MTLBuffer> vals, id<MTLBuffer> n) {
+        [enc setComputePipelineState:pso_topk];
+        [enc setBuffer:D.buf_logits offset:0 atIndex:0];
+        [enc setBuffer:F.buf_tile_max offset:0 atIndex:1];
+        [enc setBuffer:ids offset:0 atIndex:2];
+        [enc setBuffer:vals offset:0 atIndex:3];
+        [enc setBuffer:n offset:0 atIndex:4];
+        [enc setBytes:&k length:4 atIndex:5];
+        [enc setBytes:&k length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(steps, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        mem_barrier(enc);
+    };
+    if (D.head_rank) {
+        // Rank all tokens with a low-rank lm_head, then compute the exact logits of the shortlist. A token the shortlist
+        // misses is only not proposed: the accept test uses the q that was really sampled from, so output stays exact.
+        const uint32_t L = kDfShortlist;
+        encode_fewrow(F, enc, D.head_basis, D.buf_h, h_off, D.buf_logits, 0, D.buf_z, steps, D.head_rank, kDfH, 4u);
+        mem_barrier(enc);
+        encode_fewrow(F, enc, D.head_low, D.buf_z, 0, D.buf_logits, 0, D.buf_act, steps, kDfVocab, D.head_rank, 3u);
+        mem_barrier(enc);
+        topk(L, D.buf_sl_id, D.buf_sl_val, D.buf_sl_n);
+        [enc setComputePipelineState:(lm_head.is_q4 ? D.pso_rescore_q4 : D.pso_rescore_q8)];
+        [enc setBuffer:lm_head.buf offset:lm_head.q atIndex:0];
+        [enc setBuffer:lm_head.buf offset:lm_head.s atIndex:1];
+        [enc setBuffer:D.buf_h offset:h_off atIndex:2];
+        [enc setBuffer:D.buf_sl_id offset:0 atIndex:3];
+        [enc setBuffer:D.buf_sl_n offset:0 atIndex:4];
+        [enc setBuffer:D.buf_cand_id offset:0 atIndex:5];
+        [enc setBuffer:D.buf_cand_val offset:0 atIndex:6];
+        [enc setBuffer:D.buf_cand_n offset:0 atIndex:7];
+        [enc setBytes:&L length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(steps, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        mem_barrier(enc);
+    } else {
+        encode_fewrow(F, enc, lm_head, D.buf_h, h_off, D.buf_logits, 0, D.buf_act, steps, kDfVocab, kDfH, 3u);
+        mem_barrier(enc);
+        topk(kDfTopDraft, D.buf_cand_id, D.buf_cand_val, D.buf_cand_n);
+    }
     DfTreeParams tp{rows, steps, max_children, temperature};
     [enc setComputePipelineState:D.pso_tree];
     [enc setBuffer:D.buf_cand_id offset:0 atIndex:0];
@@ -414,6 +444,16 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
         mat(p + "qkv", L.qkv); mat(p + "o_proj", L.o_proj); mat(p + "gu", L.gu); mat(p + "down", L.down);
     }
     if (!ok) { destroy(D); return nullptr; }
+    // Written by calibrate_head.py. LOM_DFLASH_HEAD=full ignores it.
+    const char* he = getenv("LOM_DFLASH_HEAD");
+    if (tensors[@"head_low.q"] && !(he && std::string(he) == "full")) {
+        mat("head_basis", D->head_basis); mat("head_low", D->head_low);
+        NSArray* sh = tensors[@"head_low.q"][@"shape"];
+        const uint32_t r = [sh isKindOfClass:[NSArray class]] && sh.count == 2 ? [sh[1] unsignedIntValue] : 0u;
+        ok = ok && r >= 256u && r <= kDfH && r % 256u == 0u && [sh[0] unsignedIntValue] == kDfVocab;
+        if (!ok) { fprintf(stderr, "[MuseGlimmer] unusable low-rank draft head in %s\n", dir.c_str()); destroy(D); return nullptr; }
+        D->head_rank = r;
+    }
 
     D->pso_tap = make_pso(@"mg_df_tap");               D->pso_norm = make_pso(@"mg_df_norm");
     D->pso_embed = make_pso(@"mg_df_embed");           D->pso_conv_pre = make_pso(@"mg_df_conv_pre");
@@ -422,6 +462,10 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
     D->pso_tree = make_pso(@"mg_df_tree");
     if (!D->pso_tap || !D->pso_norm || !D->pso_embed || !D->pso_conv_pre || !D->pso_conv_post || !D->pso_ctx_store ||
         !D->pso_qkv_prep || !D->pso_attn || !D->pso_tree) { destroy(D); return nullptr; }
+    if (D->head_rank) {
+        D->pso_rescore_q4 = make_pso(@"mg_df_rescore_q4"); D->pso_rescore_q8 = make_pso(@"mg_df_rescore_q8");
+        if (!D->pso_rescore_q4 || !D->pso_rescore_q8) { destroy(D); return nullptr; }
+    }
 
     auto mk = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n, 256u) options:MTLResourceStorageModeShared]; };
     const size_t B = kDfMaxBlock;
@@ -437,6 +481,12 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
     D->buf_logits = mk((B - 1u) * kDfVocab * 4u); D->buf_hp = mk(B * 256u * 4u);
     D->buf_cand_id = mk(B * 16u * 4u); D->buf_cand_val = mk(B * 16u * 4u); D->buf_cand_n = mk(B * 4u);
     D->buf_draft_rnd = mk(B * 4u);
+    if (D->head_rank) {
+        D->buf_z = mk(B * D->head_rank * 2u);
+        D->buf_sl_id = mk(B * kDfShortlist * 4u); D->buf_sl_val = mk(B * kDfShortlist * 4u); D->buf_sl_n = mk(B * 4u);
+        if (!D->buf_z || !D->buf_sl_id || !D->buf_sl_val || !D->buf_sl_n) { destroy(D); return nullptr; }
+        for (uint32_t i = 0; i < B * kDfShortlist; i++) ((int32_t*)D->buf_sl_id.contents)[i] = (int32_t)(i % kDfShortlist); // distinct rows
+    }
     for (id<MTLBuffer> __strong& b : D->buf_tree) { b = mk(sizeof(DfTree)); if (b) memset(b.contents, 0, b.length); }
     D->buf_round = mk(256u + kDfLayers * 128u * 4u);
     if (!D->buf_ctx_k || !D->buf_ctx_v || !D->buf_taps || !D->buf_ctx_f || !D->buf_logits || !D->buf_round) { destroy(D); return nullptr; }
@@ -450,7 +500,7 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
 static std::vector<id<MTLBuffer>> all_buffers(const Drafter& D) {
     return {D.buf_w, D.buf_ctx_k, D.buf_ctx_v, D.buf_taps, D.buf_ctx_h, D.buf_ctx_f, D.buf_X, D.buf_h, D.buf_y, D.buf_out, D.buf_coeff,
             D.buf_qkv, D.buf_Q, D.buf_kb, D.buf_vb, D.buf_attn, D.buf_act, D.buf_logits, D.buf_hp, D.buf_cand_id, D.buf_cand_val,
-            D.buf_cand_n, D.buf_draft_rnd, D.buf_tree[0], D.buf_tree[1], D.buf_round};
+            D.buf_cand_n, D.buf_z, D.buf_sl_id, D.buf_sl_val, D.buf_sl_n, D.buf_draft_rnd, D.buf_tree[0], D.buf_tree[1], D.buf_round};
 }
 
 } // namespace mgdf
