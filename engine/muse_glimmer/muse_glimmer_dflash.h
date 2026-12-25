@@ -444,15 +444,15 @@ static Drafter* load(id<MTLDevice> dev, const std::string& dir, uint32_t max_pre
         mat(p + "qkv", L.qkv); mat(p + "o_proj", L.o_proj); mat(p + "gu", L.gu); mat(p + "down", L.down);
     }
     if (!ok) { destroy(D); return nullptr; }
-    // Written by calibrate_head.py. LOM_DFLASH_HEAD=full ignores it.
+    // Written by calibrate_head.py. LOM_DFLASH_HEAD=full ignores it, and so does a head that cannot be used.
     const char* he = getenv("LOM_DFLASH_HEAD");
     if (tensors[@"head_low.q"] && !(he && std::string(he) == "full")) {
         mat("head_basis", D->head_basis); mat("head_low", D->head_low);
         NSArray* sh = tensors[@"head_low.q"][@"shape"];
         const uint32_t r = [sh isKindOfClass:[NSArray class]] && sh.count == 2 ? [sh[1] unsignedIntValue] : 0u;
         ok = ok && r >= 256u && r <= kDfH && r % 256u == 0u && [sh[0] unsignedIntValue] == kDfVocab;
-        if (!ok) { fprintf(stderr, "[MuseGlimmer] unusable low-rank draft head in %s\n", dir.c_str()); destroy(D); return nullptr; }
-        D->head_rank = r;
+        if (ok) D->head_rank = r;
+        else    fprintf(stderr, "[MuseGlimmer] unusable low-rank draft head in %s: using the full lm_head (rerun calibrate_head.py)\n", dir.c_str());
     }
 
     D->pso_tap = make_pso(@"mg_df_tap");               D->pso_norm = make_pso(@"mg_df_norm");

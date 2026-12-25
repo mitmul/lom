@@ -2921,7 +2921,7 @@ template<bool Q4>
     device const half*  W_s     [[buffer(1)]],
     device const half4* H       [[buffer(2)]], // [R, 6656]
     device const int*   sl_id   [[buffer(3)]], // [R, L]
-    device const uint*  sl_n    [[buffer(4)]], // [R]; an overflowed count leaves an older shortlist: still L distinct rows
+    device const uint*  sl_n    [[buffer(4)]], // [R]; more than L = overflow: nothing was written, treat as empty
     device int*         out_id  [[buffer(5)]], // [R, 16], descending, ties by smaller id
     device float*       out_val [[buffer(6)]],
     device uint*        out_n   [[buffer(7)]],
@@ -2934,7 +2934,7 @@ template<bool Q4>
     threadgroup float val[kShortlistCap];
     device const half4* h = H + (size_t)r * (kHidden / 4u);
     device const int* ids = sl_id + (size_t)r * L;
-    const uint n = min(sl_n[r], min(L, kShortlistCap));
+    const uint n = sl_n[r] <= min(L, kShortlistCap) ? sl_n[r] : 0u;
     for (uint c = sg; c < n; c += 16u) {
         device const uint* q = W_q + (size_t)ids[c] * (kHidden / (Q4 ? 8u : 4u));
         device const half* s = W_s + (size_t)ids[c] * (kHidden / 64u) * (Q4 ? 2u : 1u);
@@ -3412,9 +3412,10 @@ kernel void mg_df_tree(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
-            if (d < P.steps) {
-                // Queue of row u. An overflowed count means the kernel wrote nothing: 16 older, still distinct candidates.
-                const uint nc = min(cand_n[d], 16u);
+            // An overflowed count means that mg_topk_rows wrote nothing. The slots may then mix several older drafts and
+            // repeat a token, which would make q wrong: such a position gets no children.
+            const uint nc = (d < P.steps && cand_n[d] <= 16u) ? cand_n[d] : 0u;
+            if (nc > 0u) { // queue of row u
                 avail[u] = min(P.max_children, nc);
                 const float inv_t = samp ? (1.0f / P.temperature) : 1.0f;
                 float top = -INFINITY, z = 0.0f;

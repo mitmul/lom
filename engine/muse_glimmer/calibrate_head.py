@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Adds a low-rank lm_head to a converted DFlash-2 drafter (one-off, about 250 MB, a few minutes).
+Adds a low-rank lm_head to a converted DFlash-2 drafter (one-off, about 220 MB and 10 minutes).
 
 A draft needs only the few best tokens of each position, but the full lm_head reads 1.35 GB (Q8) for them. The final
 hidden states of the drafter are close to a subspace, so `lm_head @ V @ V^T h` with rank 1024 already finds the best
@@ -100,19 +100,28 @@ def main():
     basis = mx.array(vec[:, ::-1][:, :args.rank].astype(np.float32))
     print(f"[DFlashHead] {len(h)} hidden states, rank {args.rank} holds {ev[::-1][:args.rank].sum() / ev.sum():.4%} of their energy", flush=True)
 
+    low = target_tensor(args.tok_dir, "lm_head.weight", (V, H)) @ basis
+    mx.eval(low)
+
     mpath = os.path.join(args.drafter, "dflash_manifest.json")
     man = json.load(open(mpath))
-    for k in [k for k in man["tensors"] if k.startswith("head_")]:
-        del man["tensors"][k]
     base = man.setdefault("nbytes_without_head", man["nbytes"])
+
+    def save():
+        with open(mpath + ".tmp", "w") as f:
+            json.dump(man, f, indent=2)
+        os.replace(mpath + ".tmp", mpath)
+
+    # Forget an older head before its bytes go away: the drafter stays usable if this script stops halfway.
+    man["tensors"] = {k: v for k, v in man["tensors"].items() if not k.startswith("head_")}
+    man["nbytes"] = base
+    save()
     w = BinWriter(os.path.join(args.drafter, man["bin_file"]), append_at=base)
     w.write_q8("head_basis", basis.T)
-    w.write_q8("head_low", target_tensor(args.tok_dir, "lm_head.weight", (V, H)) @ basis)
+    w.write_q8("head_low", low)
     man["nbytes"] = w.finish()
     man["tensors"].update(w.entries)
-    with open(mpath + ".tmp", "w") as f:
-        json.dump(man, f, indent=2)
-    os.replace(mpath + ".tmp", mpath)
+    save()
     print(f"[DFlashHead] {args.drafter}: +{(man['nbytes'] - base) / 1e6:.0f} MB in {time.perf_counter() - t0:.0f}s")
 
 

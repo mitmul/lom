@@ -11,7 +11,7 @@
 #include <random>
 
 static constexpr int kIds = 24, kBatch = 256, kLen = 3;
-struct Case { const char* name; uint32_t rows, steps, children; float temperature, top_p; uint32_t top_k; float drift; int batches; uint32_t cands; };
+struct Case { const char* name; uint32_t rows, steps, children; float temperature, top_p; uint32_t top_k; float drift; int batches; uint32_t cands; float overflow = 0.0f; };
 
 int main(int argc, char** argv) {
     @autoreleasepool {
@@ -42,6 +42,9 @@ int main(int argc, char** argv) {
             {"16 rows, 3 steps",      16,  3, 16, 1.0f, 1.0f, 24, 0.7f, 400, 16},
             {"5 fresh candidates",     8,  7, 16, 1.0f, 1.0f, 24, 0.4f, 400, 5}, // the other slots repeat them with old scores
             {"1 fresh candidate",     16,  7, 16, 1.0f, 1.0f, 24, 0.4f, 200, 1},
+            {"no candidates",          8,  7, 16, 1.0f, 1.0f, 24, 0.4f, 100, 0},
+            {"some lists overflowed",  8,  7, 16, 1.0f, 1.0f, 24, 0.4f, 400, 16, 0.3f}, // stale slots repeat tokens
+            {"overflow, greedy",       8,  7, 16, 0.0f, 1.0f,  1, 0.2f, 40, 16, 0.3f},
         };
         int bad = 0;
         for (const Case& C : cases) {
@@ -78,11 +81,13 @@ int main(int argc, char** argv) {
                         std::vector<int> ids(kIds);
                         for (int i = 0; i < kIds; i++) ids[i] = i;
                         std::shuffle(ids.begin(), ids.end(), rng);
+                        const bool over = u01(rng) < C.overflow;
+                        const int distinct = over ? 5 : std::max(1, (int)C.cands);
                         for (int c = 0; c < 16; c++) {
-                            ((int*)cid.contents)[s * 16 + c] = ids[c % C.cands];
+                            ((int*)cid.contents)[s * 16 + c] = ids[c % distinct];
                             ((float*)cval.contents)[s * 16 + c] = 0.2f * nrm(rng) - (c < (int)C.cands ? 0.0f : 6.0f);
                         }
-                        ((uint32_t*)cn.contents)[s] = C.cands;
+                        ((uint32_t*)cn.contents)[s] = over ? 0xFFFFFFFFu : C.cands;
                     }
                     for (int i = 0; i < kBatch; i++) {
                         *(mgdf::DfRound*)((uint8_t*)round.contents + i * kRound) = {100u, anchor, 0u, 0u, {}, {}};
