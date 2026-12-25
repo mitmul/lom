@@ -91,6 +91,7 @@ The gain depends on the text: at Q8 (greedy) it ranges from 27 tok/s for a Japan
 
 - Convert the draft model once (`convert_dflash.py`, 1.94 GB). The engine finds `Muse-Glimmer-1.5-30B-assistant-metal` next to the target model folder, or the folder in `LOM_DFLASH_DIR` (`off` disables it). It also works with the CHiPS-Abliterated weights.
 - `LOM.app` and the local API use it automatically (**Speculative Decode → Auto**), and the KV prefix cache keeps working.
+- Poems and fiction at `T=1` are hard to draft and gain less. In 18 such runs of up to 700 tokens, Q8 always ran at 1.16× the M=1 speed or better. At Q4 a round takes as long as about 2.0 plain steps, so some texts would run slower than M=1. When drafting falls 12 tokens behind, the engine therefore takes 64 to 512 plain steps before it drafts again. In 24 Q4 runs on mostly hard text this gave 1.15× on average (0.92× at worst). `LOM_DFLASH_FALLBACK` sets the number of tokens (`0` = never switch).
 - Extra memory: the draft model plus re-ordered copies of the scales, about 2.8 GB (Q8) or 3.8 GB (Q4).
 - At `T=0` a result can differ from M=1 where the top two tokens nearly tie: splitting the same tokens into different passes moves the logits by up to about 0.1. Plain M=1 decoding has the same property (a turn continued from the KV cache versus one computed from the start). In `bench_spec.py`, 11 of 12 greedy runs matched M=1 token for token.
 

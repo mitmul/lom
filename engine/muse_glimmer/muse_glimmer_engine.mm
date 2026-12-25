@@ -755,18 +755,33 @@ static void encode_m1_forward(
     }
 }
 
+// Project the M tapped rows for the drafter's context ring.
+static void encode_drafter_projection(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t M) {
+    mgdf::encode_context(*eng->df, enc, M,
+        [&](const mgdf::Mat& W, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t m, uint32_t N, uint32_t K) {
+            encode_gemm_batched(eng, enc, W, X, 0, Y, 0, eng->buf_mlp_act, m, N, K, 0u);
+        });
+}
+
 // Encode a 2-deep pipelined M=1 decode command buffer (forward + on-GPU exact sampling!)
 static id<MTLCommandBuffer> encode_decode_m1_pipelined_cb(
     MuseGlimmerEngine* eng,
     uint32_t pos, uint32_t slot, uint32_t lslot, uint32_t is_last,
-    float temperature, float top_p, int top_k, float rand_u01
+    float temperature, float top_p, int top_k, float rand_u01, bool feed_drafter
 ) {
     id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     size_t logits_off = (size_t)lslot * kVocabSize * sizeof(float);
-    encode_m1_forward(eng, enc, eng->buf_decode_ctrl, pos, logits_off);
+    encode_m1_forward(eng, enc, eng->buf_decode_ctrl, pos, logits_off, feed_drafter);
     barrier(enc);
+    if (feed_drafter) {
+        // A step skipped after a stop writes one ring row past the end, which the next real step overwrites.
+        encode_drafter_projection(eng, enc, 1u);
+        barrier(enc);
+        mgdf::encode_context_store(*eng->df, enc, eng->buf_inv_freq, 1u, pos, /*use_path=*/false);
+        barrier(enc);
+    }
 
     uint32_t vocab_n = kVocabSize;
     if (temperature <= 1e-6f) {
@@ -999,14 +1014,6 @@ static void encode_forward(
             }
         }
     }
-}
-
-// Project the M tapped rows for the drafter's context ring.
-static void encode_drafter_projection(MuseGlimmerEngine* eng, id<MTLComputeCommandEncoder> enc, uint32_t M) {
-    mgdf::encode_context(*eng->df, enc, M,
-        [&](const mgdf::Mat& W, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t m, uint32_t N, uint32_t K) {
-            encode_gemm_batched(eng, enc, W, X, 0, Y, 0, eng->buf_mlp_act, m, N, K, 0u);
-        });
 }
 
 // Forward chunk of M tokens (M = 1..512), synchronous. Logits as in encode_forward.
@@ -1985,11 +1992,15 @@ int muse_glimmer_generate_stream_mm(
 
         double td0 = now_sec();
 
-        if (mtp_k <= 0) {
-            // ================================================================
-            // ZERO-BUBBLE 2-DEEP GPU-PIPELINED M=1 DECODE LOOP
-            // (On-GPU Exact Sampling + GPU-Visible Atomic Cancel + <0.5% Ovh!)
-            // ================================================================
+        // ====================================================================
+        // ZERO-BUBBLE 2-DEEP GPU-PIPELINED M=1 DECODE LOOP
+        // (On-GPU Exact Sampling + GPU-Visible Atomic Cancel + <0.5% Ovh!)
+        // Continues after first_tok until n_gen == limit or the turn ends; returns the last token, which is not in the KV
+        // cache yet. feed_drafter keeps the draft model's context up to date.
+        // ====================================================================
+        bool plain_failed = false;
+        auto decode_plain = [&](int first_tok, int limit, bool feed_drafter) -> int {
+            int last_tok = first_tok;
             DecodeCtrlHost* ctrl = (DecodeCtrlHost*)eng->buf_decode_ctrl.contents;
             StepResultHost* sres = (StepResultHost*)eng->buf_step_res.contents;
             int* tin = (int*)eng->buf_token_in.contents;
@@ -2003,8 +2014,8 @@ int muse_glimmer_generate_stream_mm(
                 uint32_t lslot;
             };
 
-            int rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
-            int next_tok_seed = cur_tok;
+            int rem = std::min<int>(limit - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+            int next_tok_seed = first_tok;
 
             while (rem > 0 && !is_cancelled()) {
                 if (!mg_ensure_kv_capacity(eng, eng->seq_pos + 1u)) break;
@@ -2030,7 +2041,7 @@ int muse_glimmer_generate_stream_mm(
                     uint32_t is_last = ((int)submitted >= batch_rem) ? 1u : 0u;
                     float rval = u01(rng);
                     id<MTLCommandBuffer> cb = encode_decode_m1_pipelined_cb(
-                        eng, pos, slot, lslot, is_last, temperature, top_p, top_k, rval
+                        eng, pos, slot, lslot, is_last, temperature, top_p, top_k, rval, feed_drafter
                     );
                     q.push_back({cb, slot, lslot});
                 };
@@ -2046,6 +2057,12 @@ int muse_glimmer_generate_stream_mm(
                     InFlight cur = q.front();
                     q.pop_front();
                     [cur.cb waitUntilCompleted];
+                    if (cur.cb.error) {
+                        fprintf(stderr, "[MuseGlimmer] decode step failed: %s\n", cur.cb.error.localizedDescription.UTF8String);
+                        while (!q.empty()) { [q.front().cb waitUntilCompleted]; q.pop_front(); }
+                        plain_failed = true;
+                        break; // the accounting below keeps the steps whose tokens were reported
+                    }
 
                     if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0u) {
                         muse_glimmer_request_cancel(eng);
@@ -2057,6 +2074,7 @@ int muse_glimmer_generate_stream_mm(
                     StepResultHost res = sres[cur.slot];
                     if (res.status == 0) {
                         step_inputs.push_back(res.token_id);
+                        last_tok = res.token_id;
                         n_gen++;
                         if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
                         if (!is_cancelled() && (int)submitted < batch_rem) submit_next();
@@ -2064,6 +2082,7 @@ int muse_glimmer_generate_stream_mm(
                         bool cancelled_now = is_cancelled();
                         bool hit_stop = is_stop(res.token_id);
                         if (!cancelled_now || hit_stop) {
+                            last_tok = res.token_id;
                             n_gen++;
                             if (token_cb) token_cb(res.token_id, now_sec() - t0, 0, token_ctx);
                         } else {
@@ -2076,9 +2095,9 @@ int muse_glimmer_generate_stream_mm(
                             eng->token_hist.push_back(step_inputs[e]);
                         }
                         // If we stopped solely because we reached current dynamic kv_cap boundary, grow & seamlessly continue!
-                        if (!cancelled_now && !hit_stop && n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq) {
+                        if (!cancelled_now && !hit_stop && n_gen < limit && eng->seq_pos + 1u < eng->max_seq) {
                             next_tok_seed = res.token_id;
-                            rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                            rem = std::min<int>(limit - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
                             need_restart = (rem > 0);
                         } else {
                             rem = 0;
@@ -2096,22 +2115,24 @@ int muse_glimmer_generate_stream_mm(
 
                         const float* lptr = (const float*)eng->buf_logits.contents + (size_t)cur.lslot * kVocabSize;
                         int chosen = sample_from_logits(lptr, temperature, top_p, top_k, rng);
+                        last_tok = chosen;
                         n_gen++;
                         if (token_cb) token_cb(chosen, now_sec() - t0, 0, token_ctx);
-                        if (is_stop(chosen) || n_gen >= max_new_tokens || is_cancelled()) {
+                        if (is_stop(chosen) || n_gen >= limit || is_cancelled()) {
                             if (is_cancelled()) stopped_by_cancel = 1;
                             rem = 0;
                             break;
                         }
                         next_tok_seed = chosen;
-                        rem = std::min<int>(max_new_tokens - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
+                        rem = std::min<int>(limit - n_gen, (int)(eng->max_seq - eng->seq_pos - 1));
                         need_restart = true;
                         break;
                     }
                 }
                 if (!need_restart) {
                     if (rem > 0) {
-                        uint32_t executed = ctrl->step_count;
+                        // The last input was reported but not fed, also when a step after a failed one still ran.
+                        uint32_t executed = std::min<uint32_t>(ctrl->step_count, (uint32_t)step_inputs.size() - 1u);
                         eng->seq_pos += executed;
                         for (uint32_t e = 0; e < executed && e < step_inputs.size(); e++) {
                             eng->token_hist.push_back(step_inputs[e]);
@@ -2121,11 +2142,21 @@ int muse_glimmer_generate_stream_mm(
                     break;
                 }
             }
+            return last_tok;
+        };
+
+        if (mtp_k <= 0) {
+            decode_plain(cur_tok, max_new_tokens, false);
         } else if (use_dflash) {
             // ================================================================
             // LOSSLESS DFLASH-2 SPECULATIVE DECODING
             // One command buffer per round: verify M rows -> accept on the GPU -> extend drafter context -> draft
+            //
+            // A round takes as long as break_even M=1 steps. While the text is too hard to draft for that, plain M=1 steps
+            // are faster: `behind` counts the tokens lost against them since speculation last paid off. break_even is a
+            // measured constant, not a live timing, so that a seed always gives the same text.
             // ================================================================
+            constexpr int kPlainMin = 64, kPlainMax = 512; // tokens per plain stretch, doubled after each failed retry
             mgdf::Drafter& D = *eng->df;
             const SpecSampling S{temperature, top_p, top_k};
             const bool gpu_accept = S.on_gpu();
@@ -2135,25 +2166,50 @@ int muse_glimmer_generate_stream_mm(
             P.max_children = std::clamp<uint32_t>(env_u32("LOM_DFLASH_CHILDREN", 16u), 1u, 16u);
             P.rows         = std::clamp<uint32_t>(env_u32("LOM_DFLASH_VERIFY", 8u), 2u, P.max_children > 1u ? mgdf::kDfMaxVerify : P.block);
             const bool     trace  = env_u32("LOM_DFLASH_TRACE", 0u) != 0u;
+            const double   break_even   = eng->layers[0].mlp_gu.is_q4 ? 2.0 : 1.4;
+            // Tokens lost before falling back, 0: never. The M=1 loop knows only 8 stop tokens.
+            const double   behind_limit = n_stop_ids > 8 ? 0.0 : (double)env_u32("LOM_DFLASH_FALLBACK", 12u);
             mgdf::DfRound* round  = (mgdf::DfRound*)D.buf_round.contents;
             float*         arnd   = (float*)eng->buf_acc_rnd.contents;
             float*         drnd   = (float*)D.buf_draft_rnd.contents;
             auto refill = [&](float* p, uint32_t n) { for (uint32_t i = 0; i < n; i++) p[i] = u01(rng); };
             double gpu_verify = 0.0, wall_verify = 0.0;
             SpecRound ahead; // the next round, encoded while the GPU runs the current one
+            id<MTLCommandBuffer> cb = nil;
 
-            // The ring must end exactly at the anchor. After an M=1 turn without the drafter it starts empty.
-            if (D.ctx_hi > eng->seq_pos && D.ctx_lo <= eng->seq_pos) D.ctx_hi = eng->seq_pos;
-            if (D.ctx_hi != eng->seq_pos) D.ctx_lo = D.ctx_hi = eng->seq_pos;
+            double behind = 0.0, plain_sec = 0.0;
+            int plain_next = kPlainMin, plain_steps = 0;
 
-            *round = {eng->seq_pos, cur_tok, 0u, 0u, {}, {}};
-            refill(drnd, P.rows);
-            id<MTLCommandBuffer> cb = submit_draft_only(eng, P, S);
-            [cb waitUntilCompleted];
-            D.tree_cur ^= 1u;
-            decode_gpu_sec += cb.GPUEndTime - cb.GPUStartTime;
+            // Draft the first tree after cur_tok. false: the GPU failed, and the tree is a stale one.
+            auto start_drafting = [&]() -> bool {
+                // The ring must end exactly at the anchor. After an M=1 turn without the drafter it starts empty.
+                if (D.ctx_hi > eng->seq_pos && D.ctx_lo <= eng->seq_pos) D.ctx_hi = eng->seq_pos;
+                if (D.ctx_hi != eng->seq_pos) D.ctx_lo = D.ctx_hi = eng->seq_pos;
+                *round = {eng->seq_pos, cur_tok, 0u, 0u, {}, {}};
+                refill(drnd, P.rows);
+                cb = submit_draft_only(eng, P, S);
+                [cb waitUntilCompleted];
+                D.tree_cur ^= 1u;
+                decode_gpu_sec += cb.GPUEndTime - cb.GPUStartTime;
+                if (cb.error) fprintf(stderr, "[MuseGlimmer] drafting failed: %s\n", cb.error.localizedDescription.UTF8String);
+                return !cb.error;
+            };
+            const bool drafting = start_drafting();
 
-            while (n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq && !is_cancelled()) {
+            while (drafting && n_gen < max_new_tokens && eng->seq_pos + 1u < eng->max_seq && !is_cancelled()) {
+                if (behind_limit > 0.0 && behind > behind_limit) {
+                    const int    n0 = n_gen;
+                    const double tp = now_sec();
+                    ahead   = {};
+                    cur_tok = decode_plain(cur_tok, std::min(max_new_tokens, n_gen + plain_next), true);
+                    D.ctx_hi = eng->seq_pos;
+                    plain_steps += n_gen - n0;
+                    plain_sec   += now_sec() - tp;
+                    plain_next = std::min(plain_next * 2, kPlainMax);
+                    behind     = 0.75 * behind_limit; // a failed retry costs a quarter of the limit
+                    if (plain_failed || is_stop(cur_tok) || n_gen >= max_new_tokens || eng->seq_pos + 1u >= eng->max_seq || is_cancelled()) break;
+                    if (!start_drafting()) break;
+                }
                 const uint32_t base = eng->seq_pos;
                 uint32_t M = std::min<uint32_t>({P.rows, (uint32_t)(max_new_tokens - n_gen), eng->max_seq - base - 1u});
                 M = std::max<uint32_t>(M, 1u);
@@ -2187,7 +2243,8 @@ int muse_glimmer_generate_stream_mm(
                 const int* accepted_toks = round->tok + 1;
                 spec_rounds++;
                 spec_drafted  += (int)M - 1;
-                spec_accepted += (int)n_acc;
+                behind = std::max(0.0, behind + break_even - (double)(n_acc + 1u));
+                if (behind == 0.0) plain_next = kPlainMin;
 
                 // Commit anchor + accepted drafts. A stop token inside the draft ends the turn before it enters the KV.
                 bool stopped = false;
@@ -2206,15 +2263,17 @@ int muse_glimmer_generate_stream_mm(
                     if (token_cb) token_cb(next_tok, tnow, 0, token_ctx);
                     if (is_stop(next_tok)) stopped = true;
                 }
+                spec_accepted += (int)fed - 1; // tokens gained over one per pass; drafts after a stop do not count
                 eng->seq_pos = base + fed;
                 D.ctx_hi = eng->seq_pos;
                 if (stopped) break;
+                if (cb.error) { fprintf(stderr, "[MuseGlimmer] drafting failed: %s\n", cb.error.localizedDescription.UTF8String); break; }
                 cur_tok = next_tok;
             }
             if (is_cancelled()) stopped_by_cancel = 1;
             if (trace && spec_rounds > 0) {
-                fprintf(stderr, "[DFlash] block=%u rows=%u children=%u rounds=%d acc/round=%.2f gpu=%.2f ms/round wall=%.2f ms/round\n", P.block, P.rows, P.max_children,
-                        spec_rounds, (double)spec_accepted / spec_rounds, gpu_verify * 1e3 / spec_rounds, wall_verify * 1e3 / spec_rounds);
+                fprintf(stderr, "[DFlash] block=%u rows=%u children=%u rounds=%d acc/round=%.2f gpu=%.2f ms/round wall=%.2f ms/round plain=%d at %.2f ms/step\n", P.block, P.rows, P.max_children,
+                        spec_rounds, (double)spec_accepted / spec_rounds, gpu_verify * 1e3 / spec_rounds, wall_verify * 1e3 / spec_rounds, plain_steps, plain_sec * 1e3 / std::max(plain_steps, 1));
             }
         } else {
             // ================================================================

@@ -3,7 +3,7 @@
 End-to-end decode benchmark for LOM's `muse_glimmer` backend: M=1 pipelined decode vs speculative decode.
 
 Every prompt runs once per mode, back to back, so slow drift in machine load (other GPU/CPU users) hits all
-modes alike. Reports tokens/s, tokens per verification round and, for greedy runs, whether the speculative
+modes alike. Reports tokens/s, tokens per pass over the target and, for greedy runs, whether the speculative
 output is token-identical to M=1.
 
   python engine/muse_glimmer/bench_spec.py --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
@@ -117,7 +117,8 @@ def main():
         for name in args.prompts.split(","):
             effort, text = PROMPTS[name]
             s = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False,
-                                        add_generation_prompt=True, reasoning_effort=effort)
+                                        add_generation_prompt=True, reasoning_effort=effort,
+                                        current_date="2026-12-23")  # the template inserts today's date by default
             ids = tok.encode(s, add_special_tokens=False)
             arr = (ctypes.c_int * len(ids))(*ids)
             for rep in range(args.repeats):
@@ -131,7 +132,10 @@ def main():
                         eng, arr, len(ids), None, 0, args.max_new, temp, 0.95 if temp > 0 else 1.0,
                         64 if temp > 0 else 0, 42 + rep, MODE_K[mode], stops, 2, None, cb, None, ctypes.byref(st))
                     tps = (st.decode_tokens - 1) / st.decode_sec if st.decode_sec > 0 else 0.0
-                    tpr = (st.decode_tokens - 1) / st.mtp_rounds if st.mtp_rounds else 1.0
+                    # target passes: speculative rounds plus the plain steps taken while drafting did not pay off
+                    passes = max(st.decode_tokens - 1 - st.mtp_accepted, st.mtp_rounds, 1)
+                    plain = passes - st.mtp_rounds if st.mtp_rounds else 0
+                    tpp = (st.decode_tokens - 1) / passes
                     same = None
                     if temp == 0:
                         if ref is None:
@@ -140,12 +144,12 @@ def main():
                             same = out == ref
                             mismatches += not same
                     rows.append(dict(mode=mode, temp=temp, prompt=name, rep=rep, n=st.decode_tokens, tps=tps,
-                                     tok_per_round=tpr, rounds=st.mtp_rounds, drafted=st.mtp_drafted,
+                                     tok_per_pass=tpp, rounds=st.mtp_rounds, plain=plain, drafted=st.mtp_drafted,
                                      accepted=st.mtp_accepted, prefill_ms=st.prefill_sec * 1e3,
                                      gpu_frac=st.decode_gpu_sec / max(st.decode_sec, 1e-9), same_as_m1=same,
                                      load1=os.getloadavg()[0]))
                     r = rows[-1]
-                    print(f"T={temp:g} {name:10s} {mode:7s} {tps:7.2f} tok/s  n={r['n']:4d}  tok/round={tpr:5.2f}  "
+                    print(f"T={temp:g} {name:10s} {mode:7s} {tps:7.2f} tok/s  n={r['n']:4d}  tok/pass={tpp:5.2f}  plain={plain:3d}  "
                           f"acc={r['accepted']}/{r['drafted']}  same={same}  load={r['load1']:.1f}", flush=True)
                     if args.show:
                         print(tok.decode(out)[:600])
