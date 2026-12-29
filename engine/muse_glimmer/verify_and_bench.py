@@ -471,7 +471,7 @@ def main():
     print(f"  Sync M=1 Baseline : {br.wall_tps:6.2f} tok/s wall ({br.wall_ms_per_tok:.2f} ms) | {br.gpu_tps:6.2f} tok/s GPU ({br.gpu_ms_per_tok:.2f} ms) | {br.eff_bw_gbs:.1f} GB/s")
     print(f"  2-Deep Pipelined  : {br.pipelined_wall_tps:6.2f} tok/s wall | {br.pipelined_gpu_tps:6.2f} tok/s GPU | {br.pipelined_bw_gbs:.1f} GB/s ({br.pct_of_ceiling:.1f}% of 356.2 GB/s ceiling)")
 
-    # Test 5: Lossless PLD Speculative Decoding Speedup on Code Editing Prompt
+    # Test 5: Lossless PLD Speculative Decoding Speedup on Code Editing Prompt (mtp_k < 0: n-gram drafts even with a draft model)
     code_prompt = tok.apply_chat_template([{
         "role": "user",
         "content": (
@@ -509,7 +509,7 @@ def main():
     out_pld = []
     @TOK_CB_TYPE
     def cb_pld(tid, el, first, ctx): out_pld.append(tid)
-    lib.muse_glimmer_generate_stream_mm(eng, carr, len(cids), None, 0, 120, 0.0, 1.0, 0, 1, 3, stops, 2, None, cb_pld, None, ctypes.byref(st_pld))
+    lib.muse_glimmer_generate_stream_mm(eng, carr, len(cids), None, 0, 120, 0.0, 1.0, 0, 1, -3, stops, 2, None, cb_pld, None, ctypes.byref(st_pld))
 
     assert out_m1 == out_pld, f"Lossless PLD mismatch! len {len(out_m1)} vs {len(out_pld)}"
     tps_m1 = (st_m1.decode_tokens - 1) / st_m1.decode_sec

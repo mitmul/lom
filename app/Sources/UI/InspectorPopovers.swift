@@ -146,7 +146,8 @@ final class TelemetryPopoverViewController: NSViewController {
         prefillValue.stringValue = t.prefill_tps > 0 ? String(format: "%.1f tok/s (%d tok)", t.prefill_tps, t.prefilled_tokens) : "—"
         if t.mtp_drafted > 0 {
             let pct = 100.0 * Double(t.mtp_accepted) / Double(t.mtp_drafted)
-            cacheHitValue.stringValue = String(format: "MTP acc: %d/%d (%.1f%%)", t.mtp_accepted, t.mtp_drafted, pct)
+            let reused = t.cache_hit_tokens > 0 ? "\(t.cache_hit_tokens) tok reused, " : ""
+            cacheHitValue.stringValue = reused + String(format: "drafts accepted: %d/%d (%.1f%%)", t.mtp_accepted, t.mtp_drafted, pct)
         } else {
             cacheHitValue.stringValue = t.cache_hit_tokens > 0 ? "\(t.cache_hit_tokens) tok reused (0ms)" : "0 tok (fresh)"
         }
@@ -304,8 +305,8 @@ final class SettingsPopoverViewController: NSViewController {
         refreshPopup.selectItem(at: UIRefreshMode.allCases.firstIndex(of: settings.uiRefreshMode) ?? 1)
         addPopupRow("UI Stream Cadence", refreshPopup)
 
-        mtpPopup.addItems(withTitles: ["Off (M=1 Pipelined + Prefix Cache)", "Lossless Speculative (Level 1)", "Lossless Speculative (Level 2)", "Lossless Speculative (Level 3)"])
-        mtpPopup.selectItem(at: max(0, min(3, Int(settings.mtpK))))
+        mtpPopup.addItems(withTitles: ["Auto (Draft Model If Installed)", "Off (M=1 Pipelined + Prefix Cache)", "Lossless Speculative (Level 1)", "Lossless Speculative (Level 2)", "Lossless Speculative (Level 3)"])
+        mtpPopup.selectItem(at: max(0, min(4, Int(settings.mtpK) + 1)))
         addPopupRow("Speculative Decode", mtpPopup)
 
         preserveCheck.state = settings.preserveThinking ? .on : .off
@@ -444,7 +445,7 @@ final class SettingsPopoverViewController: NSViewController {
             let idx = max(0, min(UIRefreshMode.allCases.count - 1, refreshPopup.indexOfSelectedItem))
             settings.uiRefreshMode = UIRefreshMode.allCases[idx]
         } else if sender === mtpPopup {
-            settings.mtpK = Int32(max(0, min(3, mtpPopup.indexOfSelectedItem)))
+            settings.mtpK = Int32(max(0, min(4, mtpPopup.indexOfSelectedItem))) - 1
         } else if sender === claudePermPopup {
             let idx = max(0, min(ClaudePermissionMode.allCases.count - 1, claudePermPopup.indexOfSelectedItem))
             settings.claudePermissionMode = ClaudePermissionMode.allCases[idx]

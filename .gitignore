@@ -4,6 +4,7 @@ build/
 *.dylib
 engine/common/bench_bw
 engine/common/tune_kernels
+engine/muse_glimmer/test_dflash_accept
 app/Resources/AppIcon.icns
 
 # Local caches, weights, and Python environments

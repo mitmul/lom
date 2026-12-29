@@ -69,10 +69,32 @@ M1 Max raw DRAM read ceiling: **356.23 GB/s**.
 | **Live 2-Deep Pipeline (`T=1.0, top_p=0.95, top_k=64`)** | **22.30 tok/s wall** / **22.36 tok/s GPU** (`332.6 GB/s`, **93.4%**, `fb=0`) | **12.45–12.50 tok/s wall** / **12.46–12.51 tok/s GPU** (`340.4–341.8 GB/s`, **95.6–95.9%**, `fb=0`) |
 | **Quick Bench (Sync M=1 / 2-Deep GPU Peak)** | **22.18 tok/s wall** / **22.43 tok/s GPU** (`44.59 ms`) | **12.50–12.53 tok/s wall** / **12.59–12.61 tok/s GPU** (`79.44 ms`) |
 | **Prefill 512 tokens / 16.38K Needle-in-a-Haystack** | `122.1 tok/s` (512) / **`91.7 tok/s`** (16.38K, `19.31 tok/s` decode, `"749281"` recalled) | `121.3–124.6 tok/s` (512) / `85.4 tok/s` (16.35K, `11.76 tok/s` decode, `"749281"` recalled) |
-| **Lossless PLD Speculative Decode (Greedy)** | **100% BIT-EXACT** (`hmma_8x64x64` Q4 verification) | **1.04–1.06×** (`11.83–12.92 tok/s`, **100% BIT-EXACT**) |
+| **Lossless PLD Speculative Decode (Greedy)** | Same tokens as M=1 in 5 of 6 prompts (the other parts at a near tie, 0.004 in the logits) | **1.04–1.06×** (`11.83–12.92 tok/s`), same tokens as M=1 in 6 of 6 prompts |
 | **Live `LOM.app` GUI Direct Chat (Multi-Turn)** | **21.61–21.64 tok/s** (`0.11–0.13%` UI overhead, `408 tok` KV hit) | **12.50 tok/s** (`0.06–0.08%` UI overhead, `449–830 tok` KV hit) |
 | **Live `LOM.app` × Hermes Agent (2 Live Tools)** | **20.14 tok/s** (`300.4 GB/s`, `5,473 tok` KV hit) | **11.67–12.18 tok/s** (`319.0–333.1 GB/s`, `5,635–5,720 tok` KV hit) |
 | **50-Layer Vision Parity (`use_ij_pos_encoding=true`)** | **Shared 50L ViT-G/14** (`1,239 ms` / 216 vis tok) | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
+
+### Speculative Decoding with the DFlash-2 Draft Model (`muse_glimmer`)
+
+With the official draft model ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant), 5 layers) next to the target weights, LOM drafts 7 tokens per round, verifies a tree of 8 rows in one pass over the weights, and accepts on the GPU. Greedy decoding follows the target's argmax, and sampling uses rejection sampling, so the output distribution stays that of the target model.
+
+Measured with `bench_spec.py` on an M1 Max 64 GB (6 prompts × 200 tokens, all tokens / all seconds, M=1 and DFlash-2 interleaved, `T=1` with 16 seeds at Q8 and 4 at Q4). The GPU was idle at the start, and each row kept it busy for 2 to 44 minutes. Other programs used the CPU during all runs (mean load average 13 to 22), so M=1 is up to 9% slower than in the tables above:
+
+| | M=1 | DFlash-2 | Speed-up |
+|---|---:|---:|---:|
+| **`Q8_sym_g64`, greedy** | 11.56 tok/s | **38.72 tok/s** | **3.35×** |
+| **`Q8_sym_g64`, `T=1.0, top_p=0.95, top_k=64`** | 11.41 tok/s | **34.72 tok/s** | **3.04×** |
+| `Q4_g64_span`, greedy | 20.45 tok/s | **39.75 tok/s** | **1.94×** |
+| `Q4_g64_span`, `T=1.0, top_p=0.95, top_k=64` | 20.30 tok/s | **38.57 tok/s** | **1.90×** |
+
+The gain depends on the text: at Q8 it ranges from 2.3× for a Japanese explanation to 4.8× for mathematics (greedy), and from 2.2× to 4.8× at `T=1`, where the 16 seeds gave 2.86× to 3.29× (95% interval of the total: 2.98× to 3.11×). Q4 gains less because its verification pass is limited by GPU arithmetic instead of memory bandwidth. For the same reason Q4 slows down under sustained load, when macOS lowers the GPU clock (from 1296 MHz at 45 W to a mix of 1296, 972 and lower steps at about 30 W): a round takes about 80 ms in the first 10 seconds and 91 to 123 ms after a minute. The best greedy runs measured so far were 40.60 tok/s (3.42×, 256 tokens per prompt) at Q8 and 45.78 tok/s (2.14×) at Q4.
+
+- Convert the draft model once (`convert_dflash.py`, 1.94 GB), then run `calibrate_head.py` once (about 10 minutes, adds 0.22 GB). It adds a rank-1024 `lm_head` that ranks the draft candidates. The engine computes exact logits for the best 128 only, which shortens the draft step from 10.6 to 7.5 ms at Q8. Without this step, or with `LOM_DFLASH_HEAD=full`, drafting uses the full `lm_head`. The engine finds `Muse-Glimmer-1.5-30B-assistant-metal` next to the target model folder, or the folder in `LOM_DFLASH_DIR` (`off` disables it). It also works with the CHiPS-Abliterated weights.
+- `LOM.app` and the local API use it automatically (**Speculative Decode → Auto**), and the KV prefix cache keeps working.
+- Poems and fiction at `T=1` are hard to draft and gain less. In 18 such runs of up to 700 tokens, Q8 always ran at 1.16× the M=1 speed or better. At Q4 a round takes as long as about 2.0 plain steps, so some texts would run slower than M=1. When drafting falls 12 tokens behind, the engine therefore takes 64 to 512 plain steps before it drafts again. In 24 Q4 runs on mostly hard text this gave 1.15× on average (0.92× at worst). `LOM_DFLASH_FALLBACK` sets the number of tokens (`0` = never switch).
+- Extra memory: the draft model plus re-ordered copies of the scales, about 3.0 GB (Q8) or 4.0 GB (Q4). It is allocated whenever the draft model is found, also with **Speculative Decode → Off**. To free it, move the draft model folder away or set `LOM_DFLASH_DIR=off`.
+- The passes run on the GPU only. Prototypes that gave part of every FFN to the CPU (1 to 13%) or to the Neural Engine (3 to 13%) made the Q8 verification pass slower: 88.7 ms at best with the CPU and 87.1 ms with the Neural Engine, against 84 to 85 ms on the GPU alone. Handing data over twice per layer costs 4 to 6 ms per pass. The CPU prepares the commands of the next round while the GPU runs.
+- At `T=0` a result can differ from M=1 where the top two tokens nearly tie: splitting the same tokens into different passes moves the logits by up to about 0.1. Plain M=1 decoding has the same property (a turn continued from the KV cache versus one computed from the start). In `bench_spec.py`, 11 of 12 greedy runs matched M=1 token for token.
 
 ### Per-Component DRAM Bandwidth Efficiency (`muse_glimmer` M=1 / Apple M1 Max)
 
@@ -165,7 +187,7 @@ No Python runtime, no external OCR tools, and zero impact on text-only speed. Fo
   - **Exact Muse-Glimmer-1.5 Architecture & Fast Non-GEMV Kernels**: 52 layers (3:1 hybrid `sliding_attention` W=2048 NEOX RoPE `θ=500000` with Q64 fixed-point precision + `full_attention` NoPE), scaleless embed RMSNorm, 1024-thread (32-SG) fused `mg_post_norm_res_prenorm` (`0.607 ms` for 104 calls/tok — 4.5× faster), 32-TG short-context `mg_gqa_decode_short` (`0.455 ms` for 52 layers at `kv_len <= 96` — 2.6× faster), weightless QK-Norm (`Q *= 3.87`), per-element sigmoid output gate, fused SwiGLU, and `20 * tanh(x * 0.196116 / 20)` softcap.
   - **Direct HF Safetensors & GGUF Conversion (`convert_weights.py`)**: Reads BF16 safetensors or GGUF (`BF16`/`F16`/`F32`/`Q8_0`) directly, automatically unpermuting GGUF interleaved-RoPE Q/K weights to HF NEOX (`0.00e+00` diff), preserving GGUF pre-centered `(1+w)` norms, emitting `--quant q4|q8|q4_q8head`, and symlinking compatible tokenizer & 50L vision binaries.
   - **GQA-16 Shared-KV Split-KV Decode Attention & Dynamic 1M Global KV (`mg_gqa_decode_splitkv`)**: Loads each FP16 K/V tile once into threadgroup memory for all 16 query heads (16× less KV DRAM traffic), scales up to `128` splits on long global layers with per-layer on-demand `16K`→`1M` GPU blit KV growth, and keeps a 4,096-slot SWA ring buffer (`& 4095`) for lossless rollback headroom.
-  - **2-Deep Pipelined Decode, Exact On-GPU Top-K/P (`T=1.0, top_p=0.95, top_k=64`), & Lossless PLD Speculative Decode**: Achieves **22.30 tok/s (Q4, 93.4%)** / **12.50 tok/s (Q8, 95.9%)** with `cpu_fallbacks = 0` plus bit-exact n-gram Prompt Lookup Decoding verified in batches via `hmma_8x64x64`.
+  - **2-Deep Pipelined Decode, Exact On-GPU Top-K/P (`T=1.0, top_p=0.95, top_k=64`), & Lossless PLD Speculative Decode**: Achieves **22.30 tok/s (Q4, 93.4%)** / **12.50 tok/s (Q8, 95.9%)** with `cpu_fallbacks = 0` plus n-gram Prompt Lookup Decoding that follows the target's argmax, verified in few-row passes (`mg_fewrow_*`).
 
 ### 3. 100% Native C++ Multi-Model Tokenizer, Session Runner & Local Agent API (`app/Sources/Core/`)
 - **Unified Native C++ Tokenizer (`LomTokenizer.h/.mm`)**: Architecture-dispatched native tokenizer supporting both **Qwen4** (`tiktoken.model` + `encoding_qwen4.py`, ~45 ms load, including XML tool calling) and **Muse-Glimmer-1.5** (custom streaming JSON parser for 28 MB `tokenizer.json`, 202,048 vocab + 439,802 explicit BPE merges, exact `chat_template.jinja` + ATEM tool-calling parity in ~168 ms) with a stateful streaming UTF-8 decoder (`LomUTF8Stream`) that never corrupts split CJK/emoji sequences.
@@ -308,6 +330,18 @@ python3 engine/muse_glimmer/convert_weights.py \
   --quant q4 --model-name Muse-Glimmer-1.5-30B-CHiPS-Abliterated \
   --tokenizer-dir /path/to/meta-models--Muse-Glimmer-1.5-30B \
   --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
+
+# Optional: draft model for speculative decoding (about 3x at Q8)
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant --local-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant
+python3 engine/muse_glimmer/convert_dflash.py \
+  --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
+  --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
+# Optional: faster drafting (about 10 minutes). Needs mlx, transformers, the built engine and the original target
+# checkpoint (tokenizer and the safetensors shard with lm_head.weight; a converted model folder does not work)
+python3 engine/muse_glimmer/calibrate_head.py \
+  --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
+  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal \
+  --tok-dir /path/to/meta-models--Muse-Glimmer-1.5-30B
 ```
 
 ### Build & Launch

@@ -400,10 +400,13 @@ def quantize_q4_g64_span(w: mx.array) -> tuple[np.ndarray, np.ndarray]:
 
 
 class BinWriter:
-    def __init__(self, path: str):
+    def __init__(self, path: str, append_at: int | None = None):
+        """append_at: keep the first append_at bytes of an existing file and continue after them."""
         self.path = path
-        self.f = open(path, "wb")
-        self.offset = 0
+        self.f = open(path, "wb" if append_at is None else "r+b")
+        self.offset = append_at or 0
+        self.f.truncate(self.offset)
+        self.f.seek(self.offset)
         self.entries = {}
 
     def _align(self, align: int = ALIGN):

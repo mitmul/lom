@@ -1350,7 +1350,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         if t.encoding_images > 0 {
             telemetryBtn.title = " Vision (\(t.encoding_images))..."
         } else if t.decode_wall_tps > 0 {
-            telemetryBtn.title = String(format: " %.1f tok/s · %.0f GB/s", t.decode_wall_tps, t.eff_bw_gbs)
+            // The bandwidth is unknown until a speculative turn ends
+            telemetryBtn.title = t.eff_bw_gbs > 0
+                ? String(format: " %.1f tok/s · %.0f GB/s", t.decode_wall_tps, t.eff_bw_gbs)
+                : String(format: " %.1f tok/s", t.decode_wall_tps)
         } else {
             telemetryBtn.title = " Ready · KV \(t.seq_pos)"
         }

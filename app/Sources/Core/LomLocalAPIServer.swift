@@ -21,7 +21,7 @@ struct LomApiDefaults {
     var topK: Int32 = 64
     var maxNewTokens: Int32 = 4096
     var reasoningEffort: String = "high"
-    var mtpK: Int32 = 0
+    var mtpK: Int32 = -1 // auto: speculative decoding when a draft model is loaded
     var preserveThinking: Bool = true
 }
 
