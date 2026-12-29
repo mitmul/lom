@@ -70,6 +70,7 @@ def load_lib(path):
         ctypes.POINTER(LomStreamStats)]
     lib.muse_glimmer_generate_stream_mm.restype = ctypes.c_int
     lib.muse_glimmer_profile_spec.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.muse_glimmer_has_drafter.argtypes = [ctypes.c_void_p]
     return lib
 
 
@@ -112,6 +113,8 @@ def main():
 
     stops = (ctypes.c_int * 2)(200008, 200001)
     modes = args.modes.split(",")
+    if "dflash" in modes and not lib.muse_glimmer_has_drafter(eng):
+        raise SystemExit("no draft model loaded: convert it with convert_dflash.py or check LOM_DFLASH_DIR")
     rows, mismatches = [], 0
     for temp in [float(t) for t in args.temps.split(",")]:
         for name in args.prompts.split(","):

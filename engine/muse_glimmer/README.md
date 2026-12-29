@@ -12,8 +12,8 @@
 ## 構成
 
 - [muse_glimmer_kernels.metal](muse_glimmer_kernels.metal):
-  - **超高速 `Q4_g64_span`（Affine group-64, 生 FP16 `span`/`bias` + シフトレス IEEE-754 `kS` 展開）**: 4-lane/group NR=4 GEMV（`mg_gemv_q4_4lpg_nr4`）、Split-K=2 GEMV（`mg_gemv_q4_sk2_4lpg_nr2`）、融合 SwiGLU（`mg_gemv_q4_4lpg_nr4_swiglu`, 360.7 GB/s）、融合 Softcap LM Head（`mg_gemv_q4_4lpg_nr4_lm_head`, 365.4 GB/s）、転置 HMMA GEMM（`mg_gemm_q4_hmma_8x64x64` / `32x64x64` / `64x64x64`）
-  - **劣化ゼロ `Q8_sym_g64`（対称 group-64, 生 FP16 `amax`）**: 4-lane/group GEMV（`mg_gemv_q8_4lpg_nr2`）、Split-K=2 GEMV / 融合 SwiGLU / 融合 Softcap LM Head（`mg_gemv_q8_sk2_*`）、転置 HMMA GEMM（`8×64×64` / `32×64×64` / `64×64×64`, 最大 5.66 TFLOPS）
+  - **超高速 `Q4_g64_span`（Affine group-64, 生 FP16 `span`/`bias` + シフトレス IEEE-754 `kS` 展開）**: 4-lane/group NR=4 GEMV（`mg_gemv_q4_4lpg_nr4`）、Split-K=2 GEMV（`mg_gemv_q4_sk2_4lpg_nr2`）、融合 SwiGLU（`mg_gemv_q4_4lpg_nr4_swiglu`, 360.7 GB/s）、融合 Softcap LM Head（`mg_gemv_q4_4lpg_nr4_lm_head`, 365.4 GB/s）、転置 HMMA GEMM（16 行以下は `mg_fewrow_q4_*`、それ以上は `mg_gemm_q4_hmma_32x64x64` / `64x64x64`）
+  - **劣化ゼロ `Q8_sym_g64`（対称 group-64, 生 FP16 `amax`）**: 4-lane/group GEMV（`mg_gemv_q8_4lpg_nr2`）、Split-K=2 GEMV / 融合 SwiGLU / 融合 Softcap LM Head（`mg_gemv_q8_sk2_*`）、転置 HMMA GEMM（16 行以下は `mg_fewrow_q8_*`、それ以上は `32×64×64` / `64×64×64`, 最大 5.66 TFLOPS）
   - **1024 スレッド（32-SG）融合 `mg_post_norm_res_prenorm`**: Post-Norm (`eps=1e-8`) + Residual + Next Pre-Norm (`eps=1e-5`)（104 回/tok を `0.607 ms` へ 4.5× 高速化）
   - **GQA-16 適応デコード Attention**: 短文（`kv_len <= 96`）向け 32-TG 1-TG/head 高速カーネル（`mg_gqa_decode_short`, 52 層 `0.455 ms` へ 2.6× 高速化）＋長文向け共有 KV Split-KV（Global 層はレイヤー別動的 `16K`→`1M` KV 拡張＋最大 128 分割、Local SWA 層は Q64 固定小数点 RoPE＋4096 スロットリングバッファ＋Sigmoid 出力ゲート融合）
   - オン GPU 厳密 Argmax / Top-K / Top-P サンプラー（公式 `T=1.0, top_p=0.95, top_k=64` で `cpu_fallbacks = 0`）
@@ -59,13 +59,15 @@ python3 engine/muse_glimmer/convert_weights.py \
 # （劣化ゼロ Q8 版を作る場合は --quant q8 --out-dir ~/Models/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-metal）
 
 # 1D. 任意: DFlash-2 ドラフトモデルの変換（ターゲットと同じ階層に置くと自動で使われる）
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant --local-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant
 python3 engine/muse_glimmer/convert_dflash.py \
   --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
   --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
-# 任意: ドラフトの高速化（ビルド後に一度だけ、約 10 分）
+# 任意: ドラフトの高速化（ビルド後に一度だけ、約 10 分）。元のターゲットのチェックポイント（1B の `--src-dir` と同じもの）が必要
 python3 engine/muse_glimmer/calibrate_head.py \
   --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
-  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
+  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal \
+  --tok-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B
 
 # 2. ビルド（バックエンド単体または統合エンジン + LOM.app）
 make -C engine/muse_glimmer
@@ -91,7 +93,7 @@ python3 engine/muse_glimmer/verify_and_bench.py \
 | KV 状態スナップショット保存・復元 | `max\|diff\| = 0.00000000`（ビット完全一致） | `max\|diff\| = 0.00000000`（ビット完全一致） |
 | 50層 Metal ViT-G/14 vs FP32 参照（336×336 / 336×504） | 共通 50層 ViT-G/14（`1,239 ms` / 216 視覚トークン） | **CosSim = `0.9999818` / `0.9999282`** |
 | 1M (`1,048,576`) 16.38K パスキー想起 & 動的 `16K→32K` KV 拡張 | 初期 `18.10 GB` → `18.53 GB`、`91.7 tok/s` prefill、`19.31 tok/s` decode、`"749281"` 正確想起（Save/Restore 差 `0.000000`） | 初期 `30.52 GB` → `30.96 GB`、`85.4 tok/s` prefill、`11.76 tok/s` decode、`"749281"` 正確想起（Save/Restore 差 `0.000000`） |
-| Lossless PLD 投機デコード（Greedy） | M=1 と **100% ビット完全一致 (`BIT-EXACT=True`)** | M=1 と **100% ビット完全一致 (`BIT-EXACT=True`)** |
+| Lossless PLD 投機デコード（Greedy、160 トークン） | 6 種類中 5 種類で M=1 と同じ出力（残り 1 種類は、ロジットの差が 0.004 のほぼ同点の位置で分岐） | 6 種類すべてで M=1 と同じ出力 |
 
 ### 推論速度（生 DRAM 天井 `356.23 GB/s`）
 
@@ -101,7 +103,7 @@ python3 engine/muse_glimmer/verify_and_bench.py \
 | Quick Bench（Sync M=1 / GPU ピーク） | **22.18 tok/s wall** / **22.43 tok/s GPU** (`44.59 ms`) | **12.50–12.53 tok/s wall** / **12.59–12.61 tok/s GPU** (`79.44 ms`) |
 | 全重み GEMV 合計（52層 + `lm_head`） | **42.720 ms / 349.0 GB/s（98.0% 天井）**（`mlp_gu+SwiGLU` 360.7 GB/s, `lm_head` 365.4 GB/s） | **76.197 ms / 358.8 GB/s（100% 天井）**（`mlp_gu+SwiGLU` 363.2 GB/s, `lm_head` 365.5 GB/s） |
 | Prefill（512 tok） | **122.1 tok/s** (`4,192 ms`) | **121.3–124.6 tok/s** (`4,108–4,222 ms`) |
-| Lossless PLD（コード編集タスク） | **100% BIT-EXACT** | **11.83–12.92 tok/s** (`1.04–1.06×` vs M=1) |
+| Lossless PLD（コード編集タスク） | M=1 と同じ出力 | **11.83–12.92 tok/s** (`1.04–1.06×` vs M=1) |
 | ライブ `LOM.app` Direct Chat / Hermes Agent | **21.61–21.64 tok/s** (UI 遅延 `0.11–0.13%`) / **20.14 tok/s** (2 ツール, `5,473 tok` KV ヒット) | **12.50 tok/s** (UI 遅延 `0.06–0.08%`) / **11.67–12.18 tok/s** (2 ツール, `5,635–5,720 tok` KV ヒット) |
 
 ### コンポーネント別 M=1 GEMV DRAM 帯域内訳（全52層 + 独立 `lm_head`）

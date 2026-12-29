@@ -391,6 +391,8 @@ static int test_gpu_kernels_1m() {
                 [enc setBytes:&pos length:4 atIndex:6];
                 [enc setBytes:&kv_cap length:4 atIndex:7];
                 [enc setBytes:&is_local length:4 atIndex:8];
+                const uint32_t depth = 0u; // one row, no draft tree
+                [enc setBytes:&depth length:4 atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(34, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
@@ -569,7 +571,10 @@ static int test_live_muse_glimmer_1m(const char* model_dir) {
     printf("  Loaded Muse-Glimmer: max_seq=%d | initial GPU alloc=%.2f GB (dynamic kv_cap=16384!)\n",
            max_seq, alloc_gb_init);
     assert(max_seq == 1048576);
-    assert(alloc_gb_init < 33.0); // Proves we did NOT eagerly allocate 45 GB!
+    LomModelInfo info{};
+    lom_get_model_info(eng, &info);
+    const bool has_draft = (info.capabilities & LOM_CAP_DRAFT_MODEL) != 0; // adds about 3 GB
+    assert(alloc_gb_init < (has_draft ? 36.5 : 33.0)); // Proves we did NOT eagerly allocate 45 GB!
 
     // Construct a REAL Needle-in-a-Haystack passkey prompt just under 16,384 tokens
     // so the needle sits >16,300 tokens back (8x past the 2048 SWA window -> 100% reliant on Global KV!)

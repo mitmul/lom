@@ -277,7 +277,6 @@ struct MuseGlimmerEngine {
     id<MTLComputePipelineState> pso_gemv_sk2_nr2        = nil;
     id<MTLComputePipelineState> pso_gemv_sk2_swiglu     = nil;
     id<MTLComputePipelineState> pso_gemv_sk2_lm_head    = nil;
-    id<MTLComputePipelineState> pso_gemm_8x64           = nil;
     id<MTLComputePipelineState> pso_gemm_32x64          = nil;
     id<MTLComputePipelineState> pso_gemm_64x64          = nil;
     id<MTLComputePipelineState> pso_q4_gemv_4lpg_nr4    = nil;
@@ -285,7 +284,6 @@ struct MuseGlimmerEngine {
     id<MTLComputePipelineState> pso_q4_gemv_sk2_4lpg    = nil;
     id<MTLComputePipelineState> pso_q4_gemv_4lpg_swiglu = nil;
     id<MTLComputePipelineState> pso_q4_gemv_4lpg_lmhead = nil;
-    id<MTLComputePipelineState> pso_q4_gemm_8x64        = nil;
     id<MTLComputePipelineState> pso_q4_gemm_32x64       = nil;
     id<MTLComputePipelineState> pso_q4_gemm_64x64       = nil;
     id<MTLComputePipelineState> pso_qkv_prep            = nil;
@@ -1384,6 +1382,10 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
             }
             out.offset = (size_t)[e[@"offset"] unsignedLongLongValue];
             out.nbytes = (size_t)[e[@"nbytes"] unsignedLongLongValue];
+            if (out.offset > eng->core_size || out.nbytes > eng->core_size - out.offset) {
+                fprintf(stderr, "[MuseGlimmer] %s lies outside the weight file (incomplete file?)\n", key.c_str());
+                return false;
+            }
             if (out_dtype) {
                 NSString* dt = e[@"dtype"];
                 *out_dtype = [dt isKindOfClass:[NSString class]] ? dt.UTF8String : "";
@@ -1482,7 +1484,6 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         eng->pso_gemv_sk2_nr2        = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_sk2_nr2");
         eng->pso_gemv_sk2_swiglu     = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_sk2_swiglu");
         eng->pso_gemv_sk2_lm_head    = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q8_sk2_lm_head");
-        eng->pso_gemm_8x64           = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q8_hmma_8x64x64");
         eng->pso_gemm_32x64          = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q8_hmma_32x64x64");
         eng->pso_gemm_64x64          = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q8_hmma_64x64x64");
         eng->pso_q4_gemv_4lpg_nr4    = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q4_4lpg_nr4");
@@ -1490,7 +1491,6 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
         eng->pso_q4_gemv_sk2_4lpg    = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q4_sk2_4lpg_nr2");
         eng->pso_q4_gemv_4lpg_swiglu = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q4_4lpg_nr4_swiglu");
         eng->pso_q4_gemv_4lpg_lmhead = make_pso(dev, eng->lib, binArchive, @"mg_gemv_q4_4lpg_nr4_lm_head");
-        eng->pso_q4_gemm_8x64        = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q4_hmma_8x64x64");
         eng->pso_q4_gemm_32x64       = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q4_hmma_32x64x64");
         eng->pso_q4_gemm_64x64       = make_pso(dev, eng->lib, binArchive, @"mg_gemm_q4_hmma_64x64x64");
         eng->pso_qkv_prep            = make_pso(dev, eng->lib, binArchive, @"mg_qkv_prep");
@@ -1569,7 +1569,7 @@ MuseGlimmerEngine* muse_glimmer_create_ex(
             !eng->pso_gemv_sk2_swiglu || !eng->pso_gemv_sk2_lm_head || !eng->pso_gemm_64x64 ||
             !eng->pso_q4_gemv_4lpg_nr4 || !eng->pso_q4_gemv_sk2_2lpg || !eng->pso_q4_gemv_sk2_4lpg ||
             !eng->pso_q4_gemv_4lpg_swiglu || !eng->pso_q4_gemv_4lpg_lmhead ||
-            !eng->pso_q4_gemm_8x64 || !eng->pso_q4_gemm_32x64 || !eng->pso_q4_gemm_64x64 ||
+            !eng->pso_q4_gemm_32x64 || !eng->pso_q4_gemm_64x64 ||
             !eng->pso_qkv_prep || !eng->pso_gqa_dec_short || !eng->pso_gqa_dec_splitkv || !eng->pso_gqa_prefill ||
             !eng->pso_argmax_p2 || !eng->pso_samp_fin ||
             !eng->fr.q4_4x1_k2 || !eng->fr.q4_2x1_k2 || !eng->fr.q4_4x1_k4 || !eng->fr.q4_4x2_k4 || !eng->fr.q4_2x2_k8 ||
@@ -2237,6 +2237,8 @@ int muse_glimmer_generate_stream_mm(
                     cpu_accept(eng, M, base, S, rng, round);
                     cb = submit_after_accept(eng, M, base, P, S);
                     [cb waitUntilCompleted];
+                    // Nothing is committed yet: the KV rows of the accepted drafts may not be in place.
+                    if (cb.error) { fprintf(stderr, "[MuseGlimmer] drafting failed: %s\n", cb.error.localizedDescription.UTF8String); break; }
                     decode_gpu_sec += cb.GPUEndTime - cb.GPUStartTime;
                 }
                 D.tree_cur ^= 1u;
@@ -2273,7 +2275,6 @@ int muse_glimmer_generate_stream_mm(
                 eng->seq_pos = base + fed;
                 D.ctx_hi = eng->seq_pos;
                 if (stopped) break;
-                if (cb.error) { fprintf(stderr, "[MuseGlimmer] drafting failed: %s\n", cb.error.localizedDescription.UTF8String); break; }
                 cur_tok = next_tok;
             }
             if (is_cancelled()) stopped_by_cancel = 1;
@@ -2284,7 +2285,7 @@ int muse_glimmer_generate_stream_mm(
         } else {
             // ================================================================
             // LOSSLESS N-GRAM / PROMPT-LOOKUP SPECULATIVE DECODING (PLD)
-            // Zero extra weights! Uses HMMA_8x64x64 batched target verification
+            // Zero extra weights! Verifies in one few-row pass over the target
             // with 100% mathematically exact rejection sampling (0% quality drop)!
             // ================================================================
             int max_draft = std::min<int>(std::max<int>(1, mtp_k * 2 + 1), (int)kMaxSpecDraft);
@@ -2608,6 +2609,8 @@ void muse_glimmer_profile_breakdown(MuseGlimmerEngine* eng) {
         });
     }
 }
+
+int muse_glimmer_has_drafter(const MuseGlimmerEngine* eng) { return eng && eng->df ? 1 : 0; }
 
 // Test hook for verify_dflash.py: prefill n (<= 512) tokens, draft greedily after `anchor` and return the drafter's
 // inputs (taps, [n, 5, 6656] FP16) and outputs. Returns 0 on success, -1 without a drafter.

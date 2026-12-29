@@ -34,7 +34,7 @@ int muse_glimmer_generate_stream_mm(
     const LomVisionSpan* vision_spans, int n_vision_spans,
     int max_new_tokens,
     float temperature, float top_p, int top_k, uint64_t seed,
-    int mtp_k,
+    int mtp_k, // 0 = off, > 0 = speculative (DFlash-2 draft model if loaded, else n-gram lookup), < 0 = n-gram lookup only
     const int* stop_ids, int n_stop_ids,
     volatile uint32_t* cancel_flag,
     LomTokenCallback token_cb,
@@ -72,6 +72,7 @@ void     muse_glimmer_get_device_name(const MuseGlimmerEngine* eng, char* out_bu
 void     muse_glimmer_run_quick_bench(MuseGlimmerEngine* eng, int n_warmup, int n_iters, LomBenchResult* out_res);
 void     muse_glimmer_profile_breakdown(MuseGlimmerEngine* eng);
 void     muse_glimmer_profile_spec(MuseGlimmerEngine* eng, int iters); // verify / draft pass cost by batch width
+int      muse_glimmer_has_drafter(const MuseGlimmerEngine* eng); // 1 when a DFlash-2 draft model is loaded
 int      muse_glimmer_dflash_probe( // test hook, see verify_dflash.py
     MuseGlimmerEngine* eng, const int* tokens, int n, int anchor, int block,
     uint16_t* taps_f16, int* cand_id, float* cand_val, float* hproj, int* draft, float* conf);

@@ -10,6 +10,9 @@ lm_head. A token the shortlist misses is only not drafted. The output distributi
 The script lets the engine write some text, collects the drafter's hidden states, takes the leading eigenvectors V of
 their second moment and appends both matrices to the drafter's .bin file. Run it with no LOM process using the drafter.
 
+--tok-dir needs the original target checkpoint (safetensors), which holds the unquantized lm_head. Of its weights only
+the shard with lm_head.weight is read.
+
   python engine/muse_glimmer/calibrate_head.py --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
       --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
 """
@@ -57,6 +60,8 @@ def collect(args, path):
     lib = load_lib(args.dylib)
     eng = lib.muse_glimmer_create_ex(args.metal_dir.encode(), args.shader.encode(), 4096, b"/tmp/lom_cache_bench", 1, None, None)
     assert eng, "engine creation failed"
+    if not lib.muse_glimmer_has_drafter(eng):
+        raise SystemExit(f"{args.drafter} holds no usable converted drafter (convert_dflash.py)")
     stops = (ctypes.c_int * 2)(200008, 200001)
     for t in (1.0, 0.0):
         for i, text in enumerate(PROMPTS):
@@ -84,6 +89,11 @@ def main():
     assert args.rank % 256 == 0 and 256 <= args.rank <= H
     for k in ("metal_dir", "drafter", "tok_dir"):
         setattr(args, k, os.path.expanduser(getattr(args, k)))
+
+    index = os.path.join(args.tok_dir, "model.safetensors.index.json")
+    shard = json.load(open(index))["weight_map"].get("lm_head.weight") if os.path.exists(index) else None
+    if not shard or not os.path.exists(os.path.join(args.tok_dir, shard)):
+        raise SystemExit(f"--tok-dir {args.tok_dir}: need the original target checkpoint with lm_head.weight, not a converted one")
 
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory() as tmp:

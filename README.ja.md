@@ -69,7 +69,7 @@ M1 Max 生 DRAM 読み出し天井: **356.23 GB/s**
 | **実生成 2-Deep パイプライン (`T=1.0, top_p=0.95, top_k=64`)** | **22.30 tok/s wall** / **22.36 tok/s GPU**（`332.6 GB/s`, **93.4%**, `fb=0`） | **12.45–12.50 tok/s wall** / **12.46–12.51 tok/s GPU**（`340.4–341.8 GB/s`, **95.6–95.9%**, `fb=0`） |
 | **Quick Bench（Sync M=1 / 2-Deep GPU ピーク）** | **22.18 tok/s wall** / **22.43 tok/s GPU** (`44.59 ms`) | **12.50–12.53 tok/s wall** / **12.59–12.61 tok/s GPU** (`79.44 ms`) |
 | **Prefill 512 tok / 16.38K Needle-in-a-Haystack** | `122.1 tok/s` (512) / **`91.7 tok/s`** (16.38K, `19.31 tok/s` decode, `"749281"` 正確想起) | `121.3–124.6 tok/s` (512) / `85.4 tok/s` (16.35K, `11.76 tok/s` decode, `"749281"` 正確想起) |
-| **Lossless PLD 投機デコード（Greedy）** | **100% ビット完全一致**（`hmma_8x64x64` Q4 検証） | **1.04–1.06×**（`11.83–12.92 tok/s`, **100% ビット完全一致**） |
+| **Lossless PLD 投機デコード（Greedy）** | 6 種類中 5 種類で M=1 と同じ出力（残り 1 種類は、ロジットの差が 0.004 のほぼ同点の位置で分岐） | **1.04–1.06×**（`11.83–12.92 tok/s`）、6 種類すべてで M=1 と同じ出力 |
 | **ライブ `LOM.app` GUI Direct Chat（マルチターン）** | **21.61–21.64 tok/s**（UI 遅延 `0.11–0.13%`, `408 tok` KV ヒット） | **12.50 tok/s**（UI 遅延 `0.06–0.08%`, `449–830 tok` KV ヒット） |
 | **ライブ `LOM.app` × Hermes Agent（実ツール 2 回）** | **20.14 tok/s**（`300.4 GB/s`, `5,473 tok` KV ヒット） | **11.67–12.18 tok/s**（`319.0–333.1 GB/s`, `5,635–5,720 tok` KV ヒット） |
 | **50層 Vision 一致度 (`use_ij_pos_encoding=true`)** | **共通 50層 ViT-G/14**（`1,239 ms` / 216 視覚トークン） | **CosSim vs FP32 = `0.99998`** (336×336) / **`0.99993`** (336×504) |
@@ -92,7 +92,7 @@ M1 Max 64 GB で `bench_spec.py` により測定（6 プロンプト × 200 ト�
 - ドラフトモデルは最初に一度だけ変換し（`convert_dflash.py`、1.94 GB）、続けて `calibrate_head.py` を一度だけ実行します（約 10 分、0.22 GB 追加）。ドラフトの候補を順位づけする階数 1024 の `lm_head` を追加するもので、正確なロジットは上位 128 個だけ計算します。これで Q8 のドラフト計算が 10.6 ms から 7.5 ms になります。実行しない場合や `LOM_DFLASH_HEAD=full` を指定した場合は、`lm_head` 全体を使います。エンジンはターゲットのフォルダと同じ階層の `Muse-Glimmer-1.5-30B-assistant-metal`、または `LOM_DFLASH_DIR` で指定したフォルダを使います（`off` で無効）。CHiPS-Abliterated の重みでも使えます。
 - `LOM.app` とローカル API は自動で使います（**Speculative Decode → Auto**）。KV プレフィックスキャッシュもそのまま効きます。
 - `T=1` の詩や小説はドラフトが当たりにくく、伸びが小さくなります。こうした文章の 18 回の生成（最大 700 トークン）で、Q8 はすべて M=1 の 1.16 倍以上でした。Q4 では 1 ラウンドに通常の約 2.0 ステップ分の時間がかかるため、そのままでは M=1 より遅くなる文章があります。そこで、M=1 に対して 12 トークン分遅れたら、通常のデコードを 64〜512 ステップ行ってからドラフトを再開します。当たりにくい文章を中心とした Q4 の 24 回では、平均 1.15 倍（最低 0.92 倍）でした。切り替えまでのトークン数は `LOM_DFLASH_FALLBACK` で変えられます（`0` で切り替えなし）。
-- 追加メモリは、ドラフトモデルと並べ替えたスケールの写しを合わせて約 3.0 GB（Q8）／約 4.0 GB（Q4）です。
+- 追加メモリは、ドラフトモデルと並べ替えたスケールの写しを合わせて約 3.0 GB（Q8）／約 4.0 GB（Q4）です。ドラフトモデルが見つかると、**Speculative Decode → Off** でも確保されます。解放するには、ドラフトモデルのフォルダを移すか、`LOM_DFLASH_DIR=off` を指定します。
 - 計算はすべて GPU で行います。各層の FFN の一部を CPU（1〜13%）や Neural Engine（3〜13%）に分担させる試作では、Q8 の検証パスがかえって遅くなりました（最速値で CPU 併用 88.7 ms、Neural Engine 併用 87.1 ms、GPU だけなら 84〜85 ms）。層ごとに 2 回のデータの受け渡しだけで、1 パスあたり 4〜6 ms かかるためです。CPU は、GPU の実行中に次のラウンドの命令を準備します。
 - `T=0` でも、上位 2 トークンがほぼ同点の位置では M=1 と結果が分かれることがあります。同じトークン列でもパスの分け方が違うと、ロジットが最大 0.1 程度ずれるためです。これは通常の M=1 デコードでも起こります (KV キャッシュから続けた場合と、最初から計算した場合)。`bench_spec.py` の greedy 12 本では、11 本が M=1 と同じトークン列でした。
 
@@ -187,7 +187,7 @@ M1 Max 64 GB で `bench_spec.py` により測定（6 プロンプト × 200 ト�
   - **Muse-Glimmer-1.5 アーキテクチャ完全再現＆非 GEMV 高速化**: 52 層（3:1 ハイブリッド `sliding_attention` W=2048 Q64 固定小数点 NEOX RoPE `θ=500000` + `full_attention` NoPE）、1024 スレッド（32-SG）融合 `mg_post_norm_res_prenorm`（104 回/tok を `0.607 ms` へ 4.5× 高速化）、32-TG 短文専用 `mg_gqa_decode_short`（`kv_len <= 96` の 52 層を `0.455 ms` へ 2.6× 高速化）、重みなし QK-Norm（`Q *= 3.87`）、要素別 Sigmoid 出力ゲート、融合 SwiGLU、`20 * tanh(x * 0.196116 / 20)` Softcap を厳密実装。
   - **HF safetensors ＆ GGUF 直接変換 (`convert_weights.py`)**: BF16 safetensors に加え GGUF（`BF16`/`F16`/`F32`/`Q8_0`）を直接読み込み、GGUF のインターリーブ RoPE Q/K を HF NEOX へ誤差 `0.00e+00` で逆置換・事前中心化 `(1+w)` Norm を正確に保持しつつ、`--quant q4|q8|q4_q8head` 生成およびトークナイザ／50層 Vision バイナリの自動リンクを実行。
   - **GQA-16 共有 KV Split-KV デコード Attention & 動的 1M Global KV (`mg_gqa_decode_splitkv`)**: 16 個の Q ヘッドに対し K/V をスレッドグループメモリへ 1 回のみ読み込み（KV DRAM 転送 1/16）、Global 層はレイヤー別 `16K`→`1M` GPU Blit 動的拡張＋最大 `128` 分割 Split-KV に対応し、Local 層は 4,096 スロット SWA リングバッファ（`& 4095`）により投機デコードのロールバックにも対応。
-  - **2-Deep パイプライン・オン GPU 厳密 Top-K/P（`T=1.0, top_p=0.95, top_k=64`）・Lossless PLD 投機デコード**: 公式サンプリング条件で **22.30 tok/s（Q4, 93.4%）** / **12.50 tok/s（Q8, 95.9%）**（`cpu_fallbacks = 0`）を達成し、n-gram Prompt Lookup Decoding による 100% ビット完全一致高速化も備えています。
+  - **2-Deep パイプライン・オン GPU 厳密 Top-K/P（`T=1.0, top_p=0.95, top_k=64`）・Lossless PLD 投機デコード**: 公式サンプリング条件で **22.30 tok/s（Q4, 93.4%）** / **12.50 tok/s（Q8, 95.9%）**（`cpu_fallbacks = 0`）を達成し、ターゲットの argmax に従う n-gram Prompt Lookup Decoding による高速化も備えています。
 
 ### 3. 100% ネイティブ C++ マルチモデル・トークナイザ / 推論ランナー / ローカル API (`app/Sources/Core/`)
 - **共通ネイティブ C++ トークナイザ (`LomTokenizer.h/.mm`)**: アーキテクチャごとにディスパッチする高速ネイティブトークナイザで、**Qwen4**（`tiktoken.model` + `encoding_qwen4.py` + XML Tool Calling, ~45 ms ロード）と **Muse-Glimmer-1.5**（28 MB `tokenizer.json` を直接パースする高速 JSON リーダー、202,048 語彙 + 439,802 明示 BPE マージ、公式 `chat_template.jinja` + ATEM Tool Calling 完全一致、~168 ms ロード）に対応。CJK・絵文字を絶対に破損しない `LomUTF8Stream` を内蔵します。
@@ -332,13 +332,16 @@ python3 engine/muse_glimmer/convert_weights.py \
   --vision-bin ~/Models/Muse-Glimmer-1.5-30B-metal/muse_glimmer_vision.bin
 
 # 任意: 投機デコード用ドラフトモデル（Q8 で約 3 倍）
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant --local-dir ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant
 python3 engine/muse_glimmer/convert_dflash.py \
   --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
   --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
-# 任意: ドラフトの高速化（mlx と transformers、ビルド済みのエンジンが必要。約 10 分）
+# 任意: ドラフトの高速化（約 10 分）。mlx、transformers、ビルド済みのエンジンと、元のターゲットのチェックポイントが必要
+# （トークナイザと、lm_head.weight を含む safetensors。変換済みモデルのフォルダは不可）
 python3 engine/muse_glimmer/calibrate_head.py \
   --metal-dir ~/Models/Muse-Glimmer-1.5-30B-metal \
-  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal
+  --drafter ~/Models/Muse-Glimmer-1.5-30B-assistant-metal \
+  --tok-dir /path/to/meta-models--Muse-Glimmer-1.5-30B
 ```
 
 ### ビルド・起動コマンド

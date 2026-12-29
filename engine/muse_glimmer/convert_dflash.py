@@ -6,6 +6,9 @@ into LOM's page-aligned zero-copy Metal format. The source checkpoint is only re
 The drafter has no embedding table or lm_head: it shares both with the target model, so one converted drafter
 serves every quantization of the target.
 
+Converting again replaces an existing drafter once the new one is complete. It then has no low-rank lm_head: run
+calibrate_head.py again.
+
   python engine/muse_glimmer/convert_dflash.py \
       --src ~/Models/meta-models--Muse-Glimmer-1.5-30B-assistant \
       --dst ~/Models/Muse-Glimmer-1.5-30B-assistant-metal --quant q4
@@ -70,7 +73,8 @@ def main():
     t0 = time.perf_counter()
     os.makedirs(args.dst, exist_ok=True)
     r = SingleFileReader(os.path.join(args.src, "model.safetensors"))
-    w = BinWriter(os.path.join(args.dst, "muse_glimmer_dflash.bin"))
+    bin_path, man_path = (os.path.join(args.dst, n) for n in ("muse_glimmer_dflash.bin", "dflash_manifest.json"))
+    w = BinWriter(bin_path + ".tmp")  # an older drafter stays intact, also for a running LOM, until this one is complete
     big = w.write_q4 if args.quant == "q4" else w.write_q8
 
     w.write_q8("fc", r("fc.weight", (HIDDEN, 5 * HIDDEN)))
@@ -104,18 +108,21 @@ def main():
         print(f"  layer {i}: {w.offset / 1e9:.2f} GB", flush=True)
 
     total = w.finish()
-    json.dump({
-        "arch": "muse_glimmer_dflash2",
-        "bin_file": "muse_glimmer_dflash.bin",
-        "nbytes": total,
-        "quant": args.quant,
-        "block_size": d["block_size"],
-        "mask_token_id": d["mask_token_id"],
-        "target_layer_ids": d["target_layer_ids"],
-        "rope_theta": cfg.get("rope_theta") or cfg["rope_parameters"]["rope_theta"],
-        "sliding_window": cfg["sliding_window"],
-        "tensors": w.entries,
-    }, open(os.path.join(args.dst, "dflash_manifest.json"), "w"), indent=2)
+    with open(man_path + ".tmp", "w") as f:
+        json.dump({
+            "arch": "muse_glimmer_dflash2",
+            "bin_file": "muse_glimmer_dflash.bin",
+            "nbytes": total,
+            "quant": args.quant,
+            "block_size": d["block_size"],
+            "mask_token_id": d["mask_token_id"],
+            "target_layer_ids": d["target_layer_ids"],
+            "rope_theta": cfg.get("rope_theta") or cfg["rope_parameters"]["rope_theta"],
+            "sliding_window": cfg["sliding_window"],
+            "tensors": w.entries,
+        }, f, indent=2)
+    os.replace(bin_path + ".tmp", bin_path)
+    os.replace(man_path + ".tmp", man_path)
     print(f"[DFlash2Convert] {args.dst}: {total / 1e9:.3f} GB in {time.perf_counter() - t0:.1f}s")
 
 
